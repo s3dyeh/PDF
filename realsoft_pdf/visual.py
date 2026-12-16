@@ -357,7 +357,17 @@ def verify_panels(native: pymupdf.Page, page: Page, previous: Page | None) -> No
     if len(page.tables) == 2 and (panels := _price_panels(native, *page.tables)):
         fixed = {t.locator: t for t in panels}
         page.blocks[:] = [fixed.get(b.locator, b) for b in page.blocks]
-    if previous and len(page.tables) >= 4 and len(page.images) >= 3 and (mapped := _sector_map(native, page, previous)):
+    # Layout may group the map into one image. Require the callouts to overlap
+    # that image before trying the same legend, source-cell and total checks.
+    images = page.images
+    combined = (
+        len(images) == 1
+        and images[0].bbox
+        and sum(bool(t.bbox and _inside(Rect(images[0].bbox), Rect(t.bbox))) for t in page.tables) >= 3
+    )
+    if previous and len(page.tables) >= 4 and (len(images) >= 3 or combined) and (
+        mapped := _sector_map(native, page, previous)
+    ):
         box = Rect(mapped.bbox)
         keep = []
         for b in page.blocks:

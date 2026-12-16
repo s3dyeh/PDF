@@ -115,6 +115,8 @@ def table_context(lines: list[str], paths: list[list[str]]) -> Record:
             "عدد. no",
             "عدد",
             "no",
+            "المعدل rate",
+            "rate المعدل",
             "ton",
             "طن ton",
             "(000) طن (000) ton",

@@ -208,15 +208,23 @@ def evaluate(source: Path, folder: Path, doc: ParseResult) -> dict:
     save_json(folder / "benchmark.json", report)
     q = report["questions"]
     vis = report["visuals"]
+    withheld = [c for c in q["cases"] if c["expected"] in ("abstain", "ambiguous", None)]
+    answered = [c for c in q["cases"] if c not in withheld]
     metrics = dict(
         prepare_seconds=prep,
         questions=[q["matched"], q["expected"]],
+        answerable=[sum(c["passed"] for c in answered), len(answered)],
+        caution=[sum(c["passed"] for c in withheld), len(withheld)],
         sources=q["sources_matched"],
         cells=[report["matched"], report["expected"]],
         anchors=[report["anchors_matched"], report["anchors_expected"]],
         charts=[vis["chart_anchors_matched"], vis["chart_anchors_expected"]],
+        chart_count=vis["charts"],
+        review_regions=report["review"]["regions"],
+        review_pages=report["review"]["pages"],
         held=vis["charts_held"],
         hospital_values=vis["hospital_values_matched"],
+        vision_reviews=evidence.quality_report.get("vision_reviews", {}),
         retrieval_rows=report["retrieval_rows_checked"],
         facts=len(evidence.table_facts),
         released_digest=digest(folder / "retrieval_passages.jsonl"),
@@ -232,7 +240,7 @@ def compare(source: Path, out: Path, doc: ParseResult) -> None:
         digest(source) != SHA256
         or doc.document_id != SHA256
         or doc.tier != "flash"
-        or [p.page_idx + 1 for p in doc.pages] != list(range(386))
+        or [p.page_idx for p in doc.pages] != list(range(386))
     ):
         raise ValueError("Expected all 386 fresh physical pages")
     cases = json.loads(Path(__file__).with_name("yearbook_chart_cases.json").read_text("utf8"))
@@ -242,6 +250,9 @@ def compare(source: Path, out: Path, doc: ParseResult) -> None:
     evidence = doc.pre_ingest(extract_table_facts=False, extract_sentences=False, build_index=False)
     reader = SavedCrops(out / "predictions")
     reviews = evidence.vision_candidates(reader, locators=locators(), limit=len(TARGETS))
+    errors = {r["locator"]: r["status"] for r in reviews if r["status"] in {"error", "missing_preview"}}
+    if errors:
+        raise ValueError(f"Check the model and crop hashes, then rerun --infer-archive for {errors}")
     results = []
     for key, review, call in zip(locators(), reviews, reader.calls, strict=True):
         if key != call["locator"] or review["image_sha256"] != call["image_sha256"]:
@@ -294,6 +305,7 @@ def compare(source: Path, out: Path, doc: ParseResult) -> None:
     if (
         before["failures"]
         or after["failures"]
+        or after["vision_reviews"] != summary["review_outcomes"]
         or not all(summary[k] for k in ("identical_retrieval", "identical_facts", "identical_page_inventory"))
     ):
         raise SystemExit("Full benchmark reported discrepancies. See comparison.json")
@@ -316,7 +328,8 @@ def main() -> None:
         extract(args.pdf, args.out)
     if not args.extract_only:
         doc = ParseResult.from_zip((args.out / "flash/parsed.zip").read_bytes())
-        infer(doc, args.out, args.font)
+        if not args.compare_only:
+            infer(doc, args.out, args.font)
         compare(args.pdf, args.out, doc)
 
 

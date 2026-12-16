@@ -1,0 +1,30 @@
+[Unit]
+Description=RealSoft PDF viewer and API
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/realsoft-pdf/current
+Environment=PDF_PORT=8765
+EnvironmentFile=-/etc/realsoft-pdf/port.conf
+Environment=HOME=/tmp
+Environment=OMP_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/realsoft-pdf/current/venv/bin/realsoft-pdf serve --config ./config.json --port ${PDF_PORT}
+DynamicUser=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CPUQuota=150%
+MemoryMax=3G
+TasksMax=128
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

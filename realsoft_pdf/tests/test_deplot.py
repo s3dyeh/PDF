@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -7,7 +9,8 @@ import pytest
 from realsoft_pdf import DePlotReader, Image, Page, ParseResult
 from realsoft_pdf.deplot import deplot_markup, parse_deplot_grid
 from realsoft_pdf.vision import _cells
-from tools.score_chart_readings import model_values, score
+from tools.benchmark_chart_model import REVISION, WEIGHTS, SavedCrops
+from tools.score_chart_readings import counts, model_values, score
 
 
 @pytest.mark.parametrize("separator", ["<0x0A>", "\n", "\r\n"])
@@ -102,3 +105,41 @@ def test_score_never_selects_column_by_the_expected_value() -> None:
     assert result["points"][0]["flash"]["matched"]
     assert not any(p["deplot"]["matched"] for p in result["points"])
     assert result["points"][1]["flash"]["available"] is False
+
+
+def test_paired_geometry_excludes_direct_source_cells_and_missing_readings() -> None:
+    case = {
+        "series": {"Sales": ["100", "100", "100"]},
+        "categories": ["2022", "2023", "2024"],
+        "kind": "table",
+        "source_pages": [4],
+        "unit": ["x"],
+    }
+    chart = {
+        "categories": case["categories"],
+        "series": [{"label": "Sales", "values": ["100"], "estimates": ["", "95", "96"], "method": "source_table"}],
+    }
+    result = score(case, chart, [["", "Sales"], ["2022", "100"], ["2023", "106"]])
+    totals = counts([result])
+    assert totals["table"]["reference_points"] == 3
+    assert totals["geometry"]["reference_points"] == 2
+    assert totals["paired_geometry"]["reference_points"] == 1
+    assert totals["paired_geometry"]["flash"]["within_five_percent"] == 1
+    assert totals["paired_geometry"]["deplot"]["within_five_percent"] == 0
+
+
+def test_replay_fails_on_inconsistent_image_or_weights(tmp_path: Path) -> None:
+    image = b"crop"
+    digest = hashlib.sha256(image).hexdigest()
+    settings = {"sha256": WEIGHTS, "revision": REVISION}
+    (tmp_path / "model.json").write_text(json.dumps({**settings, "load_seconds": 1}), "utf8")
+    path = tmp_path / (digest + ".json")
+    record = {"image_sha256": digest, "settings": settings, "complete": True, "raw": "Year | Air\n2024 | 20"}
+    reader = SavedCrops(tmp_path)
+    for invalid in ({"image_sha256": "other"}, {"settings": {**settings, "sha256": "other"}}):
+        path.write_text(json.dumps({**record, **invalid}), "utf8")
+        with pytest.raises(ValueError, match="fingerprint mismatch"):
+            reader.recognize(image, "chart")
+    assert not reader.calls
+    path.write_text(json.dumps(record), "utf8")
+    assert _cells(reader.recognize(image, "chart")) == [["Year", "Air"], ["2024", "20"]]

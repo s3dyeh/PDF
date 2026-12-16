@@ -88,8 +88,11 @@ def score(case: Record, chart: Record, rows: list[list[str]]) -> dict:
 def counts(cases: list[Record]) -> dict:
     points = [p for case in cases for p in case["points"]]
     counts = {}
-    for kind in ("printed", "table", "related_total"):
-        subset = [p for p in points if p["kind"] == kind]
+    groups = {k: [p for p in points if p["kind"] == k] for k in ("printed", "table", "related_total")}
+    # Isolate chart-only comparisons from Flash's direct reuse of source cells.
+    groups["geometry"] = [p for p in groups["table"] if p["flash_method"] == "estimate"]
+    groups["paired_geometry"] = [p for p in groups["geometry"] if p["flash"]["available"] and p["deplot"]["available"]]
+    for kind, subset in groups.items():
         counts[kind] = {"reference_points": len(subset), "native_methods": Counter(p["flash_method"] for p in subset)}
         for target in ("flash", "deplot"):
             counts[kind][target] = dict(

@@ -39,7 +39,7 @@ label{display:grid;gap:.35em}button{cursor:pointer;background:#145e59;color:whit
 </style><main><header><h1>قارئ المستندات</h1><small>RealSoft PDF</small></header>
 <section><form id="upload"><label>اختر ملفاً من جهازك<input required type="file" id="file"></label><label>الصفحات<input id="pages" size="10" dir="ltr" placeholder="1,3-5"></label>
 <label>مستوى التحليل<select id="tier"><option value="flash">سريع</option><option value="basic">تخطيط</option><option value="standard">بصري</option><option value="advanced">متقدّم</option></select></label><button id="start">استخراج</button></form>
-<p role="status" id="status">تتم المعالجة محلياً على هذا الجهاز.</p><nav id="links"></nav></section>
+<p role="status" id="status">عند بدء الاستخراج يُرسل الملف إلى خادم المعالجة ويُحفظ مؤقتًا في الذاكرة.</p><nav id="links"></nav></section>
 <section id="reader" hidden><form id="search"><input id="query" aria-label="عبارة البحث" placeholder="ابحث في الكتاب"><button>بحث</button></form><div id="text"></div><button id="next">المزيد</button></section></main>
 <script>
 const el=id=>document.getElementById(id);let task='',offset=0;

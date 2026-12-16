@@ -804,6 +804,21 @@ def _position(block: Block) -> tuple:
     return (block.kind, *(round(v, 2) for v in block.bbox or ()))
 
 
+def _fragmented_overlay(page: Page, block: Block) -> bool:
+    """Flag dense, disconnected OCR fragments inside an unstructured scan."""
+    if (
+        page.status != "ocr_extracted"
+        or page.processing.get("route") != "overlay"
+        or not isinstance(block, Image)
+        or block.role not in ("", "image")
+        or block.visual_rows
+    ):
+        return False
+    lines = [line.strip() for line in block.text.splitlines() if line.strip()]
+    # An isolated character, tick or number is not sufficient to flag a scan.
+    return len(lines) >= 25 and sum(len(line) <= 3 for line in lines) >= 0.4 * len(lines)
+
+
 def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> None:
     doc = out._source
     n = page.page_idx + 1
@@ -886,6 +901,9 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
         elif isinstance(block, (Image, Formula)):
             fid = "fig_" + source["evidence_id"]
             info = {**block.to_dict(), **source, "id": fid}
+            if _fragmented_overlay(page, block):
+                info["requires_review"] = True
+                info["verification"] = {"reasons": ["fragmented_overlay_ocr"]}
             out.figures.append(info)
             text = block.text.strip()
             if isinstance(block, Image) and block.visual_rows:
@@ -1066,10 +1084,14 @@ def prepare(
     unresolved = []
     plans: list[_TablePlan] = []
     for page in doc.pages:
-        before = len(out.passages) + len(plans)
+        start, plans_before = len(out.passages), len(plans)
         _page(out, page, plans)
+        has_text = len(out.passages) > start
+        if page.status == "ocr_extracted":
+            has_text = any(not p.get("requires_review") for p in out.passages[start:])
         if page.status != "blank" and (
-            page.status not in {"extracted", "ocr_extracted"} or len(out.passages) + len(plans) == before
+            page.status not in {"extracted", "ocr_extracted"}
+            or (len(plans) == plans_before and not has_text)
         ):
             unresolved.append(page.page_idx + 1)
     # Later totals can implicate earlier cells. Emit table rows only after

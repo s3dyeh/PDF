@@ -373,9 +373,12 @@ For the complete book benchmark, place the [pinned checkpoint](https://huggingfa
 
 ```sh
 python -m tools.benchmark_chart_model book2025.pdf run --font path/to/local-font.ttf
+python -m tools.deplot_report run
 ```
 
-The runner parses all 386 pages once with the local Flash configuration. It evaluates that same extraction with and without a separate DePlot review of eight chart crops. The optional `--infer-archive` step can precompute model readings. The final pass verifies crop hashes and regenerates changed inputs. Use `--compare-only` to reuse a saved parse and matching predictions. The model is experimental and does not change the default reader or release policy.
+The runner parses all 386 pages once with the local Flash configuration. It evaluates that same extraction with and without a separate DePlot review of eight chart crops. The optional `--infer-archive` step can precompute model readings. The default pass verifies crop hashes and regenerates changed inputs. Use `--compare-only` to reuse a saved parse and matching predictions without loading the model. It fails on missing or mismatched crops. The model is experimental and does not change the default reader or release policy.
+
+Open `run/report.html` locally to inspect individual pages, chart crops, predictions and question evidence. It embeds excerpts from the source PDF. Keep it with the other local benchmark artifacts.
 
 In `comparison.json`, inspect the full-book checks separately from the 72 diagnostic points in `tools/yearbook_chart_cases.json`. Nine are visible pie labels and 59 come from tables, including known conflicts between a table and its plot. Four airport totals are related calculations that depend on scope. Scores count only unambiguous labels and periods. The 1% and 5% bands describe relative deviations, never admission criteria. Missing or ambiguous readings stay in the denominator. A correct printed value can still contradict another source.
 

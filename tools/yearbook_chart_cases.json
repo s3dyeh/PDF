@@ -1,0 +1,48 @@
+{
+  "page:149:figure:1": {
+    "kind": "table", "source_pages": [149,150], "unit": ["GWh","thousands"],
+    "categories": ["2015","2016","2017","2018","2019","2020","2021","2022","2023","2024"],
+    "series": {
+      "Production": ["32189","33600","35672.6","37191.9","37533.6","38321.5","40992.3","42510.6","44965.7","49132"],
+      "Connection": ["1000","1075","1147","1219","1277","1147","1219","1386","1449","1498"]
+    }
+  },
+  "page:175:figure:1": {
+    "kind": "table", "source_pages": [175,176], "unit": ["Mn. R.O","Mn. R.O"],
+    "categories": ["2015","2016","2017","2018","2019","2020","2021","2022","2023","2024"],
+    "series": {
+      "Merchandise Imports": ["11412","9145","10590","10313","9334","10881","12021","14927","15065","16851"],
+      "Merchandise Exports": ["13721","10591","12652","16058","14896","12230","16569","25266","22896","25054"]
+    }
+  },
+  "page:193:figure:1": {
+    "kind": "printed", "source_pages": [193], "unit": ["%"],
+    "categories": ["Food & Live Animal","Chemicals","Manuf. Goods","Misc. Manuf"],
+    "series": {"Share": ["11.6","9.9","13.0","5.6"]}
+  },
+  "page:193:figure:3": {
+    "kind": "printed", "source_pages": [193], "unit": ["%"],
+    "categories": ["Arab Countries","Others","Asia","America","Western Europe"],
+    "series": {"Share": ["53.2","2.5","20.7","7.3","9.3"]}
+  },
+  "page:194:figure:1": {
+    "kind": "table", "source_pages": [189], "unit": ["Mn. R.O","Mn. R.O","Mn. R.O"],
+    "categories": ["2022","2023","2024"],
+    "series": {"Sea": ["10001.267","9821.547","11055.212"],"Land": ["3469.290","3374.798","3660.016"],"Air": ["1360.773","1713.107","1997.647"]}
+  },
+  "page:205:figure:1": {
+    "kind": "related_total", "source_pages": [202], "unit": ["flights","flights"],
+    "categories": ["2024"],
+    "series": {"Muscat": ["86797"], "Salalah": ["5008"]}
+  },
+  "page:205:figure:2": {
+    "kind": "related_total", "source_pages": [202], "unit": ["thousands","thousands"],
+    "categories": ["2024"],
+    "series": {"Muscat": ["11663.980"], "Salalah": ["678.053"]}
+  },
+  "page:276:figure:1": {
+    "kind": "table", "source_pages": [276,277], "unit": ["Mn. R.O"],
+    "categories": ["2015","2016","2017","2018","2019","2020","2021","2022","2023","2024"],
+    "series": {"Bank Lending": ["20097","22130","23544","25058","25830","26688","27848","29223","30474","32505"]}
+  }
+}

@@ -86,9 +86,13 @@ class PreIngestionDocument:
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
 
-    def rag_markdown(self, *, title: str = "", separator: str = SEPARATOR, detailed: bool = True) -> str:
+    def rag_markdown(
+        self, *, title: str = "", separator: str = SEPARATOR, detailed: bool = True, include_review: bool = False
+    ) -> str:
         """Export released passages and comparable annual series as standalone Markdown."""
-        return rag_markdown(self.to_dict(), title=title, separator=separator, detailed=detailed)
+        return rag_markdown(
+            self.to_dict(), title=title, separator=separator, detailed=detailed, include_review=include_review
+        )
 
     def retrieval_passages(self) -> Iterator[Record]:
         """Yield only passages that passed structural checks, in source order."""
@@ -159,11 +163,13 @@ class PreIngestionDocument:
             on_progress(len(results), len(selected))
         return results
 
-    def save(self, target: str | Path, *, separator: str = SEPARATOR, detailed: bool = True) -> Path:
+    def save(
+        self, target: str | Path, *, separator: str = SEPARATOR, detailed: bool = True, include_review: bool = False
+    ) -> Path:
         """Write a new .json or .md file or an empty directory with UTF-8 JSONL and assets."""
         path = Path(target)
         if path.suffix.lower() == ".md":
-            content = self.rag_markdown(separator=separator, detailed=detailed)
+            content = self.rag_markdown(separator=separator, detailed=detailed, include_review=include_review)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8", newline="\n") as stream:
                 stream.write(content)

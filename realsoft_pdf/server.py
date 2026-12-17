@@ -28,6 +28,7 @@ _TYPES = {
     "latex_zip": "application/zip",
     "markdown": "text/markdown",
     "rag_md": "text/markdown",
+    "rag_md_review": "text/markdown",
     "latex": "text/plain",
 }
 _UI = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -57,9 +58,12 @@ el('upload').onsubmit=async e=>{e.preventDefault();el('start').disabled=true;el(
 try{const f=el('file').files[0],opts=new URLSearchParams({suffix:f.name.split('.').pop(),pages:el('pages').value,tier:el('tier').value});
 const x=await call('/tasks?'+opts,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});task='/tasks/'+x.id;
 for(;;){const job=await call(task);if(job.state==='failed')throw Error(job.error);if(job.state==='ready'){el('status').textContent=job.pages+' صفحة · '+job.tables+' جدول · '+job.images+' صورة';break}await new Promise(r=>setTimeout(r,900))}
-for(const kind of ['zip','docx','epub','html','pdf','latex_zip','markdown','rag_md','pre_ingestion','structured_content']){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=kind.toUpperCase();
-if(kind==='rag_md'){const refresh=()=>a.href=task+'/result?'+new URLSearchParams({format:kind,separator:el('separator').value,detailed:el('detailed').checked});el('separator').oninput=refresh;el('detailed').onchange=refresh;refresh()}
+for(const kind of ['zip','docx','epub','html','pdf','latex_zip','markdown','rag_md','rag_md_review','pre_ingestion','structured_content']){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=kind.toUpperCase();
+if(kind==='rag_md'||kind==='rag_md_review')a.dataset.rag=kind;
 el('links').append(a)}
+const refresh=()=>el('links').querySelectorAll('a[data-rag]').forEach(link=>{
+link.href=task+'/result?'+new URLSearchParams({format:link.dataset.rag,separator:el('separator').value,detailed:el('detailed').checked})});
+el('separator').oninput=el('detailed').onchange=refresh;refresh()
 if(f.name.toLowerCase().endsWith('.pdf')){const link=document.createElement('a');link.href=task+'/result?format=pdf&layout=original';link.textContent='PDF بالتخطيط الأصلي';el('links').append(link)}offset=0;el('query').value='';await read()}catch(e){fail(e)}finally{el('start').disabled=false}}
 </script></html>"""
 
@@ -219,7 +223,7 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
     async def download(d: ParseResult, format: str, data: bytes, layout: str, separator: str, detailed: bool) -> Response:
         if format.lower().replace("-", "_") in {"rag_md", "rag_markdown"}:
             format = "rag_md"
-        options = {"separator": separator, "detailed": detailed} if format == "rag_md" else {}
+        options = {"separator": separator, "detailed": detailed} if format in {"rag_md", "rag_md_review"} else {}
         try:
             if layout not in {"original", "reflow"}:
                 raise ValueError("Invalid PDF layout")
@@ -230,7 +234,8 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
-        ext = {"latex_zip": "zip", "markdown": "md", "rag_md": "rag.md", "latex": "tex"}.get(format, format)
+        ext = {"latex_zip": "zip", "markdown": "md", "rag_md": "rag.md",
+               "rag_md_review": "rag.review.md", "latex": "tex"}.get(format, format)
         if not isinstance(payload, (bytes, str)):
             payload = json.dumps(payload, ensure_ascii=False)
             ext = "json"

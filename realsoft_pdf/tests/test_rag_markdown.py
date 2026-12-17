@@ -70,6 +70,148 @@ def test_subgroup_comparisons_keep_parent_and_year_in_context() -> None:
     assert "South › Violet = 22 · PDF 1" in text
 
 
+@pytest.mark.parametrize("detailed", [False, True])
+def test_row_alone_has_values_comparisons_and_local_references(detailed: bool) -> None:
+    report = _report()
+    other = Table(1, "b", None, "", [["Colour", "Rate"], ["Amber", "901"], ["Red", "902"]], 1, [], "b.csv")
+    report.pages[0].blocks.append(other)
+    md = report.render("rag_md", title="Survey", separator="---CUT---", detailed=detailed)
+    row = next(part for part in md.split("---CUT---") if "### Sample = Amber" in part)
+    assert all(v in row for v in ("Survey", "T1.1", "Kiln measurements", "PDF 1", "row 2", "2023 = 100", "2024 = 125"))
+    assert "change from 2023 (100) = +25 (+25.00%)" in row
+    assert "Shared label · Amber ↔ T1.2" in row and "901" not in row
+    assert "Compare by Sample · Cobalt" in row and "versus Cobalt = 50" in row
+    assert "2023 = 100" in row and "Cobalt = 25" not in row
+
+
+def test_repeated_category_keeps_ancestry_in_each_view() -> None:
+    rows = [
+        ["Cluster", "2023", "2024"],
+        ["North :-", "15", "18"],
+        ["Other", "12", "14"],
+        ["Blue", "3", "4"],
+        ["South :-", "50", "54"],
+        ["Other", "21", "23"],
+        ["Amber", "29", "31"],
+    ]
+    doc = ParseResult([Page(0, "", "extracted", [Table(1, "g", None, "", rows, 1, [], "g.csv")])])
+    chunks = doc.render("rag_md", separator="==END==").split("==END==")
+    for group, value, sibling in [("North", "14", "Blue"), ("South", "23", "Amber")]:
+        for kind in ("### Cluster = Other", "Time series", "### Calculated change"):
+            chunk = next(c for c in chunks if kind in c and f"{group} › Other" in c)
+            assert "T1.1" in chunk and "PDF 1" in chunk and value in chunk
+            if kind == "### Cluster = Other":
+                assert f"Compare by Cluster · {sibling}" in chunk
+                assert ("Amber" if sibling == "Blue" else "Blue") not in chunk
+
+
+def test_review_transcription_is_separate_and_never_used_as_a_baseline(tmp_path: Path) -> None:
+    rows = [
+        ["Item", "2023", "2024", "2025"],
+        ["A", "1", "5101", "3"],
+        ["B", "2", "7302", "5"],
+        ["Total", "3", "9999", "8"],
+    ]
+    doc = ParseResult([Page(0, "", "extracted", [Table(1, "t", None, "", rows, 1, [], "t.csv")])])
+    evidence = doc.pre_ingest()
+    safe = evidence.rag_markdown(separator="@@@")
+    audit = doc.render("rag_md_review", separator="@@@")
+    assert audit == rag_markdown(evidence.to_dict(), separator="@@@", include_review=True)
+    assert audit == Path(_export(doc, "rag_md_review", tmp_path, "@@@")).read_text("utf8")
+    assert audit.startswith(safe) and "Calculated change" not in safe
+    assert "Calculated difference" not in safe
+    assert "2023 = 1" in safe and "2025 = 3" in safe
+    for i, value in enumerate(("5101", "7302", "9999"), 2):
+        assert value not in safe
+        (part,) = [c for c in audit.split("@@@") if value in c]
+        assert "Review only" in part and f"T1.1 · PDF 1 · row {i}" in part
+        assert "column 3 · 2024" in part and "confidence score 0" in part
+        assert "change from" not in part
+
+
+def test_grouped_columns_have_readable_axes_and_matching_units() -> None:
+    rows = [
+        ["Batch", "First", "First", "Second", "Second"],
+        ["", "Mass", "Cost", "Mass", "Cost"],
+        ["Teal", "123", "77", "456", "88"],
+    ]
+    doc = ParseResult([Page(0, "", "extracted", [Table(1, "p", None, "", rows, 2, [], "p.csv")])])
+    text = doc.render("rag_md")
+    assert "header 1" not in text
+    assert "Compare by Column groups" in text
+    assert "First / Mass = 123 · versus Second = 456" in text
+
+
+def test_bilingual_aliases_are_scoped_to_their_source_parent() -> None:
+    from realsoft_pdf.analytics import _profile
+
+    rows = {
+        1: {0: {"value": "6. Other", "ancestor_rows": [0]}, 2: {"value": "أخرى"}},
+        3: {0: {"value": "7. Other", "ancestor_rows": [2]}, 2: {"value": "أخرى"}},
+    }
+    paths = [["Category"], ["Amount"], ["الفئة"]]
+    assert _profile(rows, paths)[:2] == ([0], True)
+    rows[3][0]["ancestor_rows"] = [0]
+    assert _profile(rows, paths)[:2] == ([0, 2], False)
+
+
+def test_adjacent_headings_are_context_only_and_respect_review_flags() -> None:
+    grid = Table(1, "t", None, "", [["Station", "Reading"], ["North", "10"], ["South", "12"]], 1, [], "x.csv")
+    blocks = [Block(1, "a", None, "Outside column"), Block(1, "b", None, "Mean rainfall"), grid]
+    data = ParseResult([Page(0, "", "extracted", blocks)]).pre_ingest().to_dict()
+    data["tables"][0]["bbox"] = [0, 30, 100, 100]
+    for p in data["passages"]:
+        if "table_id" in p:
+            p["bbox"] = data["tables"][0]["bbox"]
+        else:
+            p["role"] = "text"
+            p["bbox"] = [20, 19, 80, 29] if p["text"] == "Mean rainfall" else [150, 8, 190, 18]
+    md = rag_markdown(data, separator="@@@")
+    row = next(c for c in md.split("@@@") if "### Station = North" in c)
+    assert "Text above table · Mean rainfall" in row and "Outside column" not in row
+    next(p for p in data["passages"] if p["text"] == "Mean rainfall")["requires_review"] = True
+    assert "Mean rainfall" not in rag_markdown(data)
+
+
+def test_optional_navigation_does_not_crowd_out_split_row_values() -> None:
+    from realsoft_pdf.evidence_chunks import _count
+
+    tables = [
+        Table(
+            1,
+            f"t{i}",
+            None,
+            "",
+            [
+                [f"Group {i}", *map(str, range(2010, 2025))],
+                ["Copper", *map(str, range(100, 115))],
+                ["Pearl", *map(str, range(200, 215))],
+            ],
+            1,
+            [],
+            f"t{i}.csv",
+        )
+        for i in range(8)
+    ]
+    doc = ParseResult([Page(0, "", "extracted", tables)])
+    text = doc.render("rag_md", detailed=False, separator="@@@", max_chunk_tokens=80, title="Measurements")
+    parts = [t for t in text.split("@@@") if "### Group 0 = Copper" in t]
+    assert len(parts) > 1
+    assert all("PDF 1" in t and "T1.1" in t and _count(t) <= 80 for t in parts)
+    for i in range(15):
+        assert sum(f"- {2010 + i} = {100 + i}" in t for t in parts) == 1
+
+
+def test_review_table_and_custom_separator_do_not_affect_released_results() -> None:
+    rows = [["Subject", "Reading"], ["Amber", "45 22 23"]]
+    doc = ParseResult([Page(0, "", "extracted", [Table(1, "t", None, "", rows, 1, [], "t.csv")])])
+    safe = doc.render("rag_md", separator="@@@")
+    audit = doc.render("rag_md", separator="@@@", include_review=True)
+    assert "45 22 23" not in safe and audit.startswith(safe)
+    part = next(c for c in audit.split("@@@") if "45 22 23" in c)
+    assert "Review only" in part and "T1.1" in part and "Amber" in part and "Reading" in part
+
+
 def test_chart_titles_and_cells_replace_ticks() -> None:
     from realsoft_pdf import Image
 
@@ -198,16 +340,19 @@ def test_separator_on_local_http_route() -> None:
 
     with TestClient(create_app(max_bytes=1024)) as client:
 
-        def convert(separator: str) -> Response:
+        def convert(separator: str, fmt: str = "rag_md") -> Response:
             return client.post(
                 "/parse",
-                params={"suffix": "txt", "format": "rag_md", "separator": separator},
+                params={"suffix": "txt", "format": fmt, "separator": separator},
                 content=b"A local sentence.",
                 headers={"Content-Type": "application/octet-stream"},
             )
 
         result = convert("<BREAK>")
         assert result.status_code == 200 and "\n<BREAK>\n" in result.text
+        audit = convert("!==!", "rag_md_review")
+        assert audit.status_code == 200 and "\n!==!\n" in audit.text
+        assert "document.rag.review.md" in audit.headers["content-disposition"]
         assert convert("a\nb").status_code == 422
 
 

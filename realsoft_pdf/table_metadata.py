@@ -45,6 +45,14 @@ def _comparisons(
         if dimensions[axis]["kind"] == "time":
             rows.sort(key=lambda o: members[o["dimensions"][axis]]["label"])
             pair = rows[-2:]
+            if dimensions[axis]["origin"] == "period:year":
+                # A partial row may have a gap between the last two published values.
+                # Prefer a witnessed adjacent pair and retain gaps as raw points only.
+                dates = [int(members[o["dimensions"][axis]]["label"]) for o in rows]
+                for end in range(len(rows) - 1, 0, -1):
+                    if dates[end] == dates[end - 1] + 1:
+                        pair = rows[end - 1 : end + 1]
+                        break
         else:
             pair = rows[:2]
         points = []
@@ -66,7 +74,9 @@ def _comparisons(
             "size": len(rows),
             "points": points,
         }
-        if dimensions[axis]["kind"] == "time":
+        if dimensions[axis]["kind"] == "time" and (
+            dimensions[axis]["origin"] != "period:year" or int(points[1]["member"]) == int(points[0]["member"]) + 1
+        ):
             with localcontext() as ctx:
                 ctx.prec = 100
                 delta = Decimal(pair[1]["value"]) - Decimal(pair[0]["value"])

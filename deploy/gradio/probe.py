@@ -90,6 +90,7 @@ with TestClient(application(), base_url=ORIGIN) as client:
     assert b"service test 2026" in export_file("markdown")
     markdown = export_file("rag_md", separator="---PROBE---", detailed=True, title="Release check").decode("utf-8")
     assert "service test 2026" in markdown and "# Release check" in markdown and "\n---PROBE---\n" in markdown
+    assert b"service test 2026" in export_file("rag_md_review")
     print("PASS: Gradio RAG Markdown settings")
     result = ParseResult.from_zip(export_file("zip"))
     assert result.tier == "basic" and result.parse_mode == "auto"

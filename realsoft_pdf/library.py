@@ -251,7 +251,7 @@ class Client:
     def download(self, key: str, format: str = "zip", *, layout: str = "reflow",
                  separator: str | None = None, detailed: bool = True) -> bytes:
         params = {"format": format, "layout": layout}
-        if format.lower().replace("-", "_") in {"rag_md", "rag_markdown"}:
+        if format.lower().replace("-", "_") in {"rag_md", "rag_markdown", "rag_md_review"}:
             params["detailed"] = str(detailed).lower()
             if separator is not None:
                 params["separator"] = separator

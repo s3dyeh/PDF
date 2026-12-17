@@ -77,6 +77,7 @@ def main() -> None:
     convert.add_argument("--format", default="")
     for command in (convert, prepare):
         command.add_argument("--separator", default=SEPARATOR, help="Literal line separating RAG Markdown chunks")
+        command.add_argument("--include-review", action="store_true", help="Append quarantined cells for audit only")
         command.add_argument("--compact", action="store_true", help="Omit separate analytical appendices from RAG Markdown")
     convert.add_argument("--source", type=Path)
     convert.add_argument("--layout", choices=["auto", "original", "reflow"], default="auto")
@@ -161,7 +162,7 @@ def main() -> None:
                 max_chunk_tokens=args.max_chunk_tokens,
                 build_graph=not args.no_graph,
             )
-            evidence.save(args.target, separator=args.separator, detailed=not args.compact)
+            evidence.save(args.target, separator=args.separator, detailed=not args.compact, include_review=args.include_review)
             result = {"ok": True, "output": str(args.target), "quality_report": evidence.quality_report}
         elif args.operation in {"read", "convert"}:
             if (
@@ -186,8 +187,8 @@ def main() -> None:
                 if fmt == "tex":
                     fmt = "latex"
                 settings = {"source": args.source, "layout": args.layout} if fmt == "pdf" else {}
-                if fmt.lower().replace("-", "_") in {"rag_md", "rag_markdown"}:
-                    settings = {"separator": args.separator, "detailed": not args.compact}
+                if fmt.lower().replace("-", "_") in {"rag_md", "rag_markdown", "rag_md_review"}:
+                    settings = {"separator": args.separator, "detailed": not args.compact, "include_review": args.include_review}
                 data = document.render(fmt, **settings)
                 if not isinstance(data, (str, bytes)):
                     data = json.dumps(data, ensure_ascii=False)

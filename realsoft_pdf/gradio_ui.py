@@ -28,6 +28,7 @@ _FORMATS = {
     "epub": "كتاب إلكتروني · EPUB",
     "markdown": "Markdown",
     "rag_md": "Markdown تفصيلي للبحث · RAG MD",
+    "rag_md_review": "RAG MD مع ملحق القيم غير المتحقّق منها للمراجعة",
     "pre_ingestion": "أدلة قبل الإدخال · JSON",
     "structured_content": "بيانات منظّمة · JSON",
     "pdf": "PDF معاد التنسيق",
@@ -116,13 +117,14 @@ def _export(
 ) -> str:
     if fmt not in _FORMATS:
         raise ValueError("Unsupported format")
-    options = {"separator": separator, "detailed": detailed, "title": title} if fmt == "rag_md" else {}
+    options = {"separator": separator, "detailed": detailed, "title": title} if fmt in {"rag_md", "rag_md_review"} else {}
     data = doc.render(fmt, **options)
     if not isinstance(data, (bytes, str)):
         data = json.dumps(data, ensure_ascii=False, indent=2)
     ext = {
         "markdown": "md",
         "rag_md": "rag.md",
+        "rag_md_review": "rag.review.md",
         "structured_content": "json",
         "pre_ingestion": "pre_ingestion.json",
         "latex_zip": "tex.zip",
@@ -488,7 +490,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         )
         save.click(download, [state, fmt, separator, detailed, title], output, api_name="export_file")
         fmt.input(
-            lambda value: (gr.update(visible=value == "rag_md"), None),
+            lambda value: (gr.update(visible=value in {"rag_md", "rag_md_review"}), None),
             [fmt], [rag_options, output], show_progress="hidden"
         )
         for control in (separator, title, detailed):

@@ -45,7 +45,7 @@ For tables with verified merged cells, `table.cell_spans` records the zero-based
 
 Choose **RAG MD** in Gradio or request `format=rag_md` in the local HTTP viewer. Upload the resulting UTF-8 file alone. The text contains page references, labelled rows, headings, units, notes and available verified chart data. It has no embedded images or dependency on an assets directory. The regular Markdown export remains available for reading with images.
 
-Select **RAG MD** to edit the separator, optional title and comparison appendix checkbox in Gradio. Both web viewers start in focused mode, with changes beside the source values. Enable the checkbox for separate relationship, comparison and time series sections. Python, CLI and direct HTTP calls retain the detailed export by default.
+Select **RAG MD** to edit the separator, optional title and comparison appendix checkbox in Gradio. Both web viewers start in focused mode. Both modes put the original values, local relationships and available changes together in each row. Enable the checkbox for additional relationship, comparison and time series sections. Python, CLI and direct HTTP calls retain the detailed export by default.
 
 Use a distinctive single line and configure the retriever to split on that same literal line with zero overlap. Disable secondary fixed-width splitting when possible. The default marker is
 
@@ -82,7 +82,19 @@ The main section uses released passages, with partial rows marked. Repeated or c
 
 Both Markdown modes include a searchable guide before the first released row of each table. The guide and its rows share a reference such as `T5.1` for the first table on logical page five. Scope this reference to the current document and export. The PDF citation identifies the physical source page. Tables that contain multiple units get separate views so a percentage, a physical quantity and a currency are not presented as one measure.
 
-Use the guide to find a relevant table and its dimensions. Retrieve the matching rows by reference to answer a question. The guide shows representative labels and one comparison per view when the data supports one. A shared label points to another table for inspection and does not authorize a join. Partial tables are labelled. Fully withheld tables produce no searchable guide.
+Each row repeats its table reference, source location, available labels, hierarchy, units and applicable notes when split. Annual changes include the previous value and its source when it came from a different row. For other measurements, an inline comparison can show a peer with the same measure, unit, parent and fixed dimensions. The order of the source determines the neighbouring category. Labels repeated under different parents keep their full paths in the comparison sections. Shared labels link to other tables for inspection without asserting identity. Text passages can include matching table references when space permits.
+
+The guide shows representative labels and one comparison per view when the data supports one. Partial tables are labelled. Fully withheld tables produce no searchable guide. Where no supported comparison exists, the export preserves the source evidence without inventing a relationship.
+
+### Reviewing excluded cells
+
+The standard RAG file excludes quarantined values. For an audit copy, select **RAG MD مع ملحق القيم غير المتحقّق منها للمراجعة** in Gradio, request `format=rag_md_review` over HTTP, pass `include_review=True` to the Python Markdown exporter or use the CLI option below.
+
+```sh
+realsoft-pdf pre-ingest report.pdf audit.rag.md --include-review --separator="---CHUNK---"
+```
+
+This appends separate review-only chunks with original text from the extracted table matrix, row and column numbers, review reasons and available confidence scores. These cells never become comparison operands. A plain Markdown index can still retrieve the review chunks. Use the standard file for trusted answers or filter review chunks before retrieval. Keep the pre-ingestion JSON for exact source matrices, merged cells, blanks and quality records. Markdown cannot recover evidence missing at extraction.
 
 In the JSON and directory exports, `tables[].retrieval_metadata` holds the table reference, column paths, dataset parts, local dimension members, metric-specific fact IDs, example comparisons, hierarchy links, notes, checked arithmetic and related figures. The corresponding row chunks carry `table_ref`. The `analytics` section retains all observations and the existing comparison index. Optional graph-derived links are absent when graph construction is disabled.
 

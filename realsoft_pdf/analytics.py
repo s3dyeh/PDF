@@ -92,11 +92,15 @@ def _profile(rows: Rows, paths: list[list[str]]) -> tuple[list[int], bool, dict[
         elif any(any(ch.isalnum() for ch in s) for s in samples):
             axes.append(c)
 
-    # Only fold bilingual outer labels when the paired cells are one-to-one.
+    # Repeated labels can have different translations or numbering in different
+    # branches. Only fold pairs that are one-to-one within their source hierarchy.
     mirrored = False
     if len(axes) >= 2 and axes[0] == 0 and axes[-1] == last:
-        mirrored = paired
-        mirrored &= len({a for a, b in pairs}) == len(pairs) == len({b for a, b in pairs})
+        scoped = {
+            (tuple(row[0].get("ancestor_rows", [])), row[0]["value"], row[last]["value"])
+            for row in rows.values() if 0 in row and last in row
+        }
+        mirrored = paired and len({(p, a) for p, a, b in scoped}) == len(scoped) == len({(p, b) for p, a, b in scoped})
         if mirrored:
             axes.pop()
     return axes, mirrored, periods

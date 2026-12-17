@@ -764,7 +764,6 @@ class _Markdown:
         t = self.tables[p["table_id"]]
         context = self.context_label(p)
         profile = self.profiles[t["id"]]
-        context.insert(0, profile["ref"])
         if t["id"] in self.continues:
             context.append(self.tr("تكملة جدول صفحة", "Continues table on page") + f" PDF {self.continues[t['id']]}")
         numeric = [f for f in facts if "numeric_value" in f]
@@ -956,7 +955,8 @@ class _Markdown:
 
     def block(self, p: Record, title: str, body: str) -> str:
         path = self.local_path(p)
-        header = _join([path if path != title else "", self.cite(p), self.local_metadata.get(p["id"], "")])
+        ref = self.profiles[p["table_id"]]["ref"] if "table_id" in p else ""
+        header = _join([path if path != title else "", self.cite(p), ref, self.local_metadata.get(p["id"], "")])
         return f"# {header}\n\n### {title}\n\n{body.strip()}".strip()
 
     def passage(self, p: Record) -> list[str | Fragment]:

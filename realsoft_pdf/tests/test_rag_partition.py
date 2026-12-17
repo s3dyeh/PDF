@@ -164,3 +164,25 @@ def test_cli_uses_local_tokenizer(tokenizer: Path, tmp_path: Path, monkeypatch: 
     )
     main()
     assert target.read_text("utf8") == doc.render("rag_md", detailed=False, chunking=RagChunking(tokenizer, 512))
+
+
+def test_bilingual_context_only_uses_released_text(tokenizer: Path) -> None:
+    records = [
+        ("text", "يتناول الفصل طرق قياس درجة الحرارة في المحطات"),
+        ("paragraph_title", "الأدوات"),
+        ("text", "- حساس\n- مقياس"),
+        ("paragraph_title", "Introduction"),
+        ("text", "This chapter describes temperature measurement at weather stations."),
+        ("paragraph_title", "Instruments"),
+        ("text", "- Sensor\n- Gauge"),
+    ]
+    blocks = [Block(1, str(i), None, s, role=role) for i, (role, s) in enumerate(records)]
+    data = ParseResult([Page(0, "", "extracted", blocks)]).pre_ingest().to_dict()
+
+    def instruments() -> str:
+        text = rag_markdown(data, chunking=RagChunking(tokenizer, 512), detailed=False, separator="@@")
+        return next(c for c in text.split("@@") if "Gauge" in c and "حساس" in c)
+
+    assert "weather stations" in instruments()
+    next(p for p in data["passages"] if "weather stations" in p["text"])["requires_review"] = True
+    assert "weather stations" not in instruments()

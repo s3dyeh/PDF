@@ -26,8 +26,9 @@ with TestClient(application(), base_url=ORIGIN) as client:
     assert client.get("/", headers={"Origin": "https://unexpected.invalid"}).status_code == 403
     assert client.get("/health").json()["active"] == 0
     front = client.get("/")
-    assert front.status_code == 200 and "RealSoft PDF" in front.text
+    assert front.status_code == 200 and "S3dyeh PDF" in front.text
     cfg = client.get("/config").json()
+    assert cfg["title"] == "S3dyeh PDF | قارئ المستندات" and cfg["title"] in front.text
     print("Gradio", cfg["version"], "root", cfg.get("root"), "css", len(cfg.get("css") or ""))
     assert cfg.get("root", "").rstrip("/") == ORIGIN
     assert cfg["css"].strip() == _CSS.strip()
@@ -35,6 +36,7 @@ with TestClient(application(), base_url=ORIGIN) as client:
     assert {"upload", "range", "auto", "reader", "run", "save", "download", "find", "workspace"} <= components.keys()
     assert not {"tier", "options"}.intersection(components)
     assert "المعالجة على الخادم" in components["mast"]["props"]["value"]
+    assert "S3dyeh <em>PDF</em>" in components["mast"]["props"]["value"]
     assert any(d["api_name"] == "extract" for d in cfg["dependencies"])
     assert any(d["api_name"] == "export_file" for d in cfg["dependencies"])
     with pymupdf.open() as doc:

@@ -1,4 +1,4 @@
-# RealSoft PDF
+# S3dyeh PDF
 
 Read Arabic and English PDFs locally, extract tables and page coordinates, render pages and repair Arabic text selection. The package supports Python 3.11–3.14.
 

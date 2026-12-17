@@ -76,7 +76,7 @@ def load_pdf_runtime() -> PdfRuntime:
     ocr = _section(data, "ocr")
     local = _section(data, "local")
     if "packageDirectories" in local:
-        raise ValueError("PDF runtime uses the bundled RealSoft engine. Remove packageDirectories.")
+        raise ValueError("PDF runtime uses the bundled S3dyeh PDF engine. Remove packageDirectories.")
     return PdfRuntime(
         local_model_dir=_path(local.get("modelDirectory"), root),
         local_model_revision=_string(local.get("modelRevision")),

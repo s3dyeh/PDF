@@ -129,7 +129,7 @@ def _export(
         "pre_ingestion": "pre_ingestion.json",
         "latex_zip": "tex.zip",
     }.get(fmt, fmt)
-    target = folder / ("realsoft." + ext)
+    target = folder / ("s3dyeh-pdf." + ext)
     target.write_bytes(data.encode() if isinstance(data, str) else data)
     return str(target)
 
@@ -328,7 +328,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
             raise gr.Error(f"تعذّر التصدير. {exc}") from exc
 
     with gr.Blocks(
-        title="RealSoft PDF | قارئ المستندات", fill_width=True, analytics_enabled=False, delete_cache=(3600, 86400)
+        title="S3dyeh PDF | قارئ المستندات", fill_width=True, analytics_enabled=False, delete_cache=(3600, 86400)
     ) as app:
         state = gr.State(None, time_to_live=3600)
         choices = gr.State([])
@@ -336,7 +336,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         gr.HTML(
             f"""<header id="topbar" lang="ar">
             <div id="brand" dir="ltr"><span class="mark" aria-hidden="true"></span>
-            <span>RealSoft <em>PDF</em></span></div>
+            <span>S3dyeh <em>PDF</em></span></div>
             <h1>قارئ المستندات</h1>
             <span class="local">{"المعالجة على الخادم" if hosted else "المعالجة على جهازك"}</span>
             <span class="version" dir="ltr">v{escape(__version__)}</span></header>""",

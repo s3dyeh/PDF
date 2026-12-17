@@ -1,4 +1,4 @@
-"""RealSoft PDF local parsing and OCR."""
+"""S3dyeh PDF local parsing and OCR."""
 
 __version__ = "1.4.1"
 

@@ -148,7 +148,12 @@ def verify(tag: str) -> None:
         and "المعالجة على الخادم" in str(cfg),
         "PDF health or live Gradio checks failed",
     )
-    require(b"RealSoft PDF" in run(*curl, "-f", "-K", "-", url, data=auth), "Unexpected PDF page")
+    # A rollback can serve an earlier brand. Match the page to its own Gradio configuration.
+    title = cfg.get("title", "")
+    require(
+        title.endswith(" PDF | قارئ المستندات") and title.encode() in run(*curl, "-f", "-K", "-", url, data=auth),
+        "Unexpected PDF page",
+    )
     print("LIVE PASS", tag, flush=True)
 
 

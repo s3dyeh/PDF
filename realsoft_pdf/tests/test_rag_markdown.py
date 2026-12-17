@@ -34,7 +34,7 @@ def test_rag_markdown_surfaces_and_plain_export(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         evidence.save(tmp_path / "report.md")
     target = Path(_export(doc, "rag_md", tmp_path))
-    assert target.name == "realsoft.rag.md" and target.read_text("utf8") == text
+    assert target.name == "s3dyeh-pdf.rag.md" and target.read_text("utf8") == text
 
 
 def test_held_values_and_suggestions_never_resurface() -> None:

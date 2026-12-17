@@ -14,6 +14,98 @@ def report(*tables: Table) -> ParseResult:
     return ParseResult(pages)
 
 
+def test_plain_text_search_finds_year_panel_without_heading_weights() -> None:
+    rows = [
+        ["Class", "Soil", "Water", "Years", "المجموعة"],
+        ["A", "212", "123", "2014", "أ"],
+        ["A", "222", "125", "2015", "أ"],
+        ["B", "213", "134", "2014", "ب"],
+        ["B", "215", "128", "2015", "ب"],
+        ["Total", "425", "257", "2014", "الجملة"],
+        ["Total", "437", "253", "2015", "الجملة"],
+    ]
+    data = report(Table(1, "t", None, "", rows, 1, [], "sample.csv")).pre_ingest().to_dict()
+    md = rag_markdown(data, detailed=False, separator="---split---")
+    parts = md.replace("### ", "").split("---split---")
+    # All row keywords have the same weight. Exact ties retain file order.
+    words = {"Class", "Soil", "Water", "2014", "2015", "Total"}
+    top = sorted(parts, key=lambda c: len(words.intersection(c.split())), reverse=True)[:3]
+    summary = next(p for p in top if "Column totals" in p)
+    assert "Soil | 425 | 437" in summary and "Water | 257 | 253" in summary
+    assert "2014 (صف 6)" in summary and "2015 (صف 7)" in summary
+    assert "PDF 1" in summary and "million OMR" in summary
+    assert any("Class = B" in p and "Water | 134 | 128" in p for p in parts)
+    assert all("### " not in part and _count(part) <= 256 for part in parts)
+    next(p for p in data["passages"] if p.get("row") == 6)["requires_review"] = True
+    redacted = rag_markdown(data, detailed=False)
+    assert "Column totals" not in redacted and "437" not in redacted and "425" in redacted
+
+
+def test_year_panel_rejects_mixed_measurements_or_conflicting_dates() -> None:
+    rows = [
+        ["Class", "Wells", "Fields", "Years", "المجموعة"],
+        ["North", "205", "320", "2016", "شمال"],
+        ["North", "210", "331", "2017", "شمال"],
+        ["South", "110", "220", "2016", "جنوب"],
+        ["South", "121", "225", "2017", "جنوب"],
+    ]
+    data = report(Table(1, "t", None, "", rows, 1, [], "sample.csv")).pre_ingest().to_dict()
+
+    def render() -> str:
+        return rag_markdown(data, detailed=False)
+
+    assert "Wells | 205 | 210" in render()
+    fact = next(f for f in data["table_facts"] if f["value"] == "210")
+    old = fact.copy()
+    fact["year"] = 2016
+    assert "Wells | 205 | 210" not in render()
+    fact.update(old)
+    fact.update(unit_en="kg", unit_ar="كغ")
+    assert "Wells | 205 | 210" not in render()
+    assert "Fields | 220 | 225" in render()
+
+
+def test_series_preserves_mixed_status_per_cell_and_currency_from_text() -> None:
+    grid = Table(
+        1,
+        "t",
+        None,
+        "",
+        [
+            ["Item", "2007", "2008"],
+            ["Travel:", "34", "42"],
+            ["Local", "10", "21"],
+            ["Rail", "24", "21"],
+            ["Food:", "16", "18"],
+            ["Lunch", "12", "14"],
+            ["Snacks", "4", "4"],
+            ["Total", "50", "60"],
+            ["Margin", "80", "70"],
+        ],
+        1,
+        [],
+        "sample.csv",
+    )
+    blocks = [
+        Block(1, "p", None, "Figures use US dollars.", role="text"),
+        Block(1, "u", None, "million USD", role="unit"),
+        grid,
+    ]
+    data = ParseResult([Page(0, "", "extracted", blocks)]).pre_ingest().to_dict()
+    next(f for f in data["table_facts"] if f["value"] == "42")["data_status"] = "revised"
+
+    def overview() -> str:
+        return next(
+            p for p in rag_markdown(data, detailed=False, separator="@@").split("@@") if "Annual comparison" in p
+        )
+
+    panel = overview()
+    assert "million USD (US dollars)" in panel
+    assert "Travel | 34 | 42 (revised)" in panel and "2008 (revised)" not in panel
+    next(p for p in data["passages"] if p["role"] == "text")["requires_review"] = True
+    assert "US dollars" not in overview()
+
+
 def test_classification_grid_pairs_only_complete_same_unit_years() -> None:
     rows = [
         ["Label", "Current", "Prior", "Years", "البيان"],

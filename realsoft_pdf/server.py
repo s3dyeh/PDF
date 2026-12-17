@@ -32,14 +32,14 @@ _TYPES = {
     "latex": "text/plain",
 }
 _UI = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>قارئ المستندات | RealSoft</title>
+<title>S3dyeh PDF | قارئ المستندات</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f4f6f4;color:#163639;font:17px/1.7 system-ui}main{max-width:970px;margin:auto;padding:5vh 4vw}
 header{border-bottom:2px solid #196460;display:flex;justify-content:space-between;align-items:center}small{color:#146561}
 section{background:white;padding:1.4em;margin:1.3em 0;border:1px solid #dce5e1;border-radius:10px}
 form,nav{display:flex;gap:1em;flex-wrap:wrap;align-items:end}input,button,select,a{font:inherit;border:1px solid #9db8b3;padding:.4em .7em;border-radius:6px;max-width:100%}
 label{display:grid;gap:.35em}button{cursor:pointer;background:#145e59;color:white}button:disabled{opacity:.5}a{color:#17544f;text-decoration:none}pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}nav{font-size:14px}strong{color:#17544f}
-</style><main><header><h1>قارئ المستندات</h1><small>RealSoft PDF</small></header>
+</style><main><header><h1>قارئ المستندات</h1><small dir="ltr">S3dyeh PDF</small></header>
 <section><form id="upload"><label>اختر ملفاً من جهازك<input required type="file" id="file"></label><label>الصفحات<input id="pages" size="10" dir="ltr" placeholder="1,3-5"></label>
 <label>مستوى التحليل<select id="tier"><option value="flash">سريع</option><option value="basic">تخطيط</option><option value="standard">بصري</option><option value="advanced">متقدّم</option></select></label><button id="start">استخراج</button></form>
 <label>فاصل مقاطع RAG Markdown<input id="separator" value="%%%%%%%%%%%%%%" dir="ltr"></label>
@@ -86,7 +86,7 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
             sources.clear()
             parser.close()
 
-    app = FastAPI(title="RealSoft PDF", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title="S3dyeh PDF", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"])
 
     @app.get("/")

@@ -1,4 +1,4 @@
-"""Run local PDF extraction with optional, bounded RealSoft recovery."""
+"""Run local PDF extraction with optional, bounded S3dyeh PDF recovery."""
 
 from __future__ import annotations
 

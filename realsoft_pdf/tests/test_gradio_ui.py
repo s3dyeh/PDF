@@ -102,6 +102,9 @@ def test_gradio_uses_fixed_reading_settings(
     factory = Mock(return_value=parser)
     monkeypatch.setattr(gradio_ui, "DocumentParser", factory)
     app = gradio_ui.create_ui()
+    assert app.config["title"] == "S3dyeh PDF | قارئ المستندات"
+    mast = next(c["props"]["value"] for c in app.config["components"] if c["props"].get("elem_id") == "mast")
+    assert "S3dyeh <em>PDF</em>" in mast
     assert received == [config]
     factory.assert_called_once_with(config=config)
     ids = {c["props"].get("elem_id") for c in app.config["components"]}

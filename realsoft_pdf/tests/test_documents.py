@@ -196,7 +196,9 @@ def test_loopback_service() -> None:
 
     with TestClient(create_app(max_bytes=1024)) as client:
         headers = {"Content-Type": "application/octet-stream"}
-        assert 'dir="rtl"' in client.get("/").text
+        html = client.get("/").text
+        assert 'dir="rtl"' in html and "<title>S3dyeh PDF | قارئ المستندات</title>" in html
+        assert client.app.title == "S3dyeh PDF"
         assert client.post("/parse?suffix=csv", content=b"a" * 1025, headers=headers).status_code == 413
         assert client.post("/parse?suffix=csv", content=b"a").status_code == 415
         response = client.post("/parse?suffix=csv", headers=headers, content=TITLE.encode())

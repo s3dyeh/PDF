@@ -1,4 +1,4 @@
-"""Map local RealSoft PDF blocks to evidence and original page coordinates."""
+"""Map local S3dyeh PDF blocks to evidence and original page coordinates."""
 
 from __future__ import annotations
 
@@ -35,11 +35,11 @@ LocalMode = Literal["txt", "ocr"]
 
 
 class PdfEngineUnavailableError(RuntimeError):
-    """The configured local RealSoft runtime could not start."""
+    """The configured local S3dyeh PDF runtime could not start."""
 
 
 def extract_local(path: Path, requested_pages: list[int], *, force_ocr: bool = False) -> dict[str, Any]:
-    """Run the isolated RealSoft worker on original physical pages."""
+    """Run the isolated S3dyeh PDF worker on original physical pages."""
     with pymupdf.open(path) as pdf:
         if pdf.needs_pass and not pdf.authenticate(""):
             return {"ok": False, "error": "encryptedPdf"}
@@ -68,7 +68,7 @@ def extract_local(path: Path, requested_pages: list[int], *, force_ocr: bool = F
         for item in items:
             index = item.get("page_idx")
             if type(index) is not int or index + 1 not in modes:
-                raise ValueError("RealSoft returned a block outside the requested pages")
+                raise ValueError("S3dyeh PDF returned a block outside the requested pages")
             page_number = index + 1
             if item.get("retried"):
                 reports[page_number]["line_retries"] += 1
@@ -278,7 +278,7 @@ def _analyze(path: Path, modes: dict[int, LocalMode]) -> tuple[list[dict[str, An
     model_dir = runtime.local_model_dir
     model_revision = runtime.local_model_revision
     if not model_dir or not model_revision or not Path(model_dir).is_dir():
-        raise PdfEngineUnavailableError("RealSoft requires a configured local model directory and revision")
+        raise PdfEngineUnavailableError("S3dyeh PDF requires a configured local model directory and revision")
     from . import __version__
     from .engine import analyze_pages
 

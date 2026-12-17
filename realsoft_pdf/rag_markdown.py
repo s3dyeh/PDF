@@ -12,8 +12,8 @@ from typing import Any
 from .analytics import period_labels
 from .evidence_chunks import _count, _pieces
 from .partition import optimal_ranges
-from .rag_grids import annual_grids, rank_changes, series_grid
-from .semantic_facts import _scoped_units, _unit
+from .rag_grids import annual_grids, period_panels, rank_changes, series_grid
+from .semantic_facts import _PATTERN, _scoped_units, _unit
 from .statistical_checks import _role
 from .table_metadata import table_profiles
 
@@ -21,6 +21,7 @@ Record = dict[str, Any]
 SEPARATOR = "%%%%%%%%%%%%%%"
 _RESIDUAL = re.compile(r"others?(?:\s+\w+)?|[أا]خر[ىي]|(?:ال)?دول (?:ال)?[أا]خر[ىي]", re.I)
 _ABBREVIATION = re.compile(r"(?<!\w)(?:[A-Z](?:\.[A-Z])+|[A-Z]{2,})(?!\w)")
+_UNIT_MENTION = re.compile(_PATTERN.pattern, re.I)
 
 
 def _separate(chunks: list[str], separator: str) -> str:
@@ -77,6 +78,7 @@ class _Markdown:
             if f["passage_id"] in self.passages:
                 self.rows[f["passage_id"]].append(f)
                 self.facts[f["id"]] = f
+        self.currency_names = self.currency_labels()
         self.tables = {t["id"]: t for t in data["tables"]}
         # Recheck eligibility when reading a saved export, including older files
         # or records whose review flags have changed since preparation.
@@ -156,6 +158,11 @@ class _Markdown:
                     fixed = tuple(sorted((d, v) for d, v in coords.items() if d != axis))
                     key = o["measure_id"], axis, self.members[mid]["level"], fixed
                     self.groups[key].append((mid, self.facts[o["fact_id"]]))
+        self.spellings = defaultdict(set)
+        for mid in self.member_tables:
+            member = self.members[mid]
+            for alias in member.get("aliases", ()):
+                self.spellings[member["label"].casefold(), alias.replace("ة", "ه")].add(alias)
         self.comparisons = defaultdict(dict)
         for (_, axis, level, _), items in self.groups.items():
             if len(items) < 2 or self.dims[axis]["kind"] == "time" or level < 0:
@@ -196,6 +203,22 @@ class _Markdown:
                 self.notes[source].add(edge["passage_id"])
             elif relation in {"has_component", "has_numerator", "has_denominator"}:
                 self.calculations[source, edge["check_index"], edge["rule"]].append(edge)
+
+    def currency_labels(self) -> dict[str, str]:
+        """Use a spelled-out name only if the text and a released cell agree on its code."""
+        names = {}
+        currencies = {f["currency"] for f in self.facts.values() if f.get("currency")}
+        for p in self.passages.values():
+            if not currencies:
+                break
+            if p["role"] not in {"text", "body", "paragraph"} or "table_id" in p or "figure_id" in p:
+                continue
+            for match in _UNIT_MENTION.finditer(p["text"]):
+                name = match[0]
+                if " " in name and name.isascii() and (u := _unit(name)) and u.code in currencies:
+                    names[u.code] = _plain(name)
+                    currencies.remove(u.code)
+        return names
 
     def tr(self, ar: str, en: str) -> str:
         return ar if self.ar else en
@@ -462,6 +485,7 @@ class _Markdown:
             panels[key].setdefault(member, []).append((f, alias))
 
         output = []
+        overviews = []
         series = defaultdict(dict)
         for (tid, metric, year, _, fixed), entries in panels.items():
             if any(len(items) != 1 for items in entries.values()):
@@ -558,7 +582,14 @@ class _Markdown:
                 heading = self.tr("الحصة المحسوبة من الإجمالي · نسبة كل بند · ", "") + "Calculated share of total"
                 names = [_join([self.member(m), self.member(a) if a else ""]) for (m, _, a), _ in ordered]
                 if _count(_join(names)) <= self.budget // 5:
-                    heading += " · " + _join(names)
+                    # Keep the verbatim member names on the lines below.
+                    # In the prose heading use a natural Arabic enumeration.
+                    arabic = [self.member(a).lstrip("- ") for (_, _, a), _ in ordered if a]
+                    if len(arabic) == len(ordered) and all(re.match("[ء-ي]", s) for s in arabic):
+                        heading += " · " + _join([self.member(m) for (m, _, _), _ in ordered], ", ")
+                        heading += " · " + "، ".join(arabic[:-1]) + " و" + arabic[-1]
+                    else:
+                        heading += " · " + _join(names)
                 elif len(ordered) > 1:
                     heading += " · " + self.tr("أكبر قيمة · ", "") + "Highest value · " + self.preview(names[:1])
                 display = _value(target)
@@ -588,13 +619,21 @@ class _Markdown:
                     name = _join([self.member(mid), self.member(alias) if alias else ""])
                     row = self.tr("صف", "row") + f" {fact['row'] + 1}"
                     lines.append(f"- {name} = {_value(fact)} · {value * 100 / base:.2f}% · {row}")
+                if self.members[parent]["level"] == 0 and not self.tables[tid].get("percentage_pairs"):
+                    intro = self.opening([label, context])
+                    if (
+                        intro
+                        and _count(self.source) + _count(header) + sum(map(_count, lines)) + _count(intro) + 4
+                        <= self.budget
+                    ):
+                        header += "\n\n" + intro
                 parts = self.pack(header, lines)
                 # A leader is already named in the initial heading. Do not
                 # promote it on pages of lower-ranked observations.
                 if len(parts) > 1 and _count(_join(names)) > self.budget // 5:
                     subheading = heading.split(self.tr("أكبر قيمة · ", "") + "Highest value · ")[0].rstrip(" ·")
                     parts[1:] = [part.replace(heading, subheading, 1) for part in parts[1:]]
-                output.extend(parts)
+                (overviews if self.members[parent]["level"] == -1 else output).extend(parts)
         grids = []
         for (metric, primary), periods in series.items():
             if all(len(rows) == 1 for rows in periods.values()):
@@ -606,7 +645,7 @@ class _Markdown:
                         self.metric_label(self.measures[metric]),
                     )
                 )
-        return grids + output
+        return grids + overviews + output
 
     def row_links(self, tid: str, facts: list[Record], available: int) -> list[str]:
         """Only refer to dimensions, equations and shared labels witnessed by this row."""
@@ -656,6 +695,18 @@ class _Markdown:
                 selected.append(link)
                 available -= size
         return selected
+
+    def residual_row(self, p: Record) -> bool:
+        """Keep top-level residuals searchable separately from named members."""
+        tid = p.get("table_id")
+        if not tid or not self.tables[tid].get("percentage_pairs"):
+            return False
+        facts = self.rows[p["id"]]
+        return any(
+            f["column"] == 0 and _RESIDUAL.fullmatch(re.sub(r"^\d+\s*[.)-]?\s*", "", f["value"].strip())) for f in facts
+        ) and not any(
+            self.members[mid].get("parent_id") for f in facts for mid in self.coordinates.get(f["id"], {}).values()
+        )
 
     def row(self, p: Record) -> list[str]:
         facts = self.rows[p["id"]]
@@ -755,11 +806,7 @@ class _Markdown:
             title = self.tr("صف ملتبس", "Ambiguous row") + " · " + profile["ref"]
         if t.get("percentage_pairs") and numeric:
             context.append(self.tr("القيمة والحصة المنشورة", "Published value and share"))
-            if not ancestors and any(
-                _RESIDUAL.fullmatch(re.sub(r"^\d+\s*[.)-]?\s*", "", f["value"].strip()))
-                for f in facts
-                if f["column"] == 0
-            ):
+            if self.residual_row(p):
                 dates = sorted({f["year"] for f in numeric if f.get("year")})
                 title += self.tr(" · بند مجمّع · القيمة والحصة", "") + " · Listed aggregate value and share"
                 title += " · " + ", ".join(map(str, dates))
@@ -963,10 +1010,12 @@ class _Markdown:
             result.extend(self.pack(f"### {heading}\n\n{title}", lines, keys))
         return result
 
-    def annual_views(self) -> list[str]:
+    def annual_views(self) -> tuple[list[str], list[str], list[str]]:
         """Index sibling values, time comparisons and same-label evidence without joins."""
         result = []
         linked = defaultdict(list)
+        summaries = []
+        leaders = []
         paired = {}
         for tid, table in self.tables.items():
             pairs = dict((amount, pct) for pct, amount in table.get("percentage_pairs", []))
@@ -1033,8 +1082,13 @@ class _Markdown:
                     ]
                     if len(candidates) == 1 and _units(candidates[0]) == _units(group[0][1]):
                         reported = candidates[0]
-                result.extend(self.rank_group(group, measure, parent, year, paired, total, reported, residuals[parent]))
+                blocks = self.rank_group(group, measure, parent, year, paired, total, reported, residuals[parent])
+                if reported or not parent and residuals[parent] and all(f["id"] in paired for _, f in group):
+                    (summaries if reported else leaders).extend(blocks[:1])
+                    blocks = blocks[1:]
+                result.extend(blocks)
 
+        lookups = []
         for (_, year, unit), matches in linked.items():
             # Matching spellings are retrieval clues. Keep source scopes and
             # conflicting amounts visible. Never add them or infer identity.
@@ -1046,7 +1100,7 @@ class _Markdown:
             words = name.split()
             if len(words) >= 3 and all(w.istitle() for w in words):
                 aliases.append("".join(w[0] for w in words))
-            heading = _join([_plain(name), *map(_plain, aliases), year, unit])
+            heading = _join([_plain(name), *map(_plain, aliases), self.tr("عام ", "") + year, unit])
             warning = self.tr(
                 "نفس الاسم في جداول مختلفة. لا تجمع القيم تلقائياً.",
                 "Matching label across tables. Do not sum these values automatically.",
@@ -1063,8 +1117,8 @@ class _Markdown:
             intro = self.opening(lines)
             if intro and len(self.pack(header + "\n\n" + intro, lines)) == 1:
                 header += "\n\n" + intro
-            result.extend(self.pack(header, lines))
-        return result
+            lookups.extend(self.pack(header, lines))
+        return summaries, lookups, leaders + result
 
     def numbered_sums(self, items: list[tuple[str, Record]], measure: Record, year: str) -> list[str]:
         """Follow explicit numbered sums within a dataset, including continued tables."""
@@ -1143,6 +1197,12 @@ class _Markdown:
         if not unit or any(_units(f) != unit for _, f in group) or (total and _units(total) != unit):
             return []
         scope = self.lineage(parent) if parent else ""
+        if parent:
+            member = self.members[parent]
+            for alias in member.get("aliases", ()):
+                for other in sorted(self.spellings[member["label"].casefold(), alias.replace("ة", "ه")]):
+                    if other != alias:
+                        scope += " · " + self.tr("تهجئة أخرى", "Alternate spelling") + " · " + _plain(other)
         caption = self.metric_label(measure)
         tables = list(dict.fromkeys(f["table_id"] for _, f in group))
         refs = _join([self.profiles[k]["ref"] + f" PDF {self.tables[k]['source_page']}" for k in tables])
@@ -1169,6 +1229,26 @@ class _Markdown:
             if share := paired.get(reported["id"]):
                 context += " · " + _value(share) + ("" if share["value"].endswith(("%", "٪")) else "%")
             context += " · " + self.fact_cite(reported)
+            # Compare the printed parent with the displayed lines only. A
+            # rounding discrepancy must never replace the reported amount.
+            if not residuals and all(f["id"] in paired for _, f in group):
+                values = [Decimal(f["numeric_value"]) for _, f in group]
+                target = Decimal(reported["numeric_value"])
+                gap = sum(values) - target
+                resolution = min(v.as_tuple().exponent for v in [*values, target])
+                if (
+                    target > 0
+                    and min(values) >= 0
+                    and abs(gap) * 100 <= target
+                    and abs(gap) <= Decimal(1).scaleb(resolution) * (len(values) + 1) / 2
+                ):
+                    context += (
+                        "\n\n"
+                        + self.tr("القيمة المجمعة للبنود المدرجة · ", "")
+                        + "Combined listed value = "
+                        + f"{sum(values):,f}"
+                    )
+                    context += self.tr(" · الفرق عن المنشور ", " · Difference from reported ") + f"{gap:+,f}"
         if all(f["id"] in paired for _, f in group):
             title += self.tr(" · القيمة والحصة", "") + " · Value and share"
         column = _join([_plain(s) for s in measure["header"] if not _unit(s)])
@@ -1182,8 +1262,11 @@ class _Markdown:
             gap = sum(Decimal(f["numeric_value"]) for _, f in group) - Decimal(total["numeric_value"])
             if gap:
                 context += self.tr(" · فرق مجموع البنود عن الإجمالي ", " · Sum minus total ") + f"{gap:+,f}"
+        # Keep each amount and its published share anchored to their year
+        # even when a reader indexes an individual line from a parent group.
         for mid, f in sorted(group, key=lambda item: Decimal(item[1]["numeric_value"]), reverse=True):
-            line = f"- {label(mid)} = {_value(f)}"
+            key = _join([label(mid), year]) if reported and f["id"] in paired else label(mid)
+            line = f"- {key} = {_value(f)}"
             if pct := paired.get(f["id"]):
                 line += " · " + _value(pct) + ("" if pct["value"].endswith(("%", "٪")) else "%")
             elif total:
@@ -1219,7 +1302,7 @@ class _Markdown:
             heading = _join([scope, date, title, caption])
             detail = context.removeprefix(caption + " · ")
             if reported:
-                heading += self.tr(" · أكبر القيم", " · Largest values")
+                heading += self.tr(" · أكبر القيم · ", " · ") + "Largest values"
         header = "### " + heading + "\n\n" + detail
         if parent and residuals and all(_units(f) == unit for _, f in residuals):
             other = self.tr("بند مجمع خارج الترتيب", "Aggregate excluded from ranking")
@@ -1251,7 +1334,7 @@ class _Markdown:
                     header += " · " + self.tr(
                         "كل سطر لنفس مركز الترتيب (الجدول والصف)", "One rank per line (table and row)"
                     )
-                    output.extend(rank_changes(self, group, header))
+                    output = rank_changes(self, group, header) + output
                 lines = []
                 for mid, f in group:
                     pct = paired[f["id"]]
@@ -1609,6 +1692,11 @@ class _Markdown:
         sections = ["\n\n".join(overview)] if detailed or report.get("unresolved_pages") else []
         introduced = set()
         terminology = self.terminology()
+        highlights = []
+        pages = []
+        # In focused exports lead with compact evidence, then the source
+        # pages. Readers with uniform term weights often return ties in file
+        # order. A summary retains its own page and table references.
         for page, passages in groupby(self.data["passages"], key=lambda p: p["page"]):
             head = "## " + self.tr("صفحة", "Page") + f" {page}"
             prose = []
@@ -1640,20 +1728,44 @@ class _Markdown:
                     if (tid := p.get("table_id")) and tid not in introduced:
                         blocks.extend(self.table_guide(tid))
                         introduced.add(tid)
-                    blocks.extend(self.passage(p))
+                    if not detailed and (self.residual_row(p) or p.get("figure_id")):
+                        highlights.extend(self.passage(p))
+                    else:
+                        blocks.extend(self.passage(p))
             if prose:
                 blocks.extend(self.prose(prose))
             if blocks:
                 blocks[0] = head + "\n\n" + blocks[0]
-            sections.extend(blocks)
+            pages.extend(blocks)
             if self.ar:
-                sections.extend(self.parallel_lists(page_items))
-            sections.extend(terminology.get(page, ()))
+                pages.extend(self.parallel_lists(page_items))
+            if detailed:
+                pages.extend(terminology.get(page, ()))
         with localcontext() as ctx:
             ctx.prec = 100
-            sections.extend(self.breakdowns())
-            sections.extend(annual_grids(self))
-            sections.extend(self.annual_views())
+            totals, details = period_panels(self)
+            summaries, lookups, ranks = self.annual_views()
+            if detailed:
+                sections.extend(pages)
+                sections.extend(self.breakdowns())
+                sections.extend(totals)
+                sections.extend(details)
+                sections.extend(annual_grids(self))
+                sections.extend(summaries)
+                sections.extend(lookups)
+                sections.extend(ranks)
+            else:
+                for blocks in terminology.values():
+                    sections.extend(reversed(blocks))
+                sections.extend(highlights)
+                sections.extend(self.breakdowns())
+                sections.extend(annual_grids(self))
+                sections.extend(totals)
+                sections.extend(lookups)
+                sections.extend(summaries)
+                sections.extend(details)
+                sections.extend(ranks)
+                sections.extend(pages)
             appendices = [
                 (self.tr("فهرس الروابط اللفظية", "Text and table references"), self.mentions),
                 (self.tr("العلاقات الحسابية الموثّقة", "Checked arithmetic relationships"), self.relationships),

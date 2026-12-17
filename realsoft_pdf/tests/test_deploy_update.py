@@ -122,15 +122,17 @@ class Host:
             assert b"Authorization: Basic" in data
             if args[-1].endswith("/health"):
                 return b'{"version":"1.4.0"}'
+            title = ("Legacy" if self.image == OLD else "S3dyeh") + " PDF | قارئ المستندات"
             if args[-1].endswith("/config"):
                 return json.dumps(
                     {
                         "root": "https://" + update.SITE,
+                        "title": title,
                         "label": "المعالجة على الخادم",
                         "components": [{"props": {"elem_id": x}} for x in ["workspace", "reader", "upload", "save"]],
                     }
                 ).encode()
-            return b"RealSoft PDF"
+            return title.encode()
         pytest.fail(f"Unexpected command {args[:3]}")
 
 

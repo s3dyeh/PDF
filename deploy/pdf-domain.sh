@@ -107,7 +107,7 @@ else:
     raise SystemExit("Anonymous access was not rejected")
 headers["Authorization"]="Basic "+base64.b64encode(b"pdf:"+sys.stdin.buffer.read().strip()).decode()
 r=u.urlopen(u.Request(url,headers=headers),timeout=8)
-if r.status!=200 or b"RealSoft PDF" not in r.read(): raise SystemExit("Authenticated viewer failed")
+if r.status!=200 or "قارئ المستندات".encode() not in r.read(): raise SystemExit("Authenticated viewer failed")
 print("AUTH PASS")' < pdf.password
 }
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=RealSoft PDF viewer and API
+Description=S3dyeh PDF viewer and API
 After=network.target
 
 [Service]

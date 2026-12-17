@@ -96,6 +96,18 @@ realsoft-pdf pre-ingest report.pdf audit.rag.md --include-review --separator="--
 
 This appends separate review-only chunks with original text from the extracted table matrix, row and column numbers, review reasons and available confidence scores. These cells never become comparison operands. A plain Markdown index can still retrieve the review chunks. Use the standard file for trusted answers or filter review chunks before retrieval. Keep the pre-ingestion JSON for exact source matrices, merged cells, blanks and quality records. Markdown cannot recover evidence missing at extraction.
 
+### Testing retrieval on the foreign trade example
+
+The Markdown export groups eligible child values by their published parent, measure, column and year. It calculates shares against the printed denominator when the breakdown reconciles within rounding tolerance and shows any difference. For a multi-year row with the same baseline source, the citation appears once per chunk so related columns have room to stay together.
+
+Run the local retrieval check on the focused export of the 22-page Oman foreign trade PDF. Supply the same separator used at export.
+
+```sh
+python tools/check_trade_questions.py trade.rag.md --top-k 5 --report retrieval.json
+```
+
+This development benchmark scores the ten bilingual examples in `tools/trade_questions.json`. It ranks Markdown chunks with a local keyword scorer, then checks the required source labels and values in the results. A question may need multiple chunks. The benchmark measures evidence availability for these examples. Test answer generation separately with your own retriever and model.
+
 In the JSON and directory exports, `tables[].retrieval_metadata` holds the table reference, column paths, dataset parts, local dimension members, metric-specific fact IDs, example comparisons, hierarchy links, notes, checked arithmetic and related figures. The corresponding row chunks carry `table_ref`. The `analytics` section retains all observations and the existing comparison index. Optional graph-derived links are absent when graph construction is disabled.
 
 Each comparison varies one dimension within the same table, metric, unit and structural level, holding the other dimensions fixed. The example includes both fact IDs and zero-based source coordinates. A time example compares the latest two observed periods of a representative group, which can have a gap. Only the annual change section requires consecutive years. Ambiguous coordinates do not supply examples.

@@ -234,6 +234,69 @@ def test_chart_titles_and_cells_replace_ticks() -> None:
     assert "999" not in text and "base64" not in text
 
 
+def test_sibling_share_uses_the_printed_denominator_and_discloses_rounding() -> None:
+    rows = [
+        ["Route", "2024"],
+        ["First :-", "601"],
+        ["Red", "601"],
+        ["Second :-", "400"],
+        ["Blue", "400"],
+        ["Total", "1000"],
+    ]
+    doc = ParseResult([Page(0, "", "extracted", [Table(1, "g", None, "", rows, 1, [], "g.csv")])])
+    text = doc.render("rag_md", separator="=====", detailed=False)
+    part = next(c for c in text.split("=====") if "Calculated share of total" in c)
+    assert "2024" in part and "1000 · PDF 1" in part and "Sum minus total +1" in part
+    assert "First = 601 · 60.10%" in part and "Second = 400 · 40.00%" in part
+    assert "Red" not in part and "Blue" not in part
+    rows[-1][1] = "1200"
+    assert "Calculated share of total" not in doc.render("rag_md")
+
+
+def test_hierarchy_breakdown_stops_at_total_and_does_not_cross_units() -> None:
+    rows = [
+        ["Item", "2024"],
+        ["Group A :-", "40"],
+        ["West", "24"],
+        ["East", "16"],
+        ["Output (MWH)", "300"],
+        ["Group B :-", "15"],
+        ["South", "15"],
+        ["Total", "55"],
+        ["Independent series", "9"],
+    ]
+    blocks = [Block(1, "unit", None, "million OMR", role="unit"), Table(1, "t", None, "", rows, 1, [], "t.csv")]
+    doc = ParseResult([Page(0, "", "extracted", blocks)])
+    md = doc.render("rag_md", separator="---CUT---")
+    assert "Group B › Independent series" not in md
+    part = next(c for c in md.split("---CUT---") if "Group A · 2024 · Calculated share" in c)
+    assert "West = 24 · 60.00%" in part and "East = 16 · 40.00%" in part and "MWH" not in part
+
+
+def test_merged_yearly_total_keeps_its_label_and_excludes_overall_value_from_peak() -> None:
+    rows = [
+        ["Code", "Name", "Total", "Blue", "Red", "Year"],
+        ["Grand Total", "", "150", "100", "50", "2022"],
+        ["", "", "130", "50", "80", "2023"],
+    ]
+    grid = Table(1, "g", None, "", rows, 1, [], "g.csv", cell_spans=[[1, 0, 2, 2]])
+    doc = ParseResult([Page(0, "", "extracted", [Block(1, "unit", None, "million OMR", role="unit"), grid])])
+    md = doc.render("rag_md", separator="@@@", detailed=False)
+    part = next(c for c in md.split("@@@") if "### Code = Grand Total" in c and "Year = 2023" in c)
+    assert "Highest listed value excluding total · Red = 80" in part
+    assert "Total = 130" in part and "Blue = 50" in part
+
+
+def test_sign_labels_retain_note_and_never_use_withheld_text() -> None:
+    rows = [["Series", "2023"], ["Increase (+) / decrease (-)", "-50"]]
+    blocks = [Table(1, "t", None, "", rows, 1, [], "t.csv"), Block(1, "note", None, "Note: source convention.")]
+    data = ParseResult([Page(0, "", "extracted", blocks)]).pre_ingest().to_dict()
+    md = rag_markdown(data, separator="@@@", detailed=False)
+    assert "source convention" in next(c for c in md.split("@@@") if "minus sign" in c)
+    next(p for p in data["passages"] if "source convention" in p["text"])["requires_review"] = True
+    assert "source convention" not in rag_markdown(data)
+
+
 def test_arabic_and_wide_rows_preserve_context() -> None:
     rows = [["الفئة", *map(str, range(2012, 2024))], ["أزرق", *map(str, range(1, 13))]]
     doc = ParseResult([Page(0, "", "extracted", [Table(1, "t", None, "", rows, 1, [], "t.csv")])])

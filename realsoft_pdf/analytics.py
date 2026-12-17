@@ -98,7 +98,8 @@ def _profile(rows: Rows, paths: list[list[str]]) -> tuple[list[int], bool, dict[
     if len(axes) >= 2 and axes[0] == 0 and axes[-1] == last:
         scoped = {
             (tuple(row[0].get("ancestor_rows", [])), row[0]["value"], row[last]["value"])
-            for row in rows.values() if 0 in row and last in row
+            for row in rows.values()
+            if 0 in row and last in row
         }
         mirrored = paired and len({(p, a) for p, a, b in scoped}) == len(scoped) == len({(p, b) for p, a, b in scoped})
         if mirrored:
@@ -147,6 +148,44 @@ def _header_axes(paths: list[list[str]], numeric: set[int]) -> dict[tuple[int, i
                 if len(siblings) > 1 and all(not _period(x) for x in siblings):
                     roles[c, i] = f"header {i + 1}"
     return roles
+
+
+def period_labels(table: Record, rows: Rows) -> dict[int, tuple[str, ...]]:
+    """Recover a repeated code + description split over the first two years of each block.
+
+    Require the same period sequence and matching codes at both edges. Read
+    released labels only, leaving physical cell values and coordinates intact.
+    """
+    years = table.get("year_columns", [])
+    if len(years) != 1:
+        return {}
+    last = len(table["column_paths"]) - 1
+    spans = {(r, c, h) for r, c, h, w in table.get("cellSpans", []) if h > 1 and w == 1}
+    patterns = defaultdict(list)
+    for start, col, height in sorted(spans):
+        if col or (start, last, height) not in spans:
+            continue
+        block = range(start - 1, start + height)
+        if not all(years[0] in rows.get(i, {}) for i in block):
+            continue
+        dates = tuple(year(rows[i][years[0]]["value"]) for i in block)
+        if None in dates or len(set(dates)) != len(dates):
+            continue
+        if not all(c in rows[i] and "numeric_value" not in rows[i][c] for i in (start - 1, start) for c in (0, last)):
+            continue
+        labels = [_text(rows[start - 1][c]["value"]) for c in (0, last)]
+        matches = [re.fullmatch(r"([^\d]+?)\s+(\d+)", label) for label in labels]
+        if not all(matches) or matches[0][2] != matches[1][2]:
+            continue
+        names = tuple([*labels, *[_text(rows[start][c]["value"]) for c in (0, last)]])
+        patterns[dates, matches[0][1], matches[1][1]].append((block, names))
+    result = {}
+    for groups in patterns.values():
+        if len({names[0] for _, names in groups}) < 2:
+            continue
+        for block, names in groups:
+            result.update(dict.fromkeys(block, names))
+    return result
 
 
 class _Discovery:
@@ -211,7 +250,9 @@ class _Discovery:
                 if c in row
             )
 
-        grouped = sum(heading(row) for row in rows.values()) >= 2
+        # Punctuation inside multi-year labels does not start a parent group.
+        grouped = not periods and sum(heading(row) for row in rows.values()) >= 2
+        combined = period_labels(t, rows) if mirrored else {}
         repeats = _repeated_groups(rows, axes[0]) if len(axes) == 1 and not periods and not grouped else {}
         active = None
         parents = {}
@@ -240,6 +281,8 @@ class _Discovery:
                 names = [cell["value"]]
                 if mirrored and c == 0 and len(paths) - 1 in row:
                     names.append(row[len(paths) - 1]["value"])
+                if c == 0 and r in combined:
+                    names = list(combined[r])
                 if grouped and c == axes[0] and heading(row):
                     names = [re.sub(r"\s*:\s*[-–]?$", "", s.strip()) for s in names]
                     active = None
@@ -261,6 +304,10 @@ class _Discovery:
                     parents[r] = mid
                     if grouped and heading(row):
                         active = mid
+                    elif is_total:
+                        # A total ends the preceding block. Later independent
+                        # indicators must not become children of that block.
+                        active = None
             for c, kind in periods.items():
                 if c not in row:
                     incomplete = True

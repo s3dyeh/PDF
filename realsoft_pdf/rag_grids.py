@@ -1,0 +1,171 @@
+"""Compact, cited Markdown views for questions spanning several source rows."""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import TYPE_CHECKING, Any
+
+from .evidence_chunks import _count
+
+if TYPE_CHECKING:
+    from .rag_markdown import _Markdown
+
+Record = dict[str, Any]
+
+
+def printed_code(member: Record) -> str:
+    """A number must be printed unambiguously, including on any translated label."""
+    labels = [member["label"], *member.get("aliases", [])]
+    codes = [re.findall(r"(?<!\w)\d+(?!\w)", label) for label in labels]
+    if not all(len(ns) == 1 and ns == codes[0] for ns in codes):
+        return ""
+    if len(labels) == 1 and not re.match(r"^\d+\s*[.)]", labels[0]):
+        return ""
+    return codes[0][0]
+
+
+def annual_grids(md: _Markdown) -> list[str]:
+    """Pivot a flat table of period rows into one panel per period.
+
+    Never combine separate tables, omit an axis or substitute a missing cell.
+    A printed code allows a smaller grid when long labels would split it.
+    """
+    from .rag_markdown import _join, _plain, _units, _value
+
+    panels = defaultdict(lambda: defaultdict(dict))
+    for (metric, axis, level, fixed), items in md.groups.items():
+        if level != 0 or md.dims[axis]["origin"] != "column:0" or len(fixed) != 1:
+            continue
+        dim, period = fixed[0]
+        if md.dims[dim]["origin"] != "period:year" or not md.measures[metric]["header"]:
+            continue
+        for mid, fact in items:
+            tid = fact["table_id"]
+            if not md.tables[tid].get("year_columns") or md.profiles[tid]["status"] != "released":
+                continue
+            unit = _units(fact)
+            if unit and not md.members[mid].get("parent_id"):
+                panels[tid, axis, period, unit][mid][metric] = fact
+
+    result = []
+    for (tid, axis, period, unit), rows in panels.items():
+        columns = list(next(iter(rows.values())))
+        if len(columns) < 2 or len(rows) < 2 or any(set(row) != set(columns) for row in rows.values()):
+            continue
+        if any(len({f["row"] for f in row.values()}) != 1 for row in rows.values()):
+            continue
+        columns.sort(key=lambda k: next(iter(rows.values()))[k]["column"])
+        names = [" / ".join(map(_plain, md.measures[k]["header"])) for k in columns]
+        if len(set(names)) != len(names):
+            continue
+        label = md.axis_label(md.dims[axis])
+        year = md.member(period)
+        source = md.profiles[tid]["ref"] + f" · PDF {md.tables[tid]['source_page']} · {unit}"
+        caption = md.captions.get(tid, "")
+        columns_text = " | ".join([label, *names, md.tr("صف", "Row")])
+        heading = "### " + _join([year, caption, md.tr("قيم المجموعة · ", "") + "Group comparison",*names])
+        codes = {mid: printed_code(md.members[mid]) for mid in rows}
+        can_shorten = all(codes.values()) and len(set(codes.values())) == len(rows)
+        for compact in ([False, True] if can_shorten else [False]):
+            lines = []
+            for mid, row in rows.items():
+                name = codes[mid] if compact else md.member(mid)
+                values = [_value(row[k]) for k in columns]
+                lines.append(" | ".join([name, *values, str(row[columns[0]]["row"] + 1)]))
+            header = f"{heading}\n\n{source}\n\n{columns_text}\n" + " | ".join(["---"]*(len(columns)+2))
+            block = header+"\n"+"\n".join(lines)
+            if _count(block)+_count(md.source)<=md.budget:
+                result.append(block)
+                break
+        if not can_shorten:
+            continue
+        # Paired values use only the renderer's validated prior-year links.
+        cells = [f for row in rows.values() for f in row.values()]
+        if not all((prev := md.previous.get(f["id"])) and prev["table_id"]==tid
+                   and _units(prev)==unit for f in cells):
+            continue
+        heading = "### " + _join([f"{int(year)-1} → {year}", caption,md.tr("قارن قيم المجموعة · ", "")+"Compare group values"])
+        lines = []
+        for mid,row in rows.items():
+            values = [f"{_value(md.previous[row[k]['id']])} → {_value(row[k])}" for k in columns]
+            lines.append(" | ".join([codes[mid],*values]))
+        header = f"{heading}\n\n{source}\n\n{columns_text.rsplit(' | ',1)[0]}\n" + " | ".join(["-"]*(len(columns)+1))
+        block = header+"\n"+"\n".join(lines)
+        if _count(block)+_count(md.source)<=md.budget:
+            result.append(block)
+    return result
+
+
+def series_grid(md: _Markdown, primary: tuple[str,...], series: dict, title: str) -> list[str]:
+    """Combine aligned years only when rows, labels and units stay stable."""
+    from .rag_markdown import _join, _units, _value
+
+    if len(series) < 2:
+        return []
+    years = sorted(series)
+    first = series[years[0]]
+    unit = _units(first[primary[0]][0])
+    if not unit:
+        return []
+    refs = defaultdict(list)
+    for year in years:
+        tid = series[year][primary[0]][0]["table_id"]
+        refs[tid].append(str(year))
+    source = _join([unit, *(f"{md.profiles[t]['ref']} PDF {md.tables[t]['source_page']} ({' '.join(ys)})"
+                            for t,ys in refs.items())])
+    lines = {}
+    names = {}
+    for mid, (fact,alias) in first.items():
+        if not all(mid in row and row[mid][1]==alias and row[mid][0]["row"]==fact["row"]
+                   and _units(row[mid][0])==unit for row in series.values()):
+            continue
+        name = _join([md.member(mid),md.member(alias) if alias else ""])
+        names[mid] = name
+        lines[mid] = f"- {fact['row']+1}. {name} = " + " / ".join(_value(series[y][mid][0]) for y in years)
+    if not all(mid in lines for mid in primary):
+        return []
+    result = []
+    groups = [list(primary)]
+    for parent in primary:
+        children = [m for m in first if md.members[m].get("parent_id")==parent]
+        if children and all(m in lines for m in children):
+            groups.append([parent,*children])
+    for group in groups:
+        label = md.tr("القيم السنوية · ", "") + "Annual values for comparing changes" if group==list(primary) else md.tr("قارن بين البنود وإجمالي المجموعة · ","")+"Total and components"
+        heading = "### " + _join([label,*(names[mid] for mid in group)])
+        header = _join([heading,source])+"\n\n"+title if tuple(group)==primary else heading+"\n\n"+title+" · "+source
+        header += " · "+md.tr("القيم بترتيب السنوات", "Values in year order")
+        block = header+"\n\n"+"\n".join(lines[m] for m in group)
+        if tuple(group)==primary:
+            for mid,line in lines.items():
+                parent = md.members[mid].get("parent_id")
+                if parent in primary:
+                    extra = "\n  "+line
+                    if _count(block+extra)+_count(md.source)<=md.budget:
+                        block = block.replace(lines[parent],lines[parent]+extra)
+        if _count(block)+_count(md.source)<=md.budget:
+            result.append(block)
+    return result
+
+
+def rank_changes(md: _Markdown, group: list, header: str) -> list[str]:
+    """Compare leaders over the same observed population. Never cut through ties."""
+    from decimal import Decimal
+    from .rag_markdown import _value
+
+    ranked = []
+    for prior in (True, False):
+        observations = [(m,md.previous[f["id"]] if prior else f) for m,f in group]
+        observations.sort(key=lambda item: Decimal(item[1]["numeric_value"]),reverse=True)
+        ranked.append(observations)
+    lines = []
+    best = 0
+    for i, pair in enumerate(zip(*ranked),1):
+        parts = [f"{md.member(mid)} = {_value(f)} ({md.profiles[f['table_id']]['ref']} · {f['row']+1})" for mid,f in pair]
+        lines.append("- "+" → ".join(parts))
+        if _count(header)+_count(md.source)+sum(map(_count,lines))>md.budget:
+            break
+        if i==len(group) or all(Decimal(r[i-1][1]["numeric_value"])!=Decimal(r[i][1]["numeric_value"]) for r in ranked):
+            best=i
+    return [header+"\n\n"+"\n".join(lines[:best])] if best else []

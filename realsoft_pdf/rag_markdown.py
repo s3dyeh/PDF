@@ -27,9 +27,7 @@ _ABBREVIATION = re.compile(r"(?<!\w)(?:[A-Z](?:\.[A-Z])+|[A-Z]{2,})(?!\w)")
 _UNIT_MENTION = re.compile(_PATTERN.pattern, re.I)
 
 
-def _separate(
-    sections: list[str | Fragment], separator: str, chunking: RagChunking | None = None
-) -> str:
+def _separate(sections: list[str | Fragment], separator: str, chunking: RagChunking | None = None) -> str:
     if not isinstance(separator, str) or not separator.strip() or separator.splitlines() != [separator]:
         raise ValueError("Choose a nonempty, single-line separator")
     # Split on a literal line. Escape collisions in the source, including symbols
@@ -251,7 +249,9 @@ class _Markdown:
             fields = []
             if isinstance(metadata, dict):
                 for key, value in metadata.items():
-                    if key in {"book_title", "document_title", "source_title"} or not isinstance(value, (str, int, float)):
+                    if key in {"book_title", "document_title", "source_title"} or not isinstance(
+                        value, (str, int, float)
+                    ):
                         continue
                     if str(value).strip() and search_key(str(value)) != self.book:
                         fields.append(f"{_plain(str(key))} = {_plain(str(value))}")
@@ -312,7 +312,7 @@ class _Markdown:
         ranges = optimal_ranges([_count(s) for s in lines], capacity, affinity)
         if len(ranges) == 1:
             return [header + "\n\n" + join.join(lines)]
-        if self.chunking and keys is None and len(ranges) > 1:
+        if self.chunking and self.chunking.merge and keys is None and len(ranges) > 1:
             # One analytical view (a ranking, series or calculation) has a
             # shared key, unlike neighbouring physical rows. Keep it intact
             # when the target tokenizer can fit all the cited operands.
@@ -596,12 +596,7 @@ class _Markdown:
                         _join(labels) if _count(_join(labels)) <= self.budget // 5 else self.preview(labels)
                     )
                     head = heading + "\n\n" + header
-                    capacity = (
-                        self.budget
-                        - _count(head)
-                        - _count("## Page 1")
-                        - sum(map(_count, points))
-                    )
+                    capacity = self.budget - _count(head) - _count("## Page 1") - sum(map(_count, points))
                     for cost, index, more in sorted(pending):
                         if cost <= capacity:
                             points[index] += "\n" + "\n".join(more)
@@ -672,11 +667,7 @@ class _Markdown:
                     lines.append(f"- {name} = {_value(fact)} · {value * 100 / base:.2f}% · {row}")
                 if self.members[parent]["level"] == 0 and not self.tables[tid].get("percentage_pairs"):
                     intro = self.opening([label, context])
-                    if (
-                        intro
-                        and _count(header) + sum(map(_count, lines)) + _count(intro) + 4
-                        <= self.budget
-                    ):
+                    if intro and _count(header) + sum(map(_count, lines)) + _count(intro) + 4 <= self.budget:
                         header += "\n\n" + intro
                 parts = self.pack(header, lines)
                 # A leader is already named in the initial heading. Do not
@@ -902,8 +893,7 @@ class _Markdown:
                 labels = _join([_plain(f["column_path"][0]) for f in candidates])
                 if (
                     _count(labels) <= self.budget // 6
-                    and _count(_join(context) + title + labels) + sum(map(_count, numbers))
-                    < self.budget - 30
+                    and _count(_join(context) + title + labels) + sum(map(_count, numbers)) < self.budget - 30
                 ):
                     title += " · " + labels
                 context.append(
@@ -1500,7 +1490,7 @@ class _Markdown:
                 first = _plain(p["text"].partition("\n")[0])
                 if not re.search(r"\d", first) and 5 <= _count(first) <= self.budget // 10:
                     opening = self.tr("بداية النص", "Opening text") + " · " + self.cite(p) + " · " + first
-                    if self.chunking:
+                    if self.chunking and self.chunking.parallel_context:
                         opening += self.parallel_context(p, first, lines, page is not None)
                     return opening
                 break
@@ -1687,10 +1677,7 @@ class _Markdown:
                 if indexed_topics and len(lines) == 1:
                     continue
                 lines.extend("- " + s for s in topics)
-                if (
-                    _count(header + hints + body) + max(map(_count, lines[1:]), default=0) + 12
-                    <= self.budget
-                ):
+                if _count(header + hints + body) + max(map(_count, lines[1:]), default=0) + 12 <= self.budget:
                     header = _join([header, hints])
             if len(lines) > 1 and _count(body) + _count(header) <= self.budget:
                 # Keep source wording with each cited use, including split panels.
@@ -1764,12 +1751,10 @@ class _Markdown:
                 if self.dims[axis]["kind"] != "time":
                     m = self.members[member]
                     lineage.add((axis, m["level"], m.get("parent_id")))
-        scope = ("row", tid, units, frozenset(lineage))
-        return [Fragment(s, scope, p["id"], ids, frozenset(related)) for s in blocks]
+        scope = ("row", tid, units, frozenset(lineage), self.local_path(p), self.local_metadata.get(p["id"]))
+        return [Fragment(s, scope, p["id"], ids, frozenset(related), row=p["row"]) for s in blocks]
 
-    def render(
-        self, separator: str, detailed: bool, include_review: bool, chunking: RagChunking | None = None
-    ) -> str:
+    def render(self, separator: str, detailed: bool, include_review: bool, chunking: RagChunking | None = None) -> str:
         doc = self.data["document"]
         self.detailed = detailed
         self.chunking = chunking
@@ -1827,7 +1812,9 @@ class _Markdown:
                     and "figure_id" not in p
                 )
                 if prose and (
-                    held or not is_prose or self.local_path(p) != self.local_path(prose[-1])
+                    held
+                    or not is_prose
+                    or self.local_path(p) != self.local_path(prose[-1])
                     or self.local_metadata.get(p["id"]) != self.local_metadata.get(prose[-1]["id"])
                 ):
                     blocks.extend(self.prose(prose))

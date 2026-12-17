@@ -102,6 +102,16 @@ The optimizer considers adjacent passages within compatible scopes. Shared entit
 
 To compare two Markdown files without boosting headings, run `python tools/check_trade_questions.py search.md --plain-text --top-k 3 --cases cases.json --report results.json` on each file with the same cases. Results measure evidence coverage. Ties follow file order.
 
+Use `RagChunking(..., merge=False)` to enforce the same token limit without joining passages. Use `parallel_context=False` to disable the optional second-language introduction. Both settings default to true. The optimizer also balances oversized grids, lists and prose at row or sentence boundaries, repeating their shared header. It falls back to word boundaries within a single oversized sentence and keeps recognized amounts with their units.
+
+To measure these two effects independently, run the following command from the repository in a fresh output directory.
+
+```sh
+python -m tools.compare_rag_chunking evidence.json cases.json ./model/tokenizer.json results --shuffles 10
+```
+
+The four Markdown files use the same evidence, tokenizer, budget and plain-text scoring. `comparison.json` includes passage counts, model token counts, per-question evidence ranks and shuffled-order trials. Cases with no evidence groups require manual review. Index only the desired Markdown variant.
+
 ### Table guides and multidimensional retrieval
 
 Both Markdown modes include a searchable guide before the first released row of each table. The guide and its rows share a reference such as `T5.1` for the first table on logical page five. Scope this reference to the current document and export. The PDF citation identifies the physical source page. Tables that contain multiple units get separate views so a percentage, a physical quantity and a currency are not presented as one measure.

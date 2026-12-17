@@ -11,6 +11,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .evidence_chunks import _AMOUNT
+from .evidence_text import sentence_spans
+
 if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
@@ -36,10 +39,14 @@ class RagChunking:
     tokenizer_path: str | Path
     max_tokens: int = 1024
     prefix: str = ""
+    merge: bool = True
+    parallel_context: bool = True
 
     def __post_init__(self) -> None:
         if type(self.max_tokens) is not int or self.max_tokens < 1:
             raise ValueError("max_tokens must be a positive integer")
+        if not isinstance(self.merge, bool) or not isinstance(self.parallel_context, bool):
+            raise ValueError("merge and parallel_context must be booleans")
 
     @classmethod
     def configured(cls) -> RagChunking | None:
@@ -81,9 +88,12 @@ class Fragment:
     facts: frozenset[str] = frozenset()
     related: frozenset[str] = frozenset()
     entities: frozenset[str] = frozenset()
+    row: int | None = None
 
     def affinity(self, other: Fragment) -> float:
         if not self.scope or self.scope != other.scope:
+            return 0.0
+        if self.row is not None and other.row is not None and other.row not in (self.row, self.row + 1):
             return 0.0
         if self.origin and self.origin == other.origin:
             return 1.0
@@ -97,7 +107,9 @@ class Fragment:
         return (1 + max(coverage, similarity)) / 2
 
 
-def _partition(parts: list[Fragment], prefix: str, count: Callable[[str], int], limit: int) -> list[str]:
+def _partition(
+    parts: list[Fragment], prefix: str, count: Callable[[str], int], limit: int, *, join: str = "\n\n", tail: str = ""
+) -> list[str]:
     """Shortest path in a DAG of ordered candidate segments.
 
     Minimize sum of squared capacity usage, severed relation strengths and
@@ -116,8 +128,8 @@ def _partition(parts: list[Fragment], prefix: str, count: Callable[[str], int], 
                 if not links[start + 1]:
                     break
                 drift += 1 - links[start + 1]
-            body = parts[start].text + ("\n\n" + body if body else "")
-            size = count(prefix + body)
+            body = parts[start].text + (join + body if body else "")
+            size = count(prefix + body + tail)
             if size > limit:
                 break
             loss = costs[start] + links[start] + drift + (size / limit) ** 2
@@ -130,9 +142,38 @@ def _partition(parts: list[Fragment], prefix: str, count: Callable[[str], int], 
     end = len(parts)
     while end:
         start = back[end]
-        chunks.append(prefix + "\n\n".join(p.text for p in parts[start:end]))
+        chunks.append(prefix + join.join(p.text for p in parts[start:end]) + tail)
         end = start
     return chunks[::-1]
+
+
+def _long_sentence(text: str, fits: Callable[[str], bool]) -> list[str]:
+    """Find word boundaries only within a sentence that cannot fit on its own."""
+    words = []
+    cursor = 0
+    non_space = re.compile(r"\S+")
+    while word := non_space.search(text, cursor):
+        start = word.start()
+        amount = _AMOUNT.match(text, start)
+        cursor = max(word.end(), amount.end() if amount else start)
+        if punctuation := non_space.match(text, cursor):
+            cursor = punctuation.end()
+        words.append((start, cursor))
+    pieces = []
+    left = 0
+    while left < len(words):
+        low, high = left, len(words)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fits(text[words[left][0] : words[mid - 1][1]]):
+                low = mid
+            else:
+                high = mid - 1
+        if low == left:
+            raise ValueError("An indivisible word or measurement exceeds the tokenizer budget")
+        pieces.append(text[words[left][0] : words[low - 1][1]])
+        left = low
+    return pieces
 
 
 def _split(text: str, prefix: str, count: Callable[[str], int], limit: int) -> list[str]:
@@ -150,33 +191,31 @@ def _split(text: str, prefix: str, count: Callable[[str], int], limit: int) -> l
     tail = ""
     if start is not None:
         start += int(not lines[start].startswith("- "))
-        head += "\n\n" + "".join(lines[:start]).rstrip()
-        units = [s for s in lines[start:] if s.strip()]
+        if start:
+            head += "\n\n" + "".join(lines[:start]).rstrip()
+        units = [s.rstrip("\n") for s in lines[start:] if s.strip()]
+        join = "\n"
     else:
         body, sep, cite = body.rpartition("\n\nPDF ")
         if sep:
             tail = sep + cite
         else:
             body = cite
-        units = re.findall(r"\S+\s*", body)
+        units = []
+        join = " "
 
-    def fits(value: str) -> bool:
-        return count(prefix + head + "\n\n" + value.rstrip() + tail) <= limit
+        def fits(value: str) -> bool:
+            return count(prefix + head + "\n\n" + value + tail) <= limit
 
-    result = []
-    current = ""
-    for item in units:
-        if not fits(current + item):
-            if not current or not fits(item):
-                raise ValueError(
-                    "A RAG label, citation or measurement exceeds the tokenizer budget. Increase max_tokens."
-                )
-            result.append(head + "\n\n" + current.rstrip() + tail)
-            current = ""
-        current += item
-    if not current:
-        raise ValueError("The RAG heading exceeds the tokenizer budget. Increase max_tokens.")
-    return [*result, head + "\n\n" + current.rstrip() + tail]
+        for a, b in sentence_spans(body, ["ar", "en"]):
+            sentence = body[a:b]
+            units.extend([sentence] if fits(sentence) else _long_sentence(sentence, fits))
+    if not units or any(count(prefix + head + "\n\n" + s + tail) > limit for s in units):
+        raise ValueError("A RAG label, citation or measurement exceeds the tokenizer budget. Increase max_tokens.")
+    # All these units belong to the same passage. Charge shared metadata,
+    # including the exact column header, on every candidate in the graph.
+    fragments = [Fragment(s, ("continuation",), "same") for s in units]
+    return _partition(fragments, head + "\n\n", lambda s: count(prefix + s), limit, join=join, tail=tail)
 
 
 def plan(
@@ -193,7 +232,7 @@ def plan(
             continue
         text = protect(part.text)
         local = "" if text.startswith("# ") else prefix
-        if local == prefix and part.scope and count(local + text) <= limit:
+        if settings.merge and local == prefix and part.scope and count(local + text) <= limit:
             pending.append(replace(part, text=text))
             continue
         if pending:

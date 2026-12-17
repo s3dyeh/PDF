@@ -10,7 +10,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
 from realsoft_pdf import Block, Page, ParseResult, RagChunking, Table, rag_markdown
 from realsoft_pdf.__main__ import main
-from realsoft_pdf.rag_partition import Fragment, _partition, plan
+from realsoft_pdf.rag_partition import Fragment, _partition, _split, plan
 
 
 @pytest.fixture
@@ -82,6 +82,33 @@ def test_shared_entities_and_hard_boundaries(tokenizer: Path) -> None:
         "# Document\n\nother page",
         "# Document\n\nreview only",
     ]
+    disabled = RagChunking(tokenizer, 60, merge=False)
+    assert len(plan(parts, "# Document", str, disabled)) == len(parts)
+
+
+def test_missing_source_row_cuts_a_relation_even_when_entities_match() -> None:
+    a = Fragment("first", ("row",), entities=frozenset({"same"}), row=1)
+    b = Fragment("third", ("row",), entities=frozenset({"same"}), row=3)
+    assert _partition([a, b], "", len, 100) == ["first", "third"]
+
+
+def test_oversize_uses_balanced_shortest_path_and_preserves_measurement_units() -> None:
+    header = "### Items"
+    items = ["- aa", "- bb", "- cc", "- dd"]
+    # Three lines fit together. Two balanced pairs have a lower total cost.
+    pieces = _split(header + "\n\n" + "\n".join(items), "", len, len(header) + 2 + 14)
+    assert pieces == [header + "\n\n- aa\n- bb", header + "\n\n- cc\n- dd"]
+    sentence = "alpha beta gamma 35 million USD delta epsilon and more"
+    parts = _split("# PDF 9\n\n" + sentence, "", len, 26)
+    assert " ".join(c.split("\n\n")[1] for c in parts) == sentence
+    assert any("35 million USD" in c for c in parts)
+    assert all(c.startswith("# PDF 9") and len(c) <= 26 for c in parts)
+
+
+def test_oversize_prose_respects_sentence_boundaries() -> None:
+    lines = ["A sample was measured.", "Another sample followed.", "وبعدها صدرت النتائج."]
+    parts = _split("# PDF 2\n\n" + " ".join(lines), "", len, 45)
+    assert parts == ["# PDF 2\n\n" + s for s in lines]
 
 
 def _document() -> ParseResult:
@@ -179,10 +206,13 @@ def test_bilingual_context_only_uses_released_text(tokenizer: Path) -> None:
     blocks = [Block(1, str(i), None, s, role=role) for i, (role, s) in enumerate(records)]
     data = ParseResult([Page(0, "", "extracted", blocks)]).pre_ingest().to_dict()
 
-    def instruments() -> str:
-        text = rag_markdown(data, chunking=RagChunking(tokenizer, 512), detailed=False, separator="@@")
+    def instruments(context: bool = True) -> str:
+        text = rag_markdown(
+            data, chunking=RagChunking(tokenizer, 512, parallel_context=context), detailed=False, separator="@@"
+        )
         return next(c for c in text.split("@@") if "Gauge" in c and "حساس" in c)
 
     assert "weather stations" in instruments()
+    assert "weather stations" not in instruments(False)
     next(p for p in data["passages"] if "weather stations" in p["text"])["requires_review"] = True
     assert "weather stations" not in instruments()

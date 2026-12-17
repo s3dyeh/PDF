@@ -1499,8 +1499,34 @@ class _Markdown:
                         return ""
                 first = _plain(p["text"].partition("\n")[0])
                 if not re.search(r"\d", first) and 5 <= _count(first) <= self.budget // 10:
-                    return self.tr("بداية النص", "Opening text") + " · " + self.cite(p) + " · " + first
+                    opening = self.tr("بداية النص", "Opening text") + " · " + self.cite(p) + " · " + first
+                    if self.chunking:
+                        opening += self.parallel_context(p, first, lines, page is not None)
+                    return opening
                 break
+        return ""
+
+    def parallel_context(self, source: Record, first: str, lines: list[str], same_page: bool) -> str:
+        """Carry the other script's opening clause when it shares the lookup topic."""
+        words = set(re.findall(r"[^\W\d_]{5,}", " ".join(lines).casefold()))
+        for other in self.passages.values():
+            if other["page"] != source["page"]:
+                break
+            if other["role"] not in {"text", "paragraph", "body"} or "table_id" in other or "figure_id" in other:
+                continue
+            clause = _plain(re.split(r"[,،؛.!?؟]", other["text"], maxsplit=1)[0])
+            if not 5 <= _count(clause) <= self.budget // 10 or re.search(r"\d", clause):
+                continue
+            if not (
+                re.match("[ء-ي]", first)
+                and re.match("[A-Za-z]", clause)
+                or re.match("[A-Za-z]", first)
+                and re.match("[ء-ي]", clause)
+            ):
+                continue
+            if not same_page and len(words.intersection(re.findall(r"[^\W\d_]{5,}", other["text"].casefold()))) < 2:
+                continue
+            return "\n\n" + self.cite(other) + " · " + clause
         return ""
 
     def parallel_lists(self, items: list[Record]) -> list[str]:

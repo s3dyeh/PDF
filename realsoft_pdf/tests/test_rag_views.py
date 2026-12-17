@@ -3,6 +3,7 @@
 import pytest
 
 from realsoft_pdf import Block, Image, Page, ParseResult, Table, rag_markdown
+from realsoft_pdf.evidence_chunks import _count
 
 
 def report(*tables: Table) -> ParseResult:
@@ -11,6 +12,95 @@ def report(*tables: Table) -> ParseResult:
         for i, table in enumerate(tables)
     ]
     return ParseResult(pages)
+
+
+def test_classification_grid_pairs_only_complete_same_unit_years() -> None:
+    rows = [
+        ["Label", "Current", "Prior", "Years", "البيان"],
+        ["1. Group", "510", "250", "2015", "1. مجموعة"],
+        ["1. Group", "511", "260", "2016", "1. مجموعة"],
+        ["2. Band", "130", "120", "2015", "2. نطاق"],
+        ["2. Band", "131", "121", "2016", "2. نطاق"],
+    ]
+    data = report(Table(1, "t", None, "", rows, 1, [], "sample.csv")).pre_ingest().to_dict()
+    parts = rag_markdown(data, detailed=False, separator="***CUT***").split("***CUT***")
+    grid = next(p for p in parts if "Compare group values" in p)
+    assert "2015 → 2016" in grid and "PDF 1" in grid and "million OMR" in grid
+    assert "510 → 511 | 250 → 260" in grid and "130 → 131 | 120 → 121" in grid
+    fact = next(f for f in data["table_facts"] if f["value"] == "131")
+    old = fact.copy()
+    fact.update(unit_en="kg", unit_ar="كغ")
+    assert "Compare group values" not in rag_markdown(data)
+    fact.update(old)
+    next(p for p in data["passages"] if p.get("row") == 4)["requires_review"] = True
+    text = rag_markdown(data, detailed=False)
+    assert "131" not in text and "Compare group values" not in text
+    assert "511" in text and "130" in text
+
+
+def test_published_parent_and_residual_are_not_ranked_as_peers() -> None:
+    rows = [
+        ["Type", "2011", "2012"],
+        ["Category:", "85", "70"],
+        ["Bees", "30", "45"],
+        ["Ants", "35", "20"],
+        ["Other", "20", "5"],
+        ["Lamp:", "10", "20"],
+        ["Green", "6", "8"],
+        ["Gray", "4", "12"],
+        ["Total", "95", "90"],
+        ["Risk", "100", "99"],
+    ]
+    doc = report(Table(1, "t", None, "", rows, 1, [], "sample.csv"))
+    parts = doc.render("rag_md", detailed=False, separator="===CUT===").split("===CUT===")
+    card = next(p for p in parts if "Category · 2011 · Ranked items" in p)
+    assert "Published total = 85" in card and "Aggregate excluded from ranking · Other = 20" in card
+    assert card.index("Ants = 35") < card.index("Bees = 30") and "Gray" not in card
+    series = next(p for p in parts if "Annual values" in p)
+    assert "(2011 2012)" in series and "Category = 85 / 70" in series
+    assert "Lamp = 10 / 20" in series and "Total = 95 / 90" in series
+
+
+def test_rank_comparison_preserves_ties_and_year_order() -> None:
+    rows = [
+        ["Item", "%", "2013", "%", "2012", "النوع"],
+        ["Paper", "50", "90", "20", "40", "ورق"],
+        ["Tiles", "20", "36", "40", "80", "بلاط"],
+        ["Wood", "30", "54", "40", "80", "خشب"],
+        ["Total", "100", "180", "100", "200", "الجملة"],
+    ]
+    data = report(Table(1, "t", None, "", rows, 1, [], "sample.csv")).pre_ingest().to_dict()
+
+    def ranks() -> list[str]:
+        return [p for p in rag_markdown(data, detailed=False, separator="@@").split("@@") if "Rank change" in p]
+
+    (card,) = ranks()
+    assert "2012 → 2013" in card and "Paper / ورق = 90" in card
+    assert "Tiles / بلاط = 80" in card and "Wood / خشب = 80" in card
+    data["document"]["max_chunk_tokens"] = _count(card.split("- Wood")[0]) + 1
+    assert not ranks()
+
+
+def test_same_page_lists_keep_independent_titles_and_respect_review() -> None:
+    blocks = [
+        Block(1, str(i), None, s, role=role)
+        for i, (role, s) in enumerate(
+            [
+                ("paragraph_title", "Instruments"),
+                ("text", "- Sensor\n- Gauge"),
+                ("paragraph_title", "الأدوات"),
+                ("text", "- حساس\n- مقياس"),
+            ]
+        )
+    ]
+    data = ParseResult([Page(0, "", "extracted", blocks)]).pre_ingest().to_dict()
+
+    def index() -> list[str]:
+        return rag_markdown(data, separator="@@", detailed=False).split("@@")
+
+    assert any("Instruments" in c and "الأدوات" in c and "Gauge" in c and "حساس" in c for c in index())
+    next(p for p in data["passages"] if "Gauge" in p["text"])["requires_review"] = True
+    assert all("Gauge" not in c for c in index())
 
 
 def test_repeated_code_and_name_stay_with_all_periods() -> None:

@@ -86,6 +86,12 @@ Each row repeats its table reference, source location, available labels, hierarc
 
 The guide shows representative labels and one comparison per view when the data supports one. Partial tables are labelled. Fully withheld tables produce no searchable guide. Where no supported comparison exists, the export preserves the source evidence without inventing a relationship.
 
+For small retrieval windows, both modes add compact views when the evidence fits. A group ranking can carry its reported parent value and a separately labelled residual. Annual grids keep compatible measures together, and arrows in a grid follow the years in its heading. In a ranking comparison the two sides show the same position in independently sorted lists. The leading set ends at a tie boundary. Source rows remain available even when an entire comparison would exceed the budget.
+
+The export places abbreviation references near the source text. Same-page Arabic and English lists with matching bullet structure can share a passage. Each keeps its own heading and citation. Their position alone does not establish a translation.
+
+To check retrieval, use `python tools/check_trade_questions.py report.rag.md --top-k 3 --cases cases.json`. Each case is a question and a list of evidence groups. The checker looks for all strings in a group in one passage and accepts different passages for different groups. An empty list means manual review. Keep cases and reports outside the ingestion index. This measures retrieval coverage only. Evaluate answer quality separately with the target reader and unseen questions.
+
 ### Reviewing excluded cells
 
 The standard RAG file excludes quarantined values. For an audit copy, select **RAG MD مع ملحق القيم غير المتحقّق منها للمراجعة** in Gradio, request `format=rag_md_review` over HTTP, pass `include_review=True` to the Python Markdown exporter or use the CLI option below.

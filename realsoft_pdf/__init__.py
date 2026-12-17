@@ -3,6 +3,7 @@
 __version__ = "1.4.0"
 
 from .book import TableGroup, normalize_for_search
+from .comparison import compare
 from .deplot import DePlotReader
 from .engine import DocumentParser, parse, parse_async, parse_many
 from .library import Client, Library
@@ -20,6 +21,7 @@ from .pdf import (
     use_pdf_runtime,
 )
 from .pre_ingestion import PreIngestionDocument
+from .rag_markdown import rag_markdown
 from .render import render
 from .vision import VisionReader
 
@@ -38,6 +40,8 @@ __all__ = [
     "Page",
     "ParseResult",
     "PreIngestionDocument",
+    "compare",
+    "rag_markdown",
     "normalize_for_search",
     "parse",
     "parse_async",

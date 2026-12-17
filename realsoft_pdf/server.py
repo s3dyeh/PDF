@@ -26,6 +26,7 @@ _TYPES = {
     "zip": "application/zip",
     "latex_zip": "application/zip",
     "markdown": "text/markdown",
+    "rag_md": "text/markdown",
     "latex": "text/plain",
 }
 _UI = """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -53,7 +54,7 @@ el('upload').onsubmit=async e=>{e.preventDefault();el('start').disabled=true;el(
 try{const f=el('file').files[0],opts=new URLSearchParams({suffix:f.name.split('.').pop(),pages:el('pages').value,tier:el('tier').value});
 const x=await call('/tasks?'+opts,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});task='/tasks/'+x.id;
 for(;;){const job=await call(task);if(job.state==='failed')throw Error(job.error);if(job.state==='ready'){el('status').textContent=job.pages+' صفحة · '+job.tables+' جدول · '+job.images+' صورة';break}await new Promise(r=>setTimeout(r,900))}
-for(const kind of ['zip','docx','epub','html','pdf','latex_zip','markdown','pre_ingestion','structured_content']){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=kind.toUpperCase();el('links').append(a)}
+for(const kind of ['zip','docx','epub','html','pdf','latex_zip','markdown','rag_md','pre_ingestion','structured_content']){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=kind.toUpperCase();el('links').append(a)}
 if(f.name.toLowerCase().endsWith('.pdf')){const link=document.createElement('a');link.href=task+'/result?format=pdf&layout=original';link.textContent='PDF بالتخطيط الأصلي';el('links').append(link)}offset=0;el('query').value='';await read()}catch(e){fail(e)}finally{el('start').disabled=false}}
 </script></html>"""
 
@@ -221,7 +222,9 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
-        ext = {"latex_zip": "zip", "markdown": "md", "latex": "tex"}.get(format, format)
+        if format in {"rag-md", "rag_markdown", "rag-markdown"}:
+            format = "rag_md"
+        ext = {"latex_zip": "zip", "markdown": "md", "rag_md": "rag.md", "latex": "tex"}.get(format, format)
         if not isinstance(payload, (bytes, str)):
             payload = json.dumps(payload, ensure_ascii=False)
             ext = "json"

@@ -41,6 +41,41 @@ Use an empty destination or pass a writer with a `write(relative_path, data)` me
 
 For tables with verified merged cells, `table.cell_spans` records the zero-based row, zero-based column, row count and column count of each merge. `table.html()` reconstructs those spans. The CSV rows and `table.cells` keep the rectangular matrix.
 
+## Standalone Markdown for RAG
+
+Choose **RAG MD** in Gradio or request `format=rag_md` in the local HTTP viewer. Upload the resulting UTF-8 file alone. The text contains page references, labelled rows, headings, units, notes and available verified chart data. It has no embedded images or dependency on an assets directory. The regular Markdown export remains available for reading with images.
+
+Set the retriever's separator to the following literal line, with overlap set to zero. Disable secondary fixed-width splitting when possible. An importer that ignores the separator may split the file again.
+
+```text
+%%%%%%%%%%%%%%
+```
+
+The first chunk describes coverage. Each following chunk carries the document title, context and local references. Multi-part groups repeat the labels and give the part number. Numeric cells stay with their headings and units. A comparison keeps both operands and their citations. A ratio keeps the numerator and denominator together. A split total repeats the target and the full component count on each part. Source text containing the delimiter uses escaped percent signs.
+
+The partitioner solves an ordered shortest-path problem separately within each compatible group. Sentences, measurements, labelled cells, chart rows and comparison lines supply candidate boundaries. The cost of a segment is one plus squared unused capacity as a fraction of the budget, plus the penalty for severing shared context at its start. Dynamic programming minimizes the total cost. The default budget is 256 estimated tokens. Adjust it with `--max-chunk-tokens` during pre-ingestion or `max_chunk_tokens` in Python. This is a soft limit. An indivisible item may exceed it. Source spans do not overlap. The same fact can also appear in other views such as an annual comparison or a checked equation.
+
+```sh
+realsoft-pdf pre-ingest report.pdf report.rag.md
+realsoft-pdf convert saved.zip report.rag.md --format rag_md
+```
+
+To export a previously saved evidence JSON without parsing again, use the Python helper.
+
+```python
+import json
+from pathlib import Path
+from realsoft_pdf import rag_markdown
+
+data = json.loads(Path("pre_ingestion.json").read_bytes())
+text = rag_markdown(data, title="Annual report")
+Path("report.rag.md").write_text(text, encoding="utf-8")
+```
+
+An in-memory parse supports `doc.render("rag_md")`. A prepared evidence object supports `evidence.rag_markdown()` and `evidence.save("report.rag.md")`. Exported page numbers follow the physical PDF. Printed page numbers appear separately when available. Row and block numbers start at one and rows include headers.
+
+The main section uses released passages, with partial rows marked. Repeated or conflicting comparison coordinates are flagged in those rows. The reference index connects identical labels in text and tables without asserting identity. Checked arithmetic relationships show components and ratio operands. The comparison sections vary each discovered axis in turn at the same hierarchy depth, keeping all other dimensions fixed. They include time series and changes between adjacent years. Percent changes are rounded to two decimal places and require a positive baseline. Percentage series use percentage points. Candidate claims, held passages and withheld cells do not supply comparison values. A Markdown reader can retrieve these passages but cannot execute arbitrary queries against the original evidence index.
+
 ## Pre-ingestion for retrieval
 
 Prepare source-linked evidence from a new parse or a saved result. The standard path works locally without a text generation model.
@@ -98,9 +133,50 @@ The default chunk target is 256 tokens estimated from words, numbers and punctua
 
 Use `evidence.search()` for ranked passage matches and `evidence.search_facts()` for individual numeric cells. Both use local word matching with Arabic normalization. A fact query can combine a caption, row name, year and unit. Multiple measures can match, so verify the column path and citation. `embedding_text` is derived input for a downstream model. Bilingual labels can also supply `embedding_text_en` on facts. The library generates no vectors and sends no text to an external service. Use the original text and citations when quoting a source.
 
+### Comparing observations from a saved export
+
+The single JSON includes `analytics` and `semantic` alongside the original evidence collections. A directory export writes `analytics.json` and `semantic.json`. The outer evidence schema stays at 1.0 and the additive analytics section has its own version. Graph construction can be disabled independently.
+
+Discover the measures and axes in the file before selecting filters. This example runs the first comparison the document supports.
+
+```python
+from pathlib import Path
+import json
+from realsoft_pdf import compare
+
+data = json.loads(Path("pre_ingestion.json").read_bytes())
+a = data["analytics"]
+axes = {d["id"]: d["label"] for d in a["dimensions"]}
+for metric in a["measures"]:
+    if metric["varying_dimensions"]:
+        axis = metric["varying_dimensions"][0]
+        print(metric["label"], axes[axis], metric["unit"])
+        groups = compare(data, metric["id"], by=axis)
+        print(groups[0])
+        break
+```
+
+For an in-memory result, call `evidence.compare(measure_id, by=axis, filters=filters, baseline=member)`. Each filter accepts a member or list of members. Axes and members accept IDs or unique exact labels. An ambiguous label requires an ID. The baseline must be a member of the selected axis. Varying time while selecting several locations produces a series for each location. Varying location produces a comparison for each period. Every other dimension stays fixed.
+
+The query returns groups with at least two eligible observations at the same hierarchy level, including the baseline when requested. Dense ranks descend by value. Decimal strings preserve precision. With a baseline, percentage values give percentage-point differences. Other values give absolute differences and relative change in percent rounded to six decimal places. A nonpositive baseline gives null relative change. Missing observations are never filled with zero. Every row references a fact, a citation and zero-based cell coordinates.
+
+The analytics schema describes these relationships.
+
+| Collection | Interpretation |
+| --- | --- |
+| `datasets` | Physical tables grouped by recognized continuations. A continuation with different year columns must have disjoint years and matching label sequences and units. |
+| `dimensions`, `dimension_members` | Axes from categorical columns, explicit periods, repeated header paths and row groups. Members retain paired labels where available. Levels are structural depths, with -1 reserved for recognized totals. |
+| `measures` | Dataset-scoped headers, unit metadata, dimension IDs and available operations. An empty unit object means the unit is unknown. Check the source before interpreting unfamiliar categories or comparing rates. |
+| `observations`, `measure_index` | Each observation points to its original numeric fact. The index maps measure IDs to zero-based observation offsets. Preserve observation order. Duplicate or conflicting coordinates have an `issue` and stay out of analytical comparisons. |
+| `issues` | Counts of excluded labels, missing dimensions, conflicting contexts and ambiguous coordinates. See also `quality_report.analytics`. |
+
+The graph connects facts to metrics and members using `measures` and `has_dimension`. It connects verified figures to tables and uniquely resolved cells using `derived_from` and `depicts_fact`. A shared label is a search hint. It does not establish that two entities or measurements are equivalent. Check the caption, units and scope before combining independent datasets. The library does not automatically sum rows or join unrelated tables.
+
+`semantic.mentions` uses sentence-relative character offsets. Explicit lists and optional generator triples provide candidate relationships with claim IDs and sentence references. The graph records their provenance. Their proposed predicates stay in `semantic.candidate_edges` until reviewed. This process does not require a model or a network connection.
+
 ### Local knowledge graph
 
-`pre_ingest()` builds a document graph from released evidence by default. It needs no language model, vision model, embedding service or graph database. The optional triple generator is independent and its suggestions never supply graph edges. Use `doc.pre_ingest(build_graph=False)` or `realsoft-pdf pre-ingest book.pdf evidence --no-graph` for a smaller export with empty graph lists.
+`pre_ingest()` builds a document graph from released evidence by default. It needs no language model, vision model, embedding service or graph database. Use `doc.pre_ingest(build_graph=False)` or `realsoft-pdf pre-ingest book.pdf evidence --no-graph` for a smaller export with empty graph lists.
 
 ```python
 evidence = doc.pre_ingest()

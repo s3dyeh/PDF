@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from .book import normalize_for_search
 from .evidence_text import sentence_spans
+from .partition import optimal_ranges
 
 if TYPE_CHECKING:
     from .pre_ingestion import PreIngestionDocument
@@ -31,7 +32,8 @@ def _count(text: str) -> int:
 
 
 def _long_sentence(text: str, start: int, end: int, target: int) -> Iterator[tuple[int, int, int]]:
-    cursor, previous, size = start, start, 0
+    cursor = start
+    spans = []
     words = re.compile(r"\S+")
     while word := words.search(text, cursor, end):
         amount = _AMOUNT.match(text, word.start(), end)
@@ -40,13 +42,11 @@ def _long_sentence(text: str, start: int, end: int, target: int) -> Iterator[tup
         if suffix := words.match(text, cursor, end):
             cursor = suffix.end()
         count = _count(text[word.start() : cursor])
-        if size and size + count > target:
-            yield start, previous, size
-            start, size = word.start(), 0
-        previous = cursor
-        size += count
-    if size:
-        yield start, end, size
+        spans.append((word.start(), cursor, count))
+    sizes = [n for _, _, n in spans]
+    affinity = [0 if text[b - 1] in "،,؛.!?؟" else 1 for _, b, _ in spans[:-1]]
+    for left, right in optimal_ranges(sizes, target, affinity):
+        yield spans[left][0], spans[right - 1][1], sum(sizes[left:right])
 
 
 def _pieces(p: Record, target: int, languages: list[str]) -> Iterator[tuple[int, int, int]]:
@@ -92,25 +92,28 @@ def _related(a: Record, b: Record) -> bool:
 
 
 def _groups(passages: list[Record], target: int, languages: list[str]) -> Iterator[list[tuple[Record, int, int]]]:
-    group: list[tuple[Record, int, int]] = []
-    total = 0
+    run: list[tuple[Record, int, int, int]] = []
+
+    def partition() -> Iterator[list[tuple[Record, int, int]]]:
+        affinity = [2 if p is q or not _END.search(p["text"].strip()) else 0 for (p, *_), (q, *_) in zip(run, run[1:])]
+        for left, right in optimal_ranges([n for *_, n in run], target, affinity):
+            group: list[tuple[Record, int, int]] = []
+            for p, a, b, _ in run[left:right]:
+                if group and group[-1][0] is p:
+                    group[-1] = (p, group[-1][1], b)
+                else:
+                    group.append((p, a, b))
+            yield group
+
     for p in passages:
+        if run and (p.get("requires_review") or not _related(run[-1][0], p)):
+            yield from partition()
+            run.clear()
         if p.get("requires_review"):
-            if group:
-                yield group
-                group, total = [], 0
             continue
         for a, b, count in _pieces(p, target, languages):
-            if group and (total + count > target or not _related(group[-1][0], p)):
-                yield group
-                group, total = [], 0
-            if group and group[-1][0] is p:
-                group[-1] = (p, group[-1][1], b)
-            else:
-                group.append((p, a, b))
-            total += count
-    if group:
-        yield group
+            run.append((p, a, b, count))
+    yield from partition()
 
 
 def build_chunks(out: PreIngestionDocument, key: Callable[..., str]) -> None:

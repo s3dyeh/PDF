@@ -10,6 +10,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from .book import search_key
+from .charts import chart_period
 from .statistical_checks import year
 
 if TYPE_CHECKING:
@@ -173,6 +174,7 @@ class _Builder:
         self.link(fid, relation, self.node(uid, kind, **data))
 
     def facts(self) -> None:
+        scopes = {tid: ds["id"] for ds in self.doc.analytics["datasets"] for tid in ds["table_ids"]}
         labels = defaultdict(list)
         rows = defaultdict(list)
         for f in self.doc.table_facts:
@@ -212,7 +214,8 @@ class _Builder:
                 identity = {k: search_key(v) for k, v in subject.items()}
                 self.dimension(fid, "has_subject", "subject", identity, **subject)
             if measure := f.get("measure"):
-                self.dimension(fid, "has_measure", "measure", search_key(measure), label=measure)
+                scope = scopes.get(f["table_id"], f["table_id"])
+                self.dimension(fid, "has_measure", "measure", (scope, search_key(measure)), label=measure)
             if period := f.get("year"):
                 self.dimension(fid, "in_year", "year", period, year=period)
             if "unit_kind" in f:
@@ -272,11 +275,110 @@ class _Builder:
                     )
                     self.link(target["id"], relation, part["id"], rule=rule, status=check["status"], check_index=i)
 
+    def dimensions(self) -> None:
+        """Reuse fact IDs as observation nodes. Shared members avoid pairwise comparison edges."""
+        a = self.doc.analytics
+        for ds in a["datasets"]:
+            uid = self.node(ds["id"], "dataset", label=ds["label"])
+            for tid in ds["table_ids"]:
+                if tid in self.nodes:
+                    self.link(tid, "part_of_dataset", uid)
+        for collection, kind in (("dimensions", "dimension"), ("measures", "metric")):
+            for record in a[collection]:
+                uid = self.node(record["id"], kind, label=record["label"])
+                self.link(uid, "part_of", record["dataset_id"])
+        for m in a["dimension_members"]:
+            uid = self.node(m["id"], "dimension_member", label=m["label"])
+            self.link(uid, "member_of", m["dimension_id"])
+            if "parent_id" in m:
+                self.link(uid, "child_of", m["parent_id"])
+        for obs in a["observations"]:
+            if "issue" in obs:
+                continue
+            fid = obs["fact_id"]
+            self.link(fid, "measures", obs["measure_id"])
+            for dim, member in obs["dimensions"].items():
+                self.link(fid, "has_dimension", member, dimension_id=dim)
+
+    def references(self) -> None:
+        """Connect released source contexts, checked figures and exact text mentions."""
+        contexts = defaultdict(list)
+        for p in self.released.values():
+            if "start" in p:
+                contexts[p["page"], p["locator"]].extend(p["chunk_ids"])
+        for obj in [*self.doc.tables, *self.doc.figures]:
+            if obj["id"] not in self.nodes:
+                continue
+            chunks = dict.fromkeys(cid for loc in obj.get("context_locators", []) for cid in contexts[obj["page"], loc])
+            for cid in chunks:
+                self.link(obj["id"], "has_context", cid)
+        tables = {t["locator"]: t for t in self.doc.tables if t["id"] in self.nodes and not t["requires_review"]}
+        for fig in self.doc.figures:
+            if fig["id"] not in self.nodes or fig.get("requires_review") or "verification" not in fig:
+                continue
+            for loc in dict.fromkeys(fig.get("source_tables", [])):
+                if loc in tables:
+                    self.link(fig["id"], "derived_from", tables[loc]["id"])
+            data = fig.get("chart_data", {})
+            if fig["role"] == "map" and len(fig.get("source_tables", [])) == 1:
+                source = tables.get(fig["source_tables"][0])
+                if source:
+                    for item in data.get("observations", []):
+                        f = self.cells.get((source["id"], item["source_row"], item["source_column"]))
+                        if f and f["value"] == item["value"] and f["id"] not in self.period_labels:
+                            self.link(fig["id"], "depicts_fact", f["id"], sector=item["sector"])
+            for i, series in enumerate(data.get("series", [])):
+                if series.get("method") != "source_table":
+                    continue
+                for ref, period, value in zip(series["sources"], data["categories"], series["values"], strict=True):
+                    t = tables.get(ref["locator"])
+                    if not t:
+                        continue
+                    matches = [
+                        self.cells.get((t["id"], ref["row"] - 1, c))
+                        for c, path in enumerate(t["column_paths"])
+                        if any((chart_period(s) or str(year(s))) == period for s in path)
+                    ]
+                    hits = [f for f in matches if f and f["value"] == value and f["id"] not in self.period_labels]
+                    if len(hits) == 1:
+                        self.link(fig["id"], "depicts_fact", hits[0]["id"], series=i, period=period)
+        sentences = {s["id"]: s for s in self.doc.sentences}
+        for entity in self.doc.semantic["entities"]:
+            self.node(entity["id"], "term", label=entity["label"])
+            for mid in entity["member_candidates"]:
+                self.link(entity["id"], "matches_label", mid)
+
+        def ensure_sentence(sid: str) -> None:
+            sentence = sentences[sid]
+            if sid not in self.nodes:
+                self.node(sid, "sentence", passage_id=sentence["passage_id"])
+                for cid in sentence["chunk_ids"]:
+                    self.link(sid, "part_of", cid)
+
+        for m in self.doc.semantic["mentions"]:
+            sid = m["sentence_id"]
+            ensure_sentence(sid)
+            self.link(sid, "mentions", m["entity_id"], start=m["start"], end=m["end"])
+        for claim in self.doc.semantic["claims"]:
+            uid = self.node(claim["id"], "candidate_claim")
+            for sid in claim["sentence_ids"]:
+                ensure_sentence(sid)
+                self.link(uid, "cites", sid)
+        references = dict.fromkeys(
+            (e["claim_id"], role, e[role])
+            for e in self.doc.semantic["candidate_edges"]
+            for role in ("source", "target")
+        )
+        for claim_id, role, term in references:
+            self.link(claim_id, "references_term", term, role=role)
+
     def build(self) -> Graph:
         self.structure()
         self.facts()
         self.periods()
         self.calculations()
+        self.dimensions()
+        self.references()
         return {"nodes": list(self.nodes.values()), "edges": self.edges}
 
 

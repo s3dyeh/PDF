@@ -51,7 +51,7 @@ def main() -> None:
     export.add_argument("--join-tables", action="store_true", help="Combine proven continuations in Markdown")
     export.add_argument("--ocr-mode", choices=("auto", "txt", "ocr"), default="auto")
     export.add_argument("--no-images", action="store_true")
-    prepare = commands.add_parser("pre-ingest", help="Prepare evidence as one .json file or a JSONL directory")
+    prepare = commands.add_parser("pre-ingest", help="Prepare evidence as .json, .md for RAG, or a JSONL directory")
     prepare.add_argument("source", type=Path)
     prepare.add_argument("target", type=Path)
     prepare.add_argument("--pages", default="")

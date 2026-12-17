@@ -388,6 +388,9 @@ def render(result: ParseResult, target: str, **options: Any) -> Any:
         return result.structured_content(**options)
     if key == "pre_ingestion":
         return result.pre_ingest(**options).to_dict()
+    if key in {"rag_md", "rag_markdown"}:
+        title = options.pop("title", "")
+        return result.pre_ingest(**options).rag_markdown(title=title)
     if key == "content_list_v2":
         return result.content_list()
     if key == "content_list":

@@ -11,9 +11,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .analytics import discover
 from .book import normalize_for_search, search_key
 from .chart_review import point_audit
 from .charts import chart_period
+from .comparison import compare
 from .evidence_chunks import build_chunks
 from .evidence_review import quarantine_copies, reconcile, screen_suggestion
 from .evidence_search import prepare_search_text, search_facts, search_passages
@@ -22,6 +24,7 @@ from .hierarchy import continuation_heading, flat_continuation, numbered_hierarc
 from .knowledge_graph import Graph, build_knowledge_graph, related_facts
 from .pdf import Block, Formula, Image, Page, ParseResult, Table
 from .semantic_facts import enrich_facts
+from .semantic_links import semantic_links
 from .statistical_checks import (
     annual_percentages,
     arithmetic,
@@ -63,6 +66,8 @@ class PreIngestionDocument:
     sections: list[Record] = field(default_factory=list)
     chunks: list[Record] = field(default_factory=list)
     knowledge_graph: Graph = field(default_factory=lambda: {"nodes": [], "edges": []})
+    analytics: Record = field(default_factory=dict)
+    semantic: Record = field(default_factory=dict)
 
     def to_dict(self) -> Record:
         return {
@@ -71,11 +76,19 @@ class PreIngestionDocument:
             **{name: getattr(self, name) for name in _COLLECTIONS},
             "index": self.index,
             "knowledge_graph": self.knowledge_graph,
+            "analytics": self.analytics,
+            "semantic": self.semantic,
             "quality_report": self.quality_report,
         }
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
+
+    def rag_markdown(self, *, title: str = "") -> str:
+        """Export released passages and comparable annual series as standalone Markdown."""
+        from .rag_markdown import rag_markdown
+
+        return rag_markdown(self.to_dict(), title=title)
 
     def retrieval_passages(self) -> Iterator[Record]:
         """Yield only passages that passed structural checks, in source order."""
@@ -88,6 +101,12 @@ class PreIngestionDocument:
     def search_facts(self, query: str) -> list[Record]:
         """Find released numeric cells with matching labels, units and periods."""
         return search_facts(self, query)
+
+    def compare(
+        self, measure_id: str, *, by: str, filters: Record | None = None, baseline: str | int | None = None
+    ) -> list[Record]:
+        """Compare eligible values with all other dimensions fixed."""
+        return compare(self.to_dict(), measure_id, by=by, filters=filters, baseline=baseline)
 
     def related_facts(
         self, fact_id: str, relation: str = "same_series", *, rule: str | None = None, limit: int | None = None
@@ -141,8 +160,14 @@ class PreIngestionDocument:
         return results
 
     def save(self, target: str | Path) -> Path:
-        """Write a new .json file or an empty directory with UTF-8 JSONL and local assets."""
+        """Write a new .json or .md file or an empty directory with UTF-8 JSONL and assets."""
         path = Path(target)
+        if path.suffix.lower() == ".md":
+            content = self.rag_markdown()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(content)
+            return path
         if path.suffix.lower() == ".json":
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8") as stream:
@@ -170,6 +195,8 @@ class PreIngestionDocument:
         for name, value in (
             ("document", {**_SCHEMA, **self.document}),
             ("evidence_index", self.index),
+            ("analytics", self.analytics),
+            ("semantic", self.semantic),
             ("quality_report", self.quality_report),
             (
                 "visual_verification",
@@ -1147,10 +1174,22 @@ def prepare(
         passage["normalized_text"] = normalize_for_search(passage["text"])
     build_chunks(out, _key)
     prepare_search_text(out)
+    out.analytics = discover(out, _key)
+    out.semantic = semantic_links(out, _key)
+    report["analytics"] = {
+        **{name: len(rows) for name, rows in out.analytics.items() if isinstance(rows, list)},
+        "issues": out.analytics["issues"],
+        "eligible_observations": sum("issue" not in row for row in out.analytics["observations"]),
+    }
+    report["semantic"] = {name: len(rows) for name, rows in out.semantic.items()}
     if build_graph:
         out.knowledge_graph = build_knowledge_graph(out, _key)
     report["graph_nodes"] = len(out.knowledge_graph["nodes"])
     report["graph_edges"] = len(out.knowledge_graph["edges"])
+    node_ids = {node["id"] for node in out.knowledge_graph["nodes"]}
+    report["dangling_edges"] = sum(
+        e["source"] not in node_ids or e["target"] not in node_ids for e in out.knowledge_graph["edges"]
+    )
     report["graph_relations"] = dict(Counter(edge["type"] for edge in out.knowledge_graph["edges"]))
     if doc.vision_reviews:
         reviews = {r["locator"]: r for r in doc.vision_reviews}

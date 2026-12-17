@@ -26,6 +26,7 @@ _FORMATS = {
     "docx": "Word · DOCX",
     "epub": "كتاب إلكتروني · EPUB",
     "markdown": "Markdown",
+    "rag_md": "Markdown تفصيلي للبحث · RAG MD",
     "pre_ingestion": "أدلة قبل الإدخال · JSON",
     "structured_content": "بيانات منظّمة · JSON",
     "pdf": "PDF معاد التنسيق",
@@ -117,6 +118,7 @@ def _export(doc: ParseResult, fmt: str, folder: Path) -> str:
         data = json.dumps(data, ensure_ascii=False, indent=2)
     ext = {
         "markdown": "md",
+        "rag_md": "rag.md",
         "structured_content": "json",
         "pre_ingestion": "pre_ingestion.json",
         "latex_zip": "tex.zip",
@@ -143,7 +145,7 @@ def _gradio_config(config: Path | None) -> Path | None:
     return None
 
 
-def create_ui(config: Path | None = None, book: Path | list[Path] | None = None) -> Any:
+def create_ui(config: Path | None = None, book: Path | list[Path] | None = None, *, hosted: bool = False) -> Any:
     os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
     try:
         import gradio as gr
@@ -327,7 +329,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
             <div id="brand" dir="ltr"><span class="mark" aria-hidden="true"></span>
             <span>RealSoft <em>PDF</em></span></div>
             <h1>قارئ المستندات</h1>
-            <span class="local">المعالجة على جهازك</span>
+            <span class="local">{"المعالجة على الخادم" if hosted else "المعالجة على جهازك"}</span>
             <span class="version" dir="ltr">v{escape(__version__)}</span></header>""",
             elem_id="mast",
         )

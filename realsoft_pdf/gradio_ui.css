@@ -80,7 +80,8 @@
 #workspace .form>.block {border:0!important}
 #workspace .block {direction:rtl}
 #workspace :is(input,textarea) {font-size:15px;line-height:1.55;color:var(--ink)}
-#range textarea {direction:ltr;text-align:left;min-height:42px}
+#range textarea, #rag-separator textarea {direction:ltr;text-align:left;min-height:42px}
+#rag-options {gap:12px}
 #workspace :is(#range,#query,#raw) textarea,#workspace :is(#format,#page,#books) .wrap:has(input) {
     border-radius:9px;border:1px solid var(--line)!important;background:var(--panel);box-shadow:none;
 }

@@ -248,8 +248,14 @@ class Client:
     def image(self, key: str, locator: str, *, dpi: int = 144) -> bytes:
         return self._request("GET", self._path(key) + "/image", locator=locator, dpi=dpi)
 
-    def download(self, key: str, format: str = "zip", *, layout: str = "reflow") -> bytes:
-        return self._request("GET", self._path(key) + "/result", format=format, layout=layout)
+    def download(self, key: str, format: str = "zip", *, layout: str = "reflow",
+                 separator: str | None = None, detailed: bool = True) -> bytes:
+        params = {"format": format, "layout": layout}
+        if format.lower().replace("-", "_") in {"rag_md", "rag_markdown"}:
+            params["detailed"] = str(detailed).lower()
+            if separator is not None:
+                params["separator"] = separator
+        return self._request("GET", self._path(key) + "/result", **params)
 
     def result(self, key: str) -> ParseResult:
         return ParseResult.from_zip(self.download(key))

@@ -9,6 +9,7 @@ from typing import AsyncIterator
 
 from . import DocumentParser, ParseResult, __version__
 from .documents import FORMATS
+from .rag_markdown import SEPARATOR
 
 try:
     from fastapi import FastAPI, HTTPException, Request
@@ -40,6 +41,8 @@ label{display:grid;gap:.35em}button{cursor:pointer;background:#145e59;color:whit
 </style><main><header><h1>قارئ المستندات</h1><small>RealSoft PDF</small></header>
 <section><form id="upload"><label>اختر ملفاً من جهازك<input required type="file" id="file"></label><label>الصفحات<input id="pages" size="10" dir="ltr" placeholder="1,3-5"></label>
 <label>مستوى التحليل<select id="tier"><option value="flash">سريع</option><option value="basic">تخطيط</option><option value="standard">بصري</option><option value="advanced">متقدّم</option></select></label><button id="start">استخراج</button></form>
+<label>فاصل مقاطع RAG Markdown<input id="separator" value="%%%%%%%%%%%%%%" dir="ltr"></label>
+<label><input id="detailed" type="checkbox"> إضافة فهارس المقارنات والسلاسل الزمنية</label>
 <p role="status" id="status">عند بدء الاستخراج يُرسل الملف إلى خادم المعالجة ويُحفظ مؤقتًا في الذاكرة.</p><nav id="links"></nav></section>
 <section id="reader" hidden><form id="search"><input id="query" aria-label="عبارة البحث" placeholder="ابحث في الكتاب"><button>بحث</button></form><div id="text"></div><button id="next">المزيد</button></section></main>
 <script>
@@ -54,7 +57,9 @@ el('upload').onsubmit=async e=>{e.preventDefault();el('start').disabled=true;el(
 try{const f=el('file').files[0],opts=new URLSearchParams({suffix:f.name.split('.').pop(),pages:el('pages').value,tier:el('tier').value});
 const x=await call('/tasks?'+opts,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});task='/tasks/'+x.id;
 for(;;){const job=await call(task);if(job.state==='failed')throw Error(job.error);if(job.state==='ready'){el('status').textContent=job.pages+' صفحة · '+job.tables+' جدول · '+job.images+' صورة';break}await new Promise(r=>setTimeout(r,900))}
-for(const kind of ['zip','docx','epub','html','pdf','latex_zip','markdown','rag_md','pre_ingestion','structured_content']){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=kind.toUpperCase();el('links').append(a)}
+for(const kind of ['zip','docx','epub','html','pdf','latex_zip','markdown','rag_md','pre_ingestion','structured_content']){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=kind.toUpperCase();
+if(kind==='rag_md'){const refresh=()=>a.href=task+'/result?'+new URLSearchParams({format:kind,separator:el('separator').value,detailed:el('detailed').checked});el('separator').oninput=refresh;el('detailed').onchange=refresh;refresh()}
+el('links').append(a)}
 if(f.name.toLowerCase().endsWith('.pdf')){const link=document.createElement('a');link.href=task+'/result?format=pdf&layout=original';link.textContent='PDF بالتخطيط الأصلي';el('links').append(link)}offset=0;el('query').value='';await read()}catch(e){fail(e)}finally{el('start').disabled=false}}
 </script></html>"""
 
@@ -211,19 +216,20 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
             path.write_bytes(data)
             return d.render("pdf", source=path, layout="original")
 
-    async def download(d: ParseResult, format: str, data: bytes, layout: str) -> Response:
+    async def download(d: ParseResult, format: str, data: bytes, layout: str, separator: str, detailed: bool) -> Response:
+        if format.lower().replace("-", "_") in {"rag_md", "rag_markdown"}:
+            format = "rag_md"
+        options = {"separator": separator, "detailed": detailed} if format == "rag_md" else {}
         try:
             if layout not in {"original", "reflow"}:
                 raise ValueError("Invalid PDF layout")
             payload = (
                 await run_in_threadpool(original, d, data)
                 if format == "pdf" and layout == "original"
-                else await run_in_threadpool(d.render, format)
+                else await run_in_threadpool(d.render, format, **options)
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
-        if format in {"rag-md", "rag_markdown", "rag-markdown"}:
-            format = "rag_md"
         ext = {"latex_zip": "zip", "markdown": "md", "rag_md": "rag.md", "latex": "tex"}.get(format, format)
         if not isinstance(payload, (bytes, str)):
             payload = json.dumps(payload, ensure_ascii=False)
@@ -239,8 +245,9 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
         )
 
     @app.get("/tasks/{key}/result")
-    async def result(key: str, format: str = "zip", layout: str = "reflow") -> Response:
-        return await download(settled(key), format, sources[key], layout)
+    async def result(key: str, format: str = "zip", layout: str = "reflow",
+                     separator: str = SEPARATOR, detailed: bool = True) -> Response:
+        return await download(settled(key), format, sources[key], layout, separator, detailed)
 
     @app.post("/parse")
     async def sync(
@@ -252,6 +259,8 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
         split: bool = False,
         format: str = "zip",
         layout: str = "reflow",
+        separator: str = SEPARATOR,
+        detailed: bool = True,
     ) -> Response:
         import asyncio
 
@@ -263,7 +272,7 @@ def create_app(config: Path | None = None, *, max_bytes: int = 128 * 1024 * 1024
                 d = await asyncio.shield(asyncio.wrap_future(future))
             except Exception as exc:
                 raise HTTPException(422, str(exc)) from exc
-            return await download(d, format, data, layout)
+            return await download(d, format, data, layout, separator, detailed)
         finally:
             jobs.pop(key, None)
             sources.pop(key, None)

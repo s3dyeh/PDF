@@ -459,6 +459,7 @@ def parse(
 
             source, origins = prepare_pages(source, Path(scratch), split_long_pages)
             with pymupdf.open(source) as pdf:
+                source_title = ((pdf.metadata or {}).get("title") or "").strip()
                 result = _parse_pages(
                     source,
                     pdf,
@@ -475,7 +476,9 @@ def parse(
                     on_vision_progress,
                     identity,
                 )
-            return replace(result, file_suffix=suffix or "pdf", document_id=identity, page_sources=origins)
+            return replace(
+                result, file_suffix=suffix or "pdf", document_id=identity, page_sources=origins, source_title=source_title
+            )
 
 
 def _needs_layout(page: pymupdf.Page, status: str, units: list[dict]) -> bool:

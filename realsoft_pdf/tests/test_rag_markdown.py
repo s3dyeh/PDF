@@ -109,6 +109,115 @@ def test_pre_ingest_cli_md(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         doc.new_page().insert_text((50, 70), "Kiln records and observations.")
         doc.save(source)
     target = tmp_path / "out.md"
-    monkeypatch.setattr(sys, "argv", ["realsoft-pdf", "pre-ingest", str(source), str(target)])
+    monkeypatch.setattr(
+        sys, "argv", ["realsoft-pdf", "pre-ingest", str(source), str(target), "--separator", "<<<DOC>>>"]
+    )
     main()
     assert "Kiln records and observations." in target.read_text("utf8")
+    assert "\n<<<DOC>>>\n" in target.read_text("utf8")
+
+
+def test_user_separator_compact_and_gradio(tmp_path: Path) -> None:
+    doc = _report()
+    marker = "<<<ROW|BREAK>>>"
+    text = doc.render("rag_md", separator=marker, detailed=False, title="Kiln tests")
+    parts = text.split("\n" + marker + "\n")
+    assert len(parts) == 4  # Prose, the table guide, then the two independent rows.
+    assert "Table guide T1.1" in parts[1]
+    assert all("T1.1" in part for part in parts[1:])
+    assert "change from 2023 (100) = +25 (+25.00%)" in text
+    assert "Time series" not in text and "%%%%%%%%%%%%%%" not in text
+    assert text == Path(_export(doc, "rag_md", tmp_path, marker, False, "Kiln tests")).read_text("utf8")
+    assert doc.pre_ingest().save(tmp_path / "custom.md", separator=marker).read_text("utf8").count(marker) > 1
+    for bad in ("", "  ", "first\nsecond", "line\r"):
+        with pytest.raises(ValueError, match="separator"):
+            doc.render("rag_md", separator=bad)
+
+
+def test_report_title_joins_prose_and_survives_zip() -> None:
+    from realsoft_pdf import parse
+
+    with pymupdf.open() as pdf:
+        pdf.set_metadata({"title": "Survey results"})
+        pdf.new_page().insert_text((50, 70), "A short introduction.")
+        report = parse(pdf.tobytes())
+    assert ParseResult.from_zip(report.render("zip")).source_title == "Survey results"
+    assert report.render("rag_md").startswith("# Survey results")
+    doc = ParseResult(
+        [
+            Page(
+                0,
+                "",
+                "extracted",
+                [
+                    Block(1, "heading", None, "Introduction", role="paragraph_title"),
+                    Block(1, "a", None, "This is the first half,"),
+                    Block(1, "b", None, "and this is the second."),
+                ],
+            )
+        ]
+    )
+    text = doc.render("rag_md", detailed=False)
+    assert text.count("Introduction") == 1
+    assert "first half, and this" in text
+    assert "Document evidence" not in text
+
+
+def test_physical_units_and_percent_override_monetary_caption() -> None:
+    rows = [["Item", "2024", "2025"], ["Output (MWH)", "100", "125"], ["% Share", "68", "62"], ["Sales", "45", "65"]]
+    doc = ParseResult(
+        [
+            Page(
+                0,
+                "",
+                "extracted",
+                [
+                    Block(1, "c", None, "Sales indicators", role="caption"),
+                    Block(1, "u", None, "million OMR", role="unit"),
+                    Table(1, "t", None, "", rows, 1, [], "t.csv"),
+                ],
+            )
+        ]
+    )
+    data = doc.pre_ingest()
+    text = data.rag_markdown(separator="@@@", detailed=False)
+    output = next(c for c in text.split("@@@") if "Output (MWH)" in c)
+    assert "MWh" in output and "OMR" not in output
+    pct = next(c for c in text.split("@@@") if "% Share" in c)
+    assert "-6 percentage points" in pct and "OMR" not in pct
+    assert {f.get("unit_kind") for f in data.table_facts if "numeric_value" in f} == {"MWh", "currency", "percent"}
+
+
+def test_separator_on_local_http_route() -> None:
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    from httpx import Response
+
+    from realsoft_pdf.server import create_app
+
+    with TestClient(create_app(max_bytes=1024)) as client:
+
+        def convert(separator: str) -> Response:
+            return client.post(
+                "/parse",
+                params={"suffix": "txt", "format": "rag_md", "separator": separator},
+                content=b"A local sentence.",
+                headers={"Content-Type": "application/octet-stream"},
+            )
+
+        result = convert("<BREAK>")
+        assert result.status_code == 200 and "\n<BREAK>\n" in result.text
+        assert convert("a\nb").status_code == 422
+
+
+def test_gradio_separator_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("gradio")
+    from realsoft_pdf.gradio_ui import create_ui
+
+    app = create_ui()
+    monkeypatch.setattr(app, "GRADIO_CACHE", str(tmp_path))
+    event = next(fn for fn in app.fns.values() if fn.api_name == "export_file")
+    assert event.inputs[2].elem_id == "rag-separator"
+    path = event.fn(_report(), "rag_md", "--CUT--", False, "Heat")
+    assert "\n--CUT--\n" in Path(path).read_text("utf8")

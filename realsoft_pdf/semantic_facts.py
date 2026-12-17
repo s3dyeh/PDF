@@ -29,6 +29,7 @@ _NAMES = {
     "kg": ("كغ", "kg"),
     "km": ("كم", "km"),
     "MW": ("ميجاوات", "MW"),
+    "MWh": ("ميجاوات ساعة", "MWh"),
     "": ("", ""),
 }
 _ALIASES = {
@@ -43,6 +44,7 @@ _ALIASES = {
     "kg": r"kg|كغ",
     "km": r"km|كم",
     "MW": r"mw|ميجاوات",
+    "MWh": r"mwh|ميجاوات ساعة",
 }
 _SCALE_ALIASES = {
     1000: r"الف|الاف|thousands?|\(000\)",
@@ -137,7 +139,7 @@ _SCOPE = {
 
 def _scoped_units(text: str) -> dict[str, Unit]:
     found = {}
-    for line in text.splitlines():
+    for line in re.split(r"[\n،,;؛]",text):
         key, separator, label = line.partition(":")
         scope = _SCOPE.get(normalize_for_search(key))
         if separator and scope and (unit := _unit(label)):
@@ -194,7 +196,7 @@ def _measurement(fact: Record, labels: list[str], defaults: dict[Unit, str]) -> 
                     choices[unit] = source
     if fact["value"].strip().endswith(("%", "٪")):
         choices = {Unit("percent", 1): "cell"}
-    elif fact.get("unit") in {"%", "٪"}:
+    elif fact.get("unit") in {"%", "٪"} or any(s.lstrip().startswith(("%","٪")) for s in labels):
         choices = {
             Unit("percent", 1): "column" if "%" in normalize_for_search(" ".join(fact["column_path"])) else "row"
         }
@@ -216,7 +218,10 @@ def _measurement(fact: Record, labels: list[str], defaults: dict[Unit, str]) -> 
     with localcontext() as ctx:
         ctx.prec = 60  # literal_number accepts at most 40 characters
         value = Decimal(fact["numeric_value"]) * unit.scale
-    fact.setdefault("unit", unit.label(0))
+    if source in {"column","row","cell"} and unit.code and fact.get("unit") not in {"%","٪"}:
+        fact["unit"]=unit.label(0)
+    else:
+        fact.setdefault("unit", unit.label(0))
     fact.update(
         unit_kind=kind,
         unit_ar=unit.label(0),

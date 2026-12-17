@@ -23,6 +23,7 @@ from .evidence_text import extract_relations, passages, sentence_spans
 from .hierarchy import continuation_heading, flat_continuation, numbered_hierarchy, table_part
 from .knowledge_graph import Graph, build_knowledge_graph, related_facts
 from .pdf import Block, Formula, Image, Page, ParseResult, Table
+from .rag_markdown import SEPARATOR, rag_markdown
 from .semantic_facts import enrich_facts
 from .semantic_links import semantic_links
 from .statistical_checks import (
@@ -34,6 +35,7 @@ from .statistical_checks import (
     table_context,
     year,
 )
+from .table_metadata import table_profiles
 from .table_quality import CONFIDENCE_POLICY, TableQuality, assess_tables
 
 if TYPE_CHECKING:
@@ -84,11 +86,9 @@ class PreIngestionDocument:
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
 
-    def rag_markdown(self, *, title: str = "") -> str:
+    def rag_markdown(self, *, title: str = "", separator: str = SEPARATOR, detailed: bool = True) -> str:
         """Export released passages and comparable annual series as standalone Markdown."""
-        from .rag_markdown import rag_markdown
-
-        return rag_markdown(self.to_dict(), title=title)
+        return rag_markdown(self.to_dict(), title=title, separator=separator, detailed=detailed)
 
     def retrieval_passages(self) -> Iterator[Record]:
         """Yield only passages that passed structural checks, in source order."""
@@ -159,11 +159,11 @@ class PreIngestionDocument:
             on_progress(len(results), len(selected))
         return results
 
-    def save(self, target: str | Path) -> Path:
+    def save(self, target: str | Path, *, separator: str = SEPARATOR, detailed: bool = True) -> Path:
         """Write a new .json or .md file or an empty directory with UTF-8 JSONL and assets."""
         path = Path(target)
         if path.suffix.lower() == ".md":
-            content = self.rag_markdown()
+            content = self.rag_markdown(separator=separator, detailed=detailed)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8", newline="\n") as stream:
                 stream.write(content)
@@ -401,13 +401,17 @@ def _table_caption_start(blocks: list[Block], left: int) -> int:
     """Bound untagged caption text by a numbered heading on this page."""
     for j in range(left - 1, max(-1, left - 6), -1):
         block = blocks[j]
+        if block.role in {"header", "page_number"}:
+            continue
         if (
             block.kind != "text"
             or block.role not in {"", "text", "paragraph_title", "caption"}
             or len(block.text) > 450
         ):
             break
-        if _TABLE_NUMBER.match(block.text) or continuation_heading(block.text):
+        if _TABLE_NUMBER.match(block.text) or continuation_heading(block.text) or (
+            block.role == "caption" and re.fullmatch(r"\s*\d{1,3}\s*[-–]\s*\d{1,3}\s*", block.text)
+        ):
             return j
     return left
 
@@ -699,6 +703,16 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
     if plan.years_at_edges:
         labels[1] = labels[-2] = "Year"
     year_columns = info["year_columns"]
+    # Mirrored identifiers spanning the same period rows are labels, even
+    # when their literal tokens are numbers and a table-wide unit is printed.
+    end_col = len(paths) - 1
+    spans = {(r, c, h) for r,c,h,w in info.get("cellSpans",[]) if w==1 and h>1}
+    code_rows = {
+        r for r,c,h in spans if c==0 and (r,end_col,h) in spans
+        and len(year_columns)==1 and 0<year_columns[0]<end_col and r+h<=len(cells)
+        and len(cells[r])>end_col and cells[r][0].strip()==cells[r][end_col].strip()
+        and all(len(cells[j])>year_columns[0] and year(cells[j][year_columns[0]]) for j in range(r,r+h))
+    }
     section_period = None
     # If every section begins with the same year on both edges, retain
     # that row as evidence and carry the period into its following rows.
@@ -784,7 +798,9 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
                 continue
             fields = _cell_context(paths[c], entities, c, value)
             number = literal_number(value)
-            if number is not None and c not in plan.dimensions and c not in year_columns:
+            if r in code_rows and c in {0,end_col}:
+                fields["identifier"] = True
+            elif number is not None and c not in plan.dimensions and c not in year_columns:
                 fields.update(attributes[c], numeric_value=str(number))
                 if any(label.strip() in {"%", "٪"} for _, label in entities.values()):
                     fields["unit"] = "%"
@@ -1115,6 +1131,7 @@ def prepare(
     out = PreIngestionDocument(
         {
             "id": doc.document_id or _key([p.to_dict() for p in doc.pages]),
+            **({"title": doc.source_title} if doc.source_title else {}),
             "file_suffix": doc.file_suffix,
             "tier": doc.tier,
             "parse_mode": doc.parse_mode,
@@ -1184,6 +1201,13 @@ def prepare(
     report["semantic"] = {name: len(rows) for name, rows in out.semantic.items()}
     if build_graph:
         out.knowledge_graph = build_knowledge_graph(out, _key)
+    profiles = table_profiles(out.to_dict())
+    for table in out.tables:
+        table["retrieval_metadata"] = profiles[table["id"]]
+    for chunk in out.chunks:
+        if chunk["chunk_type"]=="table_row":
+            chunk["table_ref"]=profiles[chunk["parent_id"]]["ref"]
+    report["table_profiles"] = sum(p["status"] != "withheld" for p in profiles.values())
     report["graph_nodes"] = len(out.knowledge_graph["nodes"])
     report["graph_edges"] = len(out.knowledge_graph["edges"])
     node_ids = {node["id"] for node in out.knowledge_graph["nodes"]}

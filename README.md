@@ -45,19 +45,21 @@ For tables with verified merged cells, `table.cell_spans` records the zero-based
 
 Choose **RAG MD** in Gradio or request `format=rag_md` in the local HTTP viewer. Upload the resulting UTF-8 file alone. The text contains page references, labelled rows, headings, units, notes and available verified chart data. It has no embedded images or dependency on an assets directory. The regular Markdown export remains available for reading with images.
 
-Set the retriever's separator to the following literal line, with overlap set to zero. Disable secondary fixed-width splitting when possible. An importer that ignores the separator may split the file again.
+Select **RAG MD** to edit the separator, optional title and comparison appendix checkbox in Gradio. Both web viewers start in focused mode, with changes beside the source values. Enable the checkbox for separate relationship, comparison and time series sections. Python, CLI and direct HTTP calls retain the detailed export by default.
+
+Use a distinctive single line and configure the retriever to split on that same literal line with zero overlap. Disable secondary fixed-width splitting when possible. The default marker is
 
 ```text
 %%%%%%%%%%%%%%
 ```
 
-The first chunk describes coverage. Each following chunk carries the document title, context and local references. Multi-part groups repeat the labels and give the part number. Numeric cells stay with their headings and units. A comparison keeps both operands and their citations. A ratio keeps the numerator and denominator together. A split total repeats the target and the full component count on each part. Source text containing the delimiter uses escaped percent signs.
+The detailed file starts with a coverage note. The focused file includes that note when pages remain unresolved. Each passage carries its local references and the document title when available. Multi-part groups repeat the labels and give the part number. Numeric cells stay with their headings and units. A comparison keeps both operands and their citations. A ratio keeps the numerator and denominator together. A split total repeats the target and the full component count on each part. Source lines that would collide with the delimiter are escaped.
 
 The partitioner solves an ordered shortest-path problem separately within each compatible group. Sentences, measurements, labelled cells, chart rows and comparison lines supply candidate boundaries. The cost of a segment is one plus squared unused capacity as a fraction of the budget, plus the penalty for severing shared context at its start. Dynamic programming minimizes the total cost. The default budget is 256 estimated tokens. Adjust it with `--max-chunk-tokens` during pre-ingestion or `max_chunk_tokens` in Python. This is a soft limit. An indivisible item may exceed it. Source spans do not overlap. The same fact can also appear in other views such as an annual comparison or a checked equation.
 
 ```sh
-realsoft-pdf pre-ingest report.pdf report.rag.md
-realsoft-pdf convert saved.zip report.rag.md --format rag_md
+realsoft-pdf pre-ingest report.pdf focused.md --separator="---CHUNK---" --compact
+realsoft-pdf convert saved.zip detailed.md --format rag_md --separator="---CHUNK---"
 ```
 
 To export a previously saved evidence JSON without parsing again, use the Python helper.
@@ -68,13 +70,23 @@ from pathlib import Path
 from realsoft_pdf import rag_markdown
 
 data = json.loads(Path("pre_ingestion.json").read_bytes())
-text = rag_markdown(data, title="Annual report")
+text = rag_markdown(data, title="Annual report", separator="---CHUNK---", detailed=False)
 Path("report.rag.md").write_text(text, encoding="utf-8")
 ```
 
-An in-memory parse supports `doc.render("rag_md")`. A prepared evidence object supports `evidence.rag_markdown()` and `evidence.save("report.rag.md")`. Exported page numbers follow the physical PDF. Printed page numbers appear separately when available. Row and block numbers start at one and rows include headers.
+An in-memory parse supports `doc.render("rag_md")`. A prepared evidence object supports `evidence.rag_markdown()` and `evidence.save("report.rag.md")`. All accept the `separator` and `detailed` keywords. HTTP clients can use `?format=rag_md&separator=---CHUNK---&detailed=false` on both parse and task result requests. Exported page numbers follow the physical PDF. Printed page numbers appear separately when available. Row and block numbers start at one and rows include headers.
 
 The main section uses released passages, with partial rows marked. Repeated or conflicting comparison coordinates are flagged in those rows. The reference index connects identical labels in text and tables without asserting identity. Checked arithmetic relationships show components and ratio operands. The comparison sections vary each discovered axis in turn at the same hierarchy depth, keeping all other dimensions fixed. They include time series and changes between adjacent years. Percent changes are rounded to two decimal places and require a positive baseline. Percentage series use percentage points. Candidate claims, held passages and withheld cells do not supply comparison values. A Markdown reader can retrieve these passages but cannot execute arbitrary queries against the original evidence index.
+
+### Table guides and multidimensional retrieval
+
+Both Markdown modes include a searchable guide before the first released row of each table. The guide and its rows share a reference such as `T5.1` for the first table on logical page five. Scope this reference to the current document and export. The PDF citation identifies the physical source page. Tables that contain multiple units get separate views so a percentage, a physical quantity and a currency are not presented as one measure.
+
+Use the guide to find a relevant table and its dimensions. Retrieve the matching rows by reference to answer a question. The guide shows representative labels and one comparison per view when the data supports one. A shared label points to another table for inspection and does not authorize a join. Partial tables are labelled. Fully withheld tables produce no searchable guide.
+
+In the JSON and directory exports, `tables[].retrieval_metadata` holds the table reference, column paths, dataset parts, local dimension members, metric-specific fact IDs, example comparisons, hierarchy links, notes, checked arithmetic and related figures. The corresponding row chunks carry `table_ref`. The `analytics` section retains all observations and the existing comparison index. Optional graph-derived links are absent when graph construction is disabled.
+
+Each comparison varies one dimension within the same table, metric, unit and structural level, holding the other dimensions fixed. The example includes both fact IDs and zero-based source coordinates. A time example compares the latest two observed periods of a representative group, which can have a gap. Only the annual change section requires consecutive years. Ambiguous coordinates do not supply examples.
 
 ## Pre-ingestion for retrieval
 

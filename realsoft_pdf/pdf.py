@@ -366,6 +366,7 @@ class ParseResult:
     document_id: str = ""
     page_sources: tuple[tuple[int, float, float], ...] = ()
     vision_reviews: tuple[dict[str, Any], ...] = ()
+    source_title: str = ""
 
     @classmethod
     def load(cls, directory: str | Path) -> ParseResult:
@@ -495,6 +496,7 @@ class ParseResult:
             ext.get("document_id", ""),
             tuple(tuple(v) for v in ext.get("page_sources", [])),
             tuple(ext.get("vision_reviews", [])),
+            ext.get("source_title", ""),
         )
 
     @property
@@ -712,6 +714,7 @@ class ParseResult:
                     ),
                     "tier": self.tier,
                     "document_id": self.document_id,
+                    **({"source_title": self.source_title} if self.source_title else {}),
                     "page_sources": [list(v) for v in self.page_sources],
                     "vision_reviews": list(self.vision_reviews),
                     "total_pages": self.total_pages,

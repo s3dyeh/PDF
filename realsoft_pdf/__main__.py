@@ -13,6 +13,7 @@ from . import (
     repair_arabic_pdf,
     use_pdf_runtime,
 )
+from .rag_markdown import SEPARATOR
 
 
 def _page_number(value: str) -> int:
@@ -74,6 +75,9 @@ def main() -> None:
     convert.add_argument("directory", type=Path)
     convert.add_argument("target", type=Path)
     convert.add_argument("--format", default="")
+    for command in (convert, prepare):
+        command.add_argument("--separator", default=SEPARATOR, help="Literal line separating RAG Markdown chunks")
+        command.add_argument("--compact", action="store_true", help="Omit separate analytical appendices from RAG Markdown")
     convert.add_argument("--source", type=Path)
     convert.add_argument("--layout", choices=["auto", "original", "reflow"], default="auto")
     serve = commands.add_parser("serve", help="Start the optional local Arabic document viewer and API")
@@ -157,7 +161,7 @@ def main() -> None:
                 max_chunk_tokens=args.max_chunk_tokens,
                 build_graph=not args.no_graph,
             )
-            evidence.save(args.target)
+            evidence.save(args.target, separator=args.separator, detailed=not args.compact)
             result = {"ok": True, "output": str(args.target), "quality_report": evidence.quality_report}
         elif args.operation in {"read", "convert"}:
             if (
@@ -181,7 +185,10 @@ def main() -> None:
                 fmt = args.format or args.target.suffix[1:].lower()
                 if fmt == "tex":
                     fmt = "latex"
-                data = document.render(fmt, **({"source": args.source, "layout": args.layout} if fmt == "pdf" else {}))
+                settings = {"source": args.source, "layout": args.layout} if fmt == "pdf" else {}
+                if fmt.lower().replace("-", "_") in {"rag_md", "rag_markdown"}:
+                    settings = {"separator": args.separator, "detailed": not args.compact}
+                data = document.render(fmt, **settings)
                 if not isinstance(data, (str, bytes)):
                     data = json.dumps(data, ensure_ascii=False)
                 with args.target.open("xb") as stream:

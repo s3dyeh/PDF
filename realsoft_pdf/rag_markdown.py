@@ -11,9 +11,29 @@ from typing import Any
 
 from .evidence_chunks import _count, _pieces
 from .partition import optimal_ranges
+from .semantic_facts import _scoped_units, _unit
+from .table_metadata import table_profiles
 
 Record = dict[str, Any]
 SEPARATOR = "%%%%%%%%%%%%%%"
+
+
+def _separate(chunks: list[str], separator: str) -> str:
+    if not isinstance(separator, str) or not separator.strip() or separator.splitlines() != [separator]:
+        raise ValueError("Choose a nonempty, single-line separator")
+    # Split on a literal line. Escape collisions in the source, including symbols
+    # that also occur in Markdown headings, without treating them as a regex.
+    marker = separator.strip()
+    encoded = "".join(f"&#{ord(ch)};" for ch in marker)
+
+    def protect(chunk: str) -> str:
+        if marker not in chunk:
+            return chunk
+        if len(marker) >= 3 and marker not in ("###", "---", "***") and not any(c.isalnum() for c in marker):
+            return chunk.replace(marker, encoded)
+        return "\n".join(encoded if line.strip() == marker else line for line in chunk.split("\n"))
+
+    return ("\n\n" + marker + "\n\n").join(protect(c) for c in chunks if c.strip()) + "\n"
 
 
 def _plain(text: str) -> str:
@@ -53,11 +73,36 @@ class _Markdown:
                 self.rows[f["passage_id"]].append(f)
                 self.facts[f["id"]] = f
         self.tables = {t["id"]: t for t in data["tables"]}
+        # Recheck eligibility when reading a saved export, including older files
+        # or records whose review flags have changed since preparation.
+        self.profiles = table_profiles(data)
+        self.inherited = defaultdict(list)
+        cells = {(f["table_id"], f["row"], f["column"]): f for f in self.facts.values()}
+        for tid, t in self.tables.items():
+            for start, col, height, width in t.get("cellSpans", []):
+                label = cells.get((tid, start, col))
+                if width == 1 and height > 1 and label and "numeric_value" not in label:
+                    for row in range(start + 1, min(start + height, len(t["cells"]))):
+                        if (tid, row, col) not in cells:
+                            self.inherited[tid, row].append(label)
         self.figures = {f["id"]: f for f in data["figures"]}
         self.analytics = data.get("analytics", {})
         self.members = {m["id"]: m for m in self.analytics.get("dimension_members", [])}
         self.dims = {d["id"]: d for d in self.analytics.get("dimensions", [])}
-        self.captions = {tid: ds["label"] for ds in self.analytics.get("datasets", []) for tid in ds["table_ids"]}
+        self.captions = {}
+        self.dataset_titles = {}
+        self.detailed = True
+        self.deltas = {}
+        for ds in self.analytics.get("datasets", []):
+            root = self.tables[ds["table_ids"][0]]
+            parts = root.get("caption_text", [])
+            if parts and ds["label"] == " ".join(" ".join(x.split()) for x in parts):
+                title = _join([_plain(x) for x in parts if not _unit(x) and not _scoped_units(x)])
+            else:
+                title = _plain(ds["label"])
+            self.dataset_titles[ds["id"]] = title
+            for tid in ds["table_ids"]:
+                self.captions[tid] = title
         self.coordinates = {}
         self.ambiguous = set()
         for o in self.analytics.get("observations", []):
@@ -128,23 +173,180 @@ class _Markdown:
         names = [m["label"], *(s for s in m.get("aliases", []) if s not in m["label"])]
         return _join([_plain(s) for s in names], " / ")
 
+    def context_label(self, p: Record) -> list[str]:
+        title = self.captions.get(p["table_id"], "")
+        context = [title]
+        captions = set(p.get("caption_text", []))
+        for line in p.get("row_context", []):
+            if title and line in captions:
+                continue
+            value = _plain(line)
+            if value and value not in title:
+                context.append(value)
+        return context
+
+    def table_guide(self, tid: str) -> list[str]:
+        """A searchable companion to the source rows, with one witnessed comparison."""
+        profile = self.profiles[tid]
+        if profile["status"] == "withheld":
+            return []
+        # A currency label must not leak into an energy or percentage example.
+        units = defaultdict(list)
+        for measure in profile["measures"]:
+            units[tuple(sorted(measure["unit"].items()))].append(measure)
+        if not units:
+            return self.guide_for_unit(tid, [])
+        return [chunk for group in units.values() for chunk in self.guide_for_unit(tid, group)]
+
+    def axis_label(self, dim: Record) -> str:
+        if dim["kind"] == "time":
+            return self.tr("الفترات", "Periods")
+        if dim["label"].startswith("header "):
+            return self.tr("فئات الأعمدة", "Column groups")
+        return _plain(dim["label"])
+
+    def guide_for_unit(self, tid: str, measures: list[Record]) -> list[str]:
+        table = self.tables[tid]
+        profile = self.profiles[tid]
+        selected = {m["measure_id"] for m in measures}
+        fact_ids = {fid for m in measures for fid in m["fact_ids"]}
+        local = {mid for fid in fact_ids for mid in self.coordinates[fid].values()}
+        heading = self.tr("دليل الجدول", "Table guide") + " " + profile["ref"]
+        caption = self.captions.get(tid) or _join([_plain(s) for s in table.get("section_path", [])])
+        header = f"### {heading} · PDF {table['source_page']}"
+        if measures:
+            unit = _units(self.facts[measures[0]["fact_ids"][0]])
+            if unit:
+                header += " · " + unit
+        if caption:
+            header += "\n\n" + caption
+        lines = []
+
+        def add(label: str, value: str) -> None:
+            if value:
+                lines.append(f"- **{label}** · {value}")
+
+        parts = profile["dataset_table_ids"]
+        if len(parts) > 1:
+            add(self.tr("أجزاء الجدول", "Dataset parts"), _join([self.profiles[k]["ref"] for k in parts]))
+        if profile["status"] == "partial":
+            lines.append(
+                "- " + self.tr("تغطية جزئية، حُجبت بيانات للمراجعة.", "Partial coverage. Some data was withheld.")
+            )
+        metrics = [" / ".join(_plain(s) for s in m["header"] if not _unit(s)) for m in measures]
+        if not measures:
+            metrics = [" / ".join(map(_plain, path)) for path in table.get("column_paths", []) if path]
+        add(self.tr("المقاييس", "Measures") if measures else self.tr("الأعمدة", "Columns"), self.preview(metrics))
+        for axis in profile["dimensions"]:
+            names = [self.member(mid) for mid in axis["member_ids"] if mid in local]
+            add(self.axis_label(axis), self.preview(names))
+        comparisons = [c for c in profile["comparisons"] if c["measure_id"] in selected]
+        if comparisons:
+            directions = _join([self.axis_label(self.dims[c["by"]]) for c in comparisons])
+            add(
+                self.tr("محاور المقارنة مع تثبيت بقية الأبعاد", "Compare while holding other dimensions fixed"),
+                directions,
+            )
+            # Prefer a time series with broad coverage, then a categorical pair.
+            chosen = max(comparisons, key=lambda c: (self.dims[c["by"]]["kind"] == "time", c["group_count"]))
+            example = chosen["example"]
+            metric = next(m for m in profile["measures"] if m["measure_id"] == chosen["measure_id"])
+            fixed = _join([self.member(mid) for mid in example["fixed"].values()])
+            measure = " / ".join(_plain(s) for s in metric["header"] if not _unit(s))
+            pair = []
+            for fid in example["fact_ids"]:
+                f = self.facts[fid]
+                label = self.member(self.coordinates[fid][chosen["by"]])
+                row = self.tr("صف", "row") + f" {f['row'] + 1}"
+                pair.append(f"{label} = {_value(f)} ({row})")
+            if "percentage_points" in example:
+                pair.append(
+                    self.tr("الفرق المحسوب", "Calculated difference")
+                    + " = "
+                    + example["percentage_points"]
+                    + self.tr(" نقطة مئوية", " percentage points")
+                )
+            elif "difference" in example:
+                pair.append(self.tr("الفرق المحسوب", "Calculated difference") + " = " + example["difference"])
+            add(self.tr("مثال من الجدول", "Source example"), _join([fixed, measure, *pair]))
+        relations = profile["relations"]
+        # Restrict cross-table suggestions to names present in this unit's slice.
+        matches = []
+        for related in relations["shared_labels"]:
+            labels = [
+                _plain(self.entities[eid]["label"])
+                for eid in related["entity_ids"]
+                if local.intersection(self.entities[eid]["member_candidates"])
+            ]
+            if labels:
+                matches.append((len(labels), self.profiles[related["table_id"]]["ref"], labels))
+        if matches:
+            _, ref, names = max(matches, key=lambda match: match[0])
+            add(self.tr("أسماء مشتركة مع", "Shared labels with") + " " + ref, self.preview(names))
+        if link := next((v for v in relations["member_parents"] if v["child"] in local), None):
+            add(
+                self.tr("مثال على التسلسل الهرمي", "Hierarchy example"),
+                self.member(link["parent"]) + " › " + self.member(link["child"]),
+            )
+        if relations["calculations"]:
+            rules = _join(
+                [_plain(v["rule"].replace("_", " ")) for v in relations["calculations"] if v["target_id"] in fact_ids]
+            )
+            add(self.tr("علاقات حسابية مدقّقة", "Checked relationships"), rules)
+        if relations["figure_ids"]:
+            add(
+                self.tr("رسوم مرتبطة", "Linked figures"),
+                _join([f"PDF {self.figures[f]['source_page']}" for f in relations["figure_ids"]]),
+            )
+        if relations["note_passage_ids"]:
+            notes = sorted({pid for fid in fact_ids for pid in self.notes.get(fid, ())})
+            add(self.tr("حواشٍ", "Notes"), _join([self.cite(self.passages[k]) for k in notes]))
+        return self.pack(header, lines)
+
+    def preview(self, values: list[str]) -> str:
+        """Keep an overview concise. All entity IDs stay available in the JSON."""
+        unique = list(dict.fromkeys(v for v in values if v))
+        shown = []
+        for value in unique:
+            if shown and _count(_join([*shown, value])) > self.budget // 10:
+                break
+            shown.append(value)
+        if len(shown) < len(unique):
+            shown.append(f"+{len(unique) - len(shown)}")
+        return _join(shown, "، " if self.ar else ", ")
+
+    def metric_label(self, metric: Record) -> str:
+        title = self.dataset_titles[metric["dataset_id"]]
+        labels = [_plain(s) for s in metric["header"] if not _unit(s)]
+        return _join([title, *labels]) or _plain(metric["label"])
+
     def row(self, p: Record) -> list[str]:
         facts = self.rows[p["id"]]
         t = self.tables[p["table_id"]]
-        caption = self.captions.get(t["id"], "")
-        context = [_plain(caption), *map(_plain, p.get("row_context", []))]
+        context = self.context_label(p)
+        context.insert(0, self.profiles[t["id"]]["ref"])
         if t["id"] in self.continues:
             context.append(self.tr("تكملة جدول صفحة", "Continues table on page") + f" PDF {self.continues[t['id']]}")
+        numeric = [f for f in facts if "numeric_value" in f]
+        units = {_units(f) for f in numeric}
+        shared_unit = next(iter(units)) if len(units) == 1 else ""
+        if shared_unit:
+            context = [s for s in context if not _unit(s)]
+            context.append(self.tr("الوحدة", "Unit") + " · " + shared_unit)
         for note in self.context[t["id"]].values():
-            context.append(_plain(note["text"]))
+            if note["role"] != "unit" or not shared_unit:
+                context.append(_plain(note["text"]))
         details = []
         numbers = []
         keys = []
-        printed = {f["column"] for f in facts}
-        for f in facts:
+        inherited = [f for f in self.inherited[t["id"], p["row"]] if f["column"] not in p.get("excluded_columns", [])]
+        printed = {f["column"] for f in [*facts, *inherited]}
+        for f in [*inherited, *facts]:
             label = " / ".join(_plain(x) for x in f["column_path"])
             field = f"{label} = {_value(f)}" if label else _value(f)
             if "numeric_value" not in f and any(c.isalnum() for c in f["value"]):
+                if f["column"] in t.get("year_columns", []):
+                    context = [s for s in context if s != str(f.get("year", "")) and s != str(f["value"]).split("⁽")[0]]
                 details.append(field)
                 continue
             coord = self.coordinates.get(f["id"], {})
@@ -162,14 +364,19 @@ class _Markdown:
                     context.append(self.member(mid))
                 if parent := self.members[mid].get("parent_id"):
                     context.append(self.member(parent))
-            if f.get("year") and str(f["year"]) not in label:
+            if f.get("year") and str(f["year"]) not in label and str(f["year"]) not in context:
                 field = f"{f['year']} · {field}"
             unit = _units(f)
-            if unit and unit not in field and not f["value"].endswith(("%", "٪")):
+            if unit and not shared_unit and unit not in field and not f["value"].endswith(("%", "٪")):
                 field += " " + unit
+            if f["id"] in self.deltas:
+                summary, ref = self.deltas[f["id"]]
+                field += " · " + summary
+                if ref:
+                    context.append(self.tr("مرجع المقارنة", "Baseline") + " · " + ref)
             for pid in sorted(self.notes[f["id"]]):
                 note = self.passages[pid]
-                field += f" · {_plain(note['text'])} ({self.cite(note)})"
+                context.append(f"{_plain(note['text'])} ({self.cite(note)})")
             numbers.append(field)
         if p.get("review_status") == "partial":
             context.append(self.tr("صف جزئي، حُجبت خلايا للمراجعة", "Partial row with cells withheld for review"))
@@ -242,7 +449,7 @@ class _Markdown:
                 if parent := self.members[member].get("parent_id"):
                     labels.append(self.member(parent))
                 labels.append(self.member(member))
-            title = _join(labels) or _plain(metric["label"])
+            title = _join(labels) or self.metric_label(metric)
             percent = metric["unit"].get("unit_kind") == "percent"
             lines = []
             for a, b in pairs:
@@ -255,8 +462,15 @@ class _Markdown:
                     change += self.tr(" نقطة مئوية", " percentage points")
                 elif x > 0:
                     change += f" ({delta * 100 / x:+.2f}%)"
+                if not self.detailed:
+                    summary = self.tr("التغيّر عن", "change from") + f" {a} ({_value(old)}) = {change}"
+                    ref = self.cite(self.passages[old["passage_id"]]) if old["passage_id"] != new["passage_id"] else ""
+                    self.deltas[new["id"]] = summary, ref
+                    continue
                 lines.append(f"- {a} ({_value(old)}) → {b} ({_value(new)}) · {change} · {refs}")
-            context = _join([_plain(metric["label"]), _units(values[pairs[0][0]])])
+            if not lines:
+                continue
+            context = _join([self.metric_label(metric), _units(values[pairs[0][0]])])
             label = self.tr("التغيّر المحسوب", "Calculated change")
             output.extend(self.pack(f"### {label} · {title}\n\n{context}", lines))
         return output
@@ -285,7 +499,7 @@ class _Markdown:
             if temporal:
                 items.sort(key=lambda item: self.members[item[0]]["label"])
             label = _join([self.member(m) for _, m in fixed])
-            title = _join([_plain(measures[metric]["label"]), _units(items[0][1])])
+            title = _join([self.metric_label(measures[metric]), _units(items[0][1])])
             lines = []
             keys = []
             for mid, f in items:
@@ -330,7 +544,7 @@ class _Markdown:
                 continue
             rounded = any(e["status"] == "rounded" for e in edges)
             status = self.tr("متوافق مع التقريب", "Rounding compatible") if rounded else self.tr("تطابق حسابي", "Exact")
-            title = _join([_plain(self.captions.get(target["table_id"], "")), *map(_plain, p.get("row_context", []))])
+            title = _join(self.context_label(p))
             header = f"### {labels} · {status}\n\n{title}\n\n{self.fact_label(target)}"
             lines = []
             for e in edges:
@@ -382,13 +596,18 @@ class _Markdown:
             blocks.extend(self.pack(title, rows))
         return blocks
 
-    def render(self, title: str) -> str:
+    def render(self, title: str, separator: str, detailed: bool) -> str:
         doc = self.data["document"]
-        name = title or doc.get("title") or self.tr("محتوى المستند", "Document evidence")
-        self.source = "# " + _plain(name)
+        self.detailed = detailed
+        name = title.strip() or doc.get("title")
+        self.source = "# " + _plain(name) if name else ""
+        if not detailed:
+            with localcontext() as ctx:
+                ctx.prec = 100
+                self.changes()
         report = self.data["quality_report"]
         overview = [
-            self.source,
+            self.source or self.tr("# مصادر البيانات", "# Source coverage"),
             self.tr("صفحات المصدر", "Source pages") + f" · {len(doc['pages'])} / {doc['total_pages']}",
         ]
         overview.append(
@@ -409,22 +628,39 @@ class _Markdown:
                 + " · "
                 + ", ".join(map(str, report["unresolved_pages"]))
             )
-        sections = ["\n\n".join(overview)]
+        sections = ["\n\n".join(overview)] if detailed or report.get("unresolved_pages") else []
+        introduced = set()
         for page, passages in groupby(self.data["passages"], key=lambda p: p["page"]):
             head = "## " + self.tr("صفحة", "Page") + f" {page}"
             prose = []
             blocks = []
-            for p in passages:
+            page_items = list(passages)
+            for i, p in enumerate(page_items):
                 held = p["id"] not in self.passages
-                is_prose = p["role"] in {"text", "paragraph", "body"} and "table_id" not in p and "figure_id" not in p
+                is_prose = (
+                    p["role"] in {"text", "paragraph", "body", "caption", "unit", "footnote"}
+                    and "table_id" not in p
+                    and "figure_id" not in p
+                )
                 if prose and (held or not is_prose or p.get("section_path") != prose[-1].get("section_path")):
                     blocks.extend(self.prose(prose))
                     prose = []
                 if held:
                     continue
+                if p["role"] in {"paragraph_title", "doc_title"} and i + 1 < len(page_items):
+                    following = page_items[i + 1]
+                    if (
+                        following["id"] in self.passages
+                        and following["role"] in {"text", "paragraph", "body"}
+                        and p["text"].strip() in following.get("section_path", [])
+                    ):
+                        continue
                 if is_prose:
                     prose.append(p)
                 else:
+                    if (tid := p.get("table_id")) and tid not in introduced:
+                        blocks.extend(self.table_guide(tid))
+                        introduced.add(tid)
                     blocks.extend(self.passage(p))
             if prose:
                 blocks.extend(self.prose(prose))
@@ -433,24 +669,37 @@ class _Markdown:
             sections.extend(blocks)
         with localcontext() as ctx:
             ctx.prec = 100
-            for label, build in [
+            appendices = [
                 (self.tr("فهرس الروابط اللفظية", "Text and table references"), self.mentions),
                 (self.tr("العلاقات الحسابية الموثّقة", "Checked arithmetic relationships"), self.relationships),
                 (self.tr("مقارنة الفئات حسب السنة", "Category comparisons by year"), self.peers),
                 (self.tr("المقارنات السنوية المحسوبة", "Calculated annual comparisons"), self.changes),
-            ]:
+            ]
+            for label, build in appendices if detailed else []:
                 blocks = build()
                 if blocks:
                     blocks[0] = f"## {label}\n\n" + blocks[0]
                     sections.extend(blocks)
         # A literal delimiter in the input must never introduce a second boundary.
-        chunks = [section if i == 0 else self.source + "\n\n" + section for i, section in enumerate(sections)]
-        return ("\n\n" + SEPARATOR + "\n\n").join(c.replace(SEPARATOR, "&#37;" * len(SEPARATOR)) for c in chunks) + "\n"
+        chunks = [
+            self.source + "\n\n" + section if self.source and not section.startswith("# ") else section
+            for section in sections
+        ]
+        return _separate(chunks or ["\n\n".join(overview)], separator)
 
     def prose(self, passages: list[Record]) -> list[str]:
-        title = " › ".join(map(_plain, passages[0].get("section_path", []))) or self.tr("نص", "Text")
+        first = passages[0]
+        title = " › ".join(map(_plain, first.get("section_path", [])))
+        if not title:
+            if any(p["role"] == "caption" for p in passages):
+                title = self.tr("عنوان الجدول ووحدات القياس", "Table caption and units")
+            elif any(p["role"] == "footnote" for p in passages):
+                title = self.tr("حاشية", "Footnote")
+            else:
+                title = self.tr("نص", "Text")
         header = "### " + title
         lines = []
+        cites = []
         keys = []
         for p in passages:
             citation = self.cite(p)
@@ -462,10 +711,26 @@ class _Markdown:
                         links.add(sentence["id"])
                         links.update(self.terms[sentence["id"]])
                 keys.append(links)
-                lines.append(f"{_plain(p['text'][start:end])}  \n{citation}")
-        return self.pack(header, lines, keys, join="\n\n")
+                lines.append(_plain(p["text"][start:end]))
+                cites.append(citation)
+        cap = self.budget - _count(self.source) - _count(header) - 2 * max(map(_count, cites), default=0)
+        affinities = [len(x & y) + int(not re.search(r"[.!?؟]$", s)) for s, (x, y) in zip(lines, pairwise(keys))]
+        results = []
+        for left, right in optimal_ranges([_count(s) for s in lines], cap, affinities):
+            loc = self.cite(passages[0]).split(" · " + self.tr("مقطع", "block"))[0]
+            blocks = [s.rsplit(" ", 1)[-1] for s in cites[left:right] if s != loc]
+            if blocks:
+                loc += " · " + self.tr("مقطع", "block") + " " + ", ".join(dict.fromkeys(blocks))
+            body = lines[left]
+            for s in lines[left + 1 : right]:
+                continuation = (
+                    not re.search(r"[.!?؟]$", body) and not re.match(r"[-•▪●]", s) and first["role"] != "caption"
+                )
+                body += (" " if continuation else "\n\n") + s
+            results.append(f"{header}\n\n{body}\n\n{loc}")
+        return results
 
 
-def rag_markdown(evidence: Record, *, title: str = "") -> str:
+def rag_markdown(evidence: Record, *, title: str = "", separator: str = SEPARATOR, detailed: bool = True) -> str:
     """Render the pre-ingestion JSON as one text-only document without a model or the PDF."""
-    return _Markdown(evidence).render(title)
+    return _Markdown(evidence).render(title, separator, detailed)

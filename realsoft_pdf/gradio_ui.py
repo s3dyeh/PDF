@@ -17,6 +17,7 @@ from .book import ParallelText, layout_items, normalize_for_search
 from .documents import FORMATS
 from .library import INPUTS
 from .pdf import Formula, Image, Table
+from .rag_markdown import SEPARATOR
 from .rtl import bidi_html
 from .runtime import config_path, diagnostics
 
@@ -110,10 +111,13 @@ def _matches(doc: ParseResult, query: str) -> list[str]:
     return [str(p.page_idx + 1) for p in doc.pages if not query or (key and key in normalize_for_search(p.text))]
 
 
-def _export(doc: ParseResult, fmt: str, folder: Path) -> str:
+def _export(
+    doc: ParseResult, fmt: str, folder: Path, separator: str = SEPARATOR, detailed: bool = True, title: str = ""
+) -> str:
     if fmt not in _FORMATS:
         raise ValueError("Unsupported format")
-    data = doc.render(fmt)
+    options = {"separator": separator, "detailed": detailed, "title": title} if fmt == "rag_md" else {}
+    data = doc.render(fmt, **options)
     if not isinstance(data, (bytes, str)):
         data = json.dumps(data, ensure_ascii=False, indent=2)
     ext = {
@@ -310,11 +314,14 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         current = choices[max(0, min(len(choices) - 1, choices.index(number) + delta))]
         return current, *_preview(doc, current)
 
-    def download(doc: ParseResult | None, fmt: str) -> str:
+    def download(
+        doc: ParseResult | None, fmt: str, separator: str = SEPARATOR, detailed: bool = False, title: str = ""
+    ) -> str:
         if doc is None:
             raise gr.Error("افتح مستندًا أولًا.")
         try:
-            return _export(doc, fmt, Path(tempfile.mkdtemp(prefix="realsoft-", dir=app.GRADIO_CACHE)))
+            folder = Path(tempfile.mkdtemp(prefix="realsoft-", dir=app.GRADIO_CACHE))
+            return _export(doc, fmt, folder, separator, detailed, title)
         except Exception as exc:
             raise gr.Error(f"تعذّر التصدير. {exc}") from exc
 
@@ -377,6 +384,11 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                         elem_id="format",
                         filterable=False,
                     )
+                    with gr.Column(visible=False, min_width=0, elem_id="rag-options") as rag_options:
+                        separator = gr.Textbox(label="فاصل المقاطع", value=SEPARATOR, max_lines=1,
+                            info="أدخل الفاصل نفسه في نظام الاسترجاع مع تداخل صفر.", elem_id="rag-separator")
+                        title = gr.Textbox(label="عنوان المستند (اختياري)", max_lines=1, elem_id="rag-title")
+                        detailed = gr.Checkbox(label="إضافة فهارس المقارنات والسلاسل الزمنية", value=False)
                     save = gr.Button("تجهيز الملف للتنزيل", interactive=False, elem_id="save")
                     output = gr.File(label="تنزيل النتيجة", interactive=False, elem_id="download", show_label=False)
             with gr.Column(elem_id="viewer", min_width=0):
@@ -474,8 +486,14 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
             [number, preview, raw],
             show_progress="hidden",
         )
-        save.click(download, [state, fmt], output, api_name="export_file")
-        fmt.input(lambda: None, [], output, show_progress="hidden")
+        save.click(download, [state, fmt, separator, detailed, title], output, api_name="export_file")
+        fmt.input(
+            lambda value: (gr.update(visible=value == "rag_md"), None),
+            [fmt], [rag_options, output], show_progress="hidden"
+        )
+        for control in (separator, title, detailed):
+            control.input(lambda: None, [], output, show_progress="hidden", queue=False)
+        upload.change(lambda: "", [], title, show_progress="hidden", queue=False)
     return app
 
 

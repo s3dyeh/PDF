@@ -59,6 +59,8 @@ def main() -> None:
     prepare.add_argument("--ocr-mode", choices=("auto", "txt", "ocr"), default="auto")
     prepare.add_argument("--tier", choices=("flash", "basic", "standard", "advanced"), default="flash")
     prepare.add_argument("--max-passage-chars", type=_page_number, default=1500)
+    prepare.add_argument("--max-chunk-tokens", type=_page_number, default=256)
+    prepare.add_argument("--no-graph", action="store_true", help="Skip local knowledge graph construction")
     read = commands.add_parser("read", help="Read a page block or search a saved book without re-parsing the PDF")
     read.add_argument("directory", type=Path)
     read.add_argument("--offset", type=int, default=0)
@@ -150,7 +152,11 @@ def main() -> None:
             from .engine import parse
 
             doc = parse(args.source, page_range=args.pages, config=args.config, ocr_mode=args.ocr_mode, tier=args.tier)
-            evidence = doc.pre_ingest(max_passage_chars=args.max_passage_chars)
+            evidence = doc.pre_ingest(
+                max_passage_chars=args.max_passage_chars,
+                max_chunk_tokens=args.max_chunk_tokens,
+                build_graph=not args.no_graph,
+            )
             evidence.save(args.target)
             result = {"ok": True, "output": str(args.target), "quality_report": evidence.quality_report}
         elif args.operation in {"read", "convert"}:

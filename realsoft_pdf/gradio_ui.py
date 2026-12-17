@@ -14,6 +14,7 @@ from typing import Any, Iterator
 
 from . import DocumentParser, ParseResult, __version__
 from .book import ParallelText, layout_items, normalize_for_search
+from .documents import FORMATS
 from .library import INPUTS
 from .pdf import Formula, Image, Table
 from .rtl import bidi_html
@@ -155,11 +156,6 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
     resources = diagnostics(config)
     parser = DocumentParser(config=config)
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="realsoft-gradio")
-    tiers = [("سريع", "flash")]
-    if resources["layout_files"]:
-        tiers.append(("تحليل التخطيط", "basic"))
-        if resources["vision_files"] and all(resources["installed"][k] for k in ("torch", "transformers")):
-            tiers.extend([("بصري", "standard"), ("متقدّم", "advanced")])
 
     @lru_cache(maxsize=1)
     def cached(index: int) -> ParseResult:
@@ -185,7 +181,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
         )
 
     def controls(busy: bool, ready: bool) -> dict:
-        changes = {c: gr.update(interactive=not busy) for c in [upload, run, pages, tier, mode, styles, split, auto]}
+        changes = {c: gr.update(interactive=not busy) for c in [upload, run, pages, auto]}
         changes.update({c: gr.update(interactive=ready) for c in [find, query, prev, nxt, save]})
         changes[cancel] = gr.update(visible=busy)
         if demo is not None:
@@ -217,9 +213,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
             active: None,
         }
 
-    def extract(
-        path: str | None, pages: str, tier: str, ocr: str, split: bool, styles: bool, automatic: bool, evt: gr.EventData
-    ) -> Iterator[dict]:
+    def extract(path: str | None, pages: str, automatic: bool, evt: gr.EventData) -> Iterator[dict]:
         if not path:
             yield empty('<div class="status error">اختر ملفًا أولًا.</div>')
             return
@@ -230,13 +224,6 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
             return
         stop = Event()
         counts = (0, 0)
-        vision_counts = (0, 0)
-
-        def visual_update(done: int, total: int) -> None:
-            nonlocal vision_counts
-            if stop.is_set():
-                raise CancelledError()
-            vision_counts = done, total
 
         def update(done: int, total: int) -> None:
             nonlocal counts
@@ -247,17 +234,17 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
         def process() -> ParseResult:
             if stop.is_set():
                 raise CancelledError()
-            if tier not in [v for _, v in tiers]:
-                raise ValueError("هذا المستوى غير متاح.")
+            if source.suffix.lower().lstrip(".") not in FORMATS and not resources["layout_files"]:
+                raise ValueError("يتطلب تحليل التخطيط توفر الملفين layout.onnx وlayout.yml في مجلد النماذج.")
             return parser.parse(
                 source,
                 page_range=pages.strip().replace("،", ","),
-                tier=tier,
-                ocr_mode=ocr,
-                split_long_pages=split,
-                preserve_styles=styles,
+                tier="basic",
+                layout_pages="all",
+                ocr_mode="auto",
+                split_long_pages=False,
+                preserve_styles=True,
                 on_progress=update,
-                on_vision_progress=visual_update,
             )
 
         initial = empty(f'<div class="status">تم رفع <bdi>{name}</bdi> · جارٍ التحضير…</div>', busy=True)
@@ -274,9 +261,6 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
                 label = "بانتظار انتهاء الطلب السابق" if not task.running() else "جارٍ فتح المستند"
                 if total:
                     label = f"تمت معالجة {done} من {total} صفحة" if done < total else "جارٍ تجهيز النتيجة"
-                if vision_counts[1]:
-                    done, total = vision_counts
-                    label = f"التحقق البصري المحلي · اكتمل {done} من {total}"
                 elapsed = int(time.monotonic() - start)
                 bar = f'value="{done}" max="{total}"' if total else ""
                 yield {
@@ -288,7 +272,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
                 raise CancelledError()
             yield ready(doc, source.name)
         except CancelledError:
-            yield empty('<div class="status">تم إلغاء الطلب. يمكنك تغيير الخيارات وإعادة الاستخراج.</div>')
+            yield empty('<div class="status">تم إلغاء الطلب. يمكنك إعادة الاستخراج.</div>')
         except Exception as exc:
             yield empty(f'<div class="status error" role="alert">تعذّرت قراءة الملف. {escape(str(exc))}</div>')
         finally:
@@ -366,15 +350,6 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
                         info="اتركه فارغًا لاستخراج جميع الصفحات.",
                         elem_id="range",
                     )
-                    tier = gr.Dropdown(tiers, value="flash", label="مستوى التحليل", elem_id="tier", filterable=False)
-                    with gr.Accordion("خيارات القراءة", open=False, elem_id="options"):
-                        mode = gr.Radio(
-                            [("تلقائي", "auto"), ("نص فقط", "txt"), ("قراءة بصرية", "ocr")],
-                            value="auto",
-                            label="قراءة النص",
-                        )
-                        split = gr.Checkbox(label="تقسيم الصفحات الطويلة")
-                        styles = gr.Checkbox(label="الحفاظ على الخط العريض والمائل")
                     run = gr.Button("استخراج المحتوى", variant="primary", elem_id="run")
                     cancel = gr.Button("إلغاء الاستخراج", visible=False, elem_id="cancel")
                     selector = (
@@ -448,10 +423,6 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
             upload,
             run,
             pages,
-            tier,
-            mode,
-            styles,
-            split,
             auto,
             cancel,
             find,
@@ -465,7 +436,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None)
         gr.on(
             triggers=[upload.upload, run.click],
             fn=extract,
-            inputs=[upload, pages, tier, mode, split, styles, auto],
+            inputs=[upload, pages, auto],
             outputs=outputs,
             show_progress="hidden",
             concurrency_limit=None,

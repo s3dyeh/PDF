@@ -49,7 +49,7 @@ Prepare source-linked evidence from a new parse or a saved result. The standard 
 from realsoft_pdf import parse
 
 doc = parse("book.pdf")
-evidence = doc.pre_ingest(languages=["ar", "en"], max_passage_chars=1500)
+evidence = doc.pre_ingest(languages=["ar", "en"], max_passage_chars=1500, max_chunk_tokens=256)
 print(evidence.quality_report)
 evidence.save("pre_ingestion.json")
 evidence.save("evidence")
@@ -59,7 +59,7 @@ for passage in evidence.retrieval_passages():
 
 ```sh
 realsoft-pdf pre-ingest book.pdf pre_ingestion.json
-realsoft-pdf pre-ingest book.pdf evidence --pages 2,4-6
+realsoft-pdf pre-ingest book.pdf evidence --pages 2,4-6 --max-chunk-tokens 256
 realsoft-pdf convert existing-export evidence.json --format pre_ingestion
 ```
 
@@ -75,10 +75,57 @@ A directory contains `document.json`, `evidence_index.json`, `quality_report.jso
 | table_facts | Eligible nonempty cells with confidence, zero-based physical row and column, header path and parent IDs. Recognized row labels, year headings and percentage signs add context. Numeric strings keep their original scripts and separators |
 | figures | Image, chart and equation metadata, asset references and available passage IDs. Estimated chart data stays separate from cell facts |
 | triples | Optional extractive relations with passage and sentence IDs, plus any explicit qualifiers |
+| sections | Ordered section paths with parent IDs up to the document |
+| chunks | Released retrieval units with neighboring chunk IDs, source spans, sentence IDs, section path, estimated token count and embedding text |
+| graph_nodes, graph_edges | Local knowledge graph in two JSONL files. The single JSON export nests these lists under `knowledge_graph.nodes` and `knowledge_graph.edges` |
 
 The schema is `realsoft.pre_ingestion` version `1.0`. The design adapts the [offline evidence organization in MEGRAG](https://arxiv.org/html/2608.02195v1#S3.SS3). Index passage text in the downstream retrieval system. For a selected passage ID use `index[id]` to look up sentence, triple and cell IDs in source order. Keep the original parse with the citations. Changes to parsing, text or boundaries can change IDs. The library does not create embeddings or run question-time reasoning.
 
 Check `quality_report` before indexing. A partial selection has `partial=true`. Unresolved pages, flagged tables or charts, rejected model output and empty evidence give `needs_review` precedence over `partial`. A `ready` status covers the structural checks only. Verify sensitive numbers, OCR and model interpretations against the source. The language setting controls abbreviation rules for Arabic and English, with punctuation-based splitting. It does not filter or translate content.
+
+### Numeric facts, chunks and local search
+
+```python
+for fact in evidence.search_facts("كم بلغت الصادرات السلعية في ٢٠٢٤ بمليون ريال عماني؟"):
+    print(fact["embedding_text"], fact.get("normalized_value"), fact["citation"])
+for chunk in evidence.chunks:
+    print(chunk["id"], chunk["embedding_text"], chunk["source_spans"])
+```
+
+Numeric cells retain the original `value`, decimal string `numeric_value`, confidence and physical coordinates. Explicit row labels can add `subject_ar` and `subject_en`. A recognized cell, column, row or table unit supplies `unit_source`, `unit_ar`, `unit_en`, `scale` and a decimal string `normalized_value`. For example, 25,054 million Omani rials converts to 25054000000 with `currency="OMR"`. Percentages stay in percentage points. Missing or ambiguous units can leave these fields absent. A matching column marker and adjacent status note can add `data_status` and `status_passage_id`. Follow that ID to read the original note.
+
+The default chunk target is 256 tokens estimated from words, numbers and punctuation. The count applies to `text` before adding retrieval context. Related paragraphs may share a chunk across consecutive pages. Long prose splits at sentences, then whitespace. Rows, figures and recognized measurements stay intact and can set `oversized=true`. Each span uses half-open character offsets relative to its passage. Join those slices with two newlines to reconstruct `chunk["text"]`. Use `chunk_ids` on passages and sentences to find their chunks. A cell's `parent_id` points to its row chunk, whose parent is the physical table. Navigation stops at a change of parent, a missing page or a withheld passage.
+
+Use `evidence.search()` for ranked passage matches and `evidence.search_facts()` for individual numeric cells. Both use local word matching with Arabic normalization. A fact query can combine a caption, row name, year and unit. Multiple measures can match, so verify the column path and citation. `embedding_text` is derived input for a downstream model. Bilingual labels can also supply `embedding_text_en` on facts. The library generates no vectors and sends no text to an external service. Use the original text and citations when quoting a source.
+
+### Local knowledge graph
+
+`pre_ingest()` builds a document graph from released evidence by default. It needs no language model, vision model, embedding service or graph database. The optional triple generator is independent and its suggestions never supply graph edges. Use `doc.pre_ingest(build_graph=False)` or `realsoft-pdf pre-ingest book.pdf evidence --no-graph` for a smaller export with empty graph lists.
+
+```python
+evidence = doc.pre_ingest()
+graph = evidence.knowledge_graph
+print(evidence.quality_report["graph_relations"])
+for fact in evidence.search_facts("الصادرات السلعية 2024"):
+    print(fact["embedding_text"], fact["citation"])
+    for prior in evidence.related_facts(fact["id"], "previous_year"):
+        print(prior["year"], prior["value"], prior["citation"])
+    series = evidence.related_facts(fact["id"], "same_series")
+```
+
+Each node has an `id` and `type`. A numeric fact reuses its cell ID, a row reuses its chunk ID, and a table reuses its physical table ID. Follow `in_row` and `part_of` to the source, `child_of` to the immediately enclosing row and `continues` to a verified previous table part. A `supported_by` link identifies the passage supplying a status footnote. A shared subject identifies matching source labels. Identical labels in separate tables can have different meanings.
+
+Each directed edge has `source`, `type` and `target`. Call `related_facts(fact_id, relation, limit=10)` to get the other matching cell records, including their source citations. Omit the limit for all matches.
+
+| Relation for lookup | Meaning |
+| --- | --- |
+| `same_series` (default) | Other observations on the same explicit year axis in chronological order. The series stays within one physical table and preserves the other dimensions. Duplicate periods suppress the ambiguous series |
+| `previous_year`, `next_year` | Consecutive years only. A `previous_year` edge may include the exact decimal `normalized_change` from the older value to the newer one. Percentage changes here are differences in percentage points |
+| `same_row`, `same_subject`, `same_measure`, `same_unit`, `same_year`, `same_status` | Other facts linked to a shared node. Shared context alone does not establish comparability |
+| `components`, `totals` | Source operands of checked sums, or totals using the selected cell. Pass `rule="gender_total"` or `rule="nationality_total"` to isolate one breakdown when a total has both. Combining both would count the total twice |
+| `numerator`, `denominator`, `as_numerator`, `as_denominator` | Ordered operands and reverse links for a checked female share |
+
+Calculation edges preserve the arithmetic rule, status and zero-based `check_index` into the target fact's table checks. Only complete exact or rounding-compatible checks with released operands contribute links. Repeated period headers and mirrored year labels marked `period_label` stay outside comparisons. Graph relations describe printed evidence and checked arithmetic. They do not establish causation.
 
 ### Statistical reports and table review
 
@@ -131,7 +178,7 @@ An explicit `تابع`, `Contd.` or `Continued` heading can link consecutive par
 
 For each `hierarchical_column_total` or `continued_column_total`, read `target` and `operands` in the current table. Each entry in `prior_operands` identifies an earlier table by ID, page and its own zero-based cell coordinates. The original two-page flat fields `previous_table_id` and `previous_operands` remain available. A discrepancy leaves the printed number unchanged. Missing group amounts, incompatible continuation evidence and ambiguous row numbering are flagged for review.
 
-For automatic visual review, use `parse(path, tier="advanced", config=config)` with image analysis enabled. The library checks the selected pages together before sending flagged native tables and charts to the local reader. Already recognized vision-only tables are skipped. `on_vision_progress(done, total)` reports this separate stage. Gradio shows its progress and checks for cancellation between crops.
+For automatic visual review, use `parse(path, tier="advanced", config=config)` with image analysis enabled. The library checks the selected pages together before sending flagged native tables and charts to the local reader. Already recognized vision-only tables are skipped. `on_vision_progress(done, total)` reports this separate stage.
 
 Inspect `vision_review` on the corresponding table or figure. It includes the crop digest, task and outcome. Incomplete generations, errors, blank grids and mismatched chart categories stay visible in the audit. A model suggestion alone never releases a value. ZIP exports preserve the attempts so reopening or exporting evidence needs no model. Use the Python API below for a bounded manual selection of flagged tables or charts.
 
@@ -527,9 +574,13 @@ Gradio honors `--config` and an existing runtime configuration first.
 Otherwise it looks for `config/pdf-parsers.json` in the PDF checkout,
 then reads the sibling `../RealKnowledgeHub-FastAPI/config/pdf-parsers.json`
 when present in this workspace. Model paths resolve relative to the selected
-file. This discovery applies only to Gradio. Flash stays selected by default.
-Layout files enable Basic, and local vision files with PyTorch and
-Transformers also enable Standard and Advanced.
+file. This discovery applies only to Gradio. Both automatic uploads and
+manual extraction use Basic layout analysis on every selected nonblank PDF
+or image page, automatic text reading and preservation of bold and italic
+styles. Long pages stay intact. Install `layout.onnx` and `layout.yml` in
+the configured model directory. The Gradio `extract` event takes the file,
+page range and automatic upload flag. The Python, CLI and HTTP parser
+options remain configurable.
 
 Use `--book book.zip` to offer
 instant access to a trusted saved result. The book is available to any

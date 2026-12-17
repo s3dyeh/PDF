@@ -516,12 +516,14 @@ class ParseResult:
         *,
         languages: tuple[str, ...] | list[str] = ("ar", "en"),
         max_passage_chars: int = 1500,
+        max_chunk_tokens: int = 256,
         extract_passages: bool = True,
         extract_sentences: bool = True,
         extract_table_facts: bool = True,
         extract_triples: bool | None = None,
         generate: Callable[[str], str] | None = None,
         build_index: bool = True,
+        build_graph: bool = True,
     ) -> PreIngestionDocument:
         """Prepare aligned evidence locally. Supply a JSON text generator to enable triples."""
         from .pre_ingestion import prepare
@@ -540,6 +542,8 @@ class ParseResult:
             extract_table_facts,
             generate if extract_triples else None,
             build_index,
+            max_chunk_tokens,
+            build_graph,
         )
 
     def window(

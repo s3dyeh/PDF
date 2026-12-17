@@ -81,17 +81,17 @@
 #workspace .block {direction:rtl}
 #workspace :is(input,textarea) {font-size:15px;line-height:1.55;color:var(--ink)}
 #range textarea {direction:ltr;text-align:left;min-height:42px}
-#workspace :is(#range,#query,#raw) textarea,#workspace :is(#tier,#format,#page,#books) .wrap:has(input) {
+#workspace :is(#range,#query,#raw) textarea,#workspace :is(#format,#page,#books) .wrap:has(input) {
     border-radius:9px;border:1px solid var(--line)!important;background:var(--panel);box-shadow:none;
 }
-#workspace :is(#range,#query,#raw) textarea:focus,#workspace :is(#tier,#format,#page,#books) .wrap:focus-within {
+#workspace :is(#range,#query,#raw) textarea:focus,#workspace :is(#format,#page,#books) .wrap:focus-within {
     box-shadow:0 0 0 3px #417bff21;border-color:var(--accent)!important;
 }
-#workspace :is(#tier,#format,#page,#books) .wrap:has(input) {padding:0;min-height:40px}
+#workspace :is(#format,#page,#books) .wrap:has(input) {padding:0;min-height:40px}
 #workspace .wrap-inner:has(input[role="listbox"]) {padding:6px 10px;min-height:40px}
-#workspace :is(#tier,#format,#page,#books) input {text-align:right;direction:rtl;padding:0 2px 0 24px}
-#workspace :is(#tier,#format,#page,#books) .icon-wrap {left:8px;right:auto}
-#workspace :is(#range,#tier,#format,#books) [data-testid="block-info"] {margin-bottom:5px}
+#workspace :is(#format,#page,#books) input {text-align:right;direction:rtl;padding:0 2px 0 24px}
+#workspace :is(#format,#page,#books) .icon-wrap {left:8px;right:auto}
+#workspace :is(#range,#format,#books) [data-testid="block-info"] {margin-bottom:5px}
 #workspace :is(#range,#query) textarea {padding:8px 12px!important}
 #workspace #upload {border:1.5px dashed color-mix(in srgb,var(--accent) 55%,var(--line))!important;border-radius:12px;background:color-mix(in srgb,var(--mist) 62%,var(--panel));overflow:hidden}
 #workspace #upload:hover {border-color:var(--accent)!important;background:var(--mist)}
@@ -106,8 +106,6 @@
 #workspace #upload:has(a) :is(button[aria-label="Clear"],.icon-buttons) {right:3px}
 #workspace #auto label {display:flex;align-items:center;gap:9px;cursor:pointer}
 #workspace input[type="checkbox"] {width:17px;height:17px;border-radius:5px;accent-color:var(--accent)}
-#workspace #options {border-bottom:1px solid var(--line)!important;padding-bottom:10px!important;border-radius:0}
-#options button {color:var(--subtle);font-size:15px}
 #workspace :is(button.primary,button.secondary,button.stop) {
     min-height:42px;border-radius:10px;box-shadow:none;font-weight:600;font-size:15px;
     background:var(--panel);border:1px solid var(--line);color:var(--ink);transition:background .15s,border-color .15s}
@@ -164,7 +162,8 @@
 #reader img {max-width:100%;max-height:600px;object-fit:contain;margin:14px auto;display:block}
 #reader .grid {display:block;overflow:auto;margin:12px 0;border:1px solid var(--line);border-radius:10px}
 #reader table {border-collapse:collapse;direction:ltr;width:100%;font-size:15px;color:var(--ink);margin:0;font-variant-numeric:tabular-nums}
-#reader :is(th,td) {direction:ltr;padding:9px 12px;border:1px solid var(--line);text-align:center;unicode-bidi:plaintext;white-space:nowrap}
+/* Gradio scopes commas inside :is(), making nowrap override the parallel text rules. */
+#reader th,#reader td {direction:ltr;padding:9px 12px;border:1px solid var(--line);text-align:center;unicode-bidi:plaintext;white-space:nowrap}
 #reader tr:nth-child(even) {background:var(--canvas)}
 #reader .grid table:not(:has(thead)) tr:first-child td,#reader .grid table:not(:has(thead)) tr:first-child td *,#reader .parallel th {background:var(--mist);color:var(--ink)!important;font-weight:650}
 #reader .grid th {background:var(--mist);white-space:normal;min-width:106px;font-weight:600;vertical-align:middle}

@@ -14,10 +14,14 @@ from typing import TYPE_CHECKING, Any
 from .book import normalize_for_search, search_key
 from .chart_review import point_audit
 from .charts import chart_period
+from .evidence_chunks import build_chunks
 from .evidence_review import quarantine_copies, reconcile, screen_suggestion
+from .evidence_search import prepare_search_text, search_facts, search_passages
 from .evidence_text import extract_relations, passages, sentence_spans
 from .hierarchy import continuation_heading, flat_continuation, numbered_hierarchy, table_part
+from .knowledge_graph import Graph, build_knowledge_graph, related_facts
 from .pdf import Block, Formula, Image, Page, ParseResult, Table
+from .semantic_facts import enrich_facts
 from .statistical_checks import (
     annual_percentages,
     arithmetic,
@@ -33,7 +37,7 @@ if TYPE_CHECKING:
     from .vision import RegionReader
 
 Record = dict[str, Any]
-_COLLECTIONS = ("passages", "sentences", "triples", "tables", "table_facts", "figures")
+_COLLECTIONS = ("passages", "sentences", "triples", "tables", "table_facts", "figures", "sections", "chunks")
 _SCHEMA = {"schema": "realsoft.pre_ingestion", "schema_version": "1.0"}
 
 
@@ -56,6 +60,9 @@ class PreIngestionDocument:
     figures: list[Record] = field(default_factory=list)
     index: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     quality_report: Record = field(default_factory=dict)
+    sections: list[Record] = field(default_factory=list)
+    chunks: list[Record] = field(default_factory=list)
+    knowledge_graph: Graph = field(default_factory=lambda: {"nodes": [], "edges": []})
 
     def to_dict(self) -> Record:
         return {
@@ -63,6 +70,7 @@ class PreIngestionDocument:
             "document": self.document,
             **{name: getattr(self, name) for name in _COLLECTIONS},
             "index": self.index,
+            "knowledge_graph": self.knowledge_graph,
             "quality_report": self.quality_report,
         }
 
@@ -75,8 +83,17 @@ class PreIngestionDocument:
 
     def search(self, query: str) -> list[Record]:
         """Search only evidence eligible for retrieval, returning original offsets and citations."""
-        key = normalize_for_search(query)
-        return [p for p in self.retrieval_passages() if key and key in p["normalized_text"]]
+        return search_passages(self, query)
+
+    def search_facts(self, query: str) -> list[Record]:
+        """Find released numeric cells with matching labels, units and periods."""
+        return search_facts(self, query)
+
+    def related_facts(
+        self, fact_id: str, relation: str = "same_series", *, rule: str | None = None, limit: int | None = None
+    ) -> list[Record]:
+        """Follow a graph relation from one numeric fact to other eligible facts."""
+        return related_facts(self, fact_id, relation, rule, limit)
 
     def vision_candidates(self, reader: RegionReader, *, locators: list[str], limit: int = 4,
                           on_progress: Callable[[int, int], None] | None = None) -> list[Record]:
@@ -143,8 +160,10 @@ class PreIngestionDocument:
 
         self._source._write_assets(write)
         write("markdown.md", self._source.markdown().encode())
-        for name in (*_COLLECTIONS, "retrieval_passages"):
-            records = self.retrieval_passages() if name == "retrieval_passages" else getattr(self, name)
+        collections = {name: getattr(self, name) for name in _COLLECTIONS}
+        collections["retrieval_passages"] = self.retrieval_passages()
+        collections.update({f"graph_{name}": rows for name, rows in self.knowledge_graph.items()})
+        for name, records in collections.items():
             with (path / f"{name}.jsonl").open("x", encoding="utf-8", newline="\n") as stream:
                 for row in records:
                     stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
@@ -729,6 +748,8 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
             **(period or {}),
         )
         info["passage_ids"].append(pid)
+        if not held:
+            out.passages[-1]["row_context"] = [*plan.context, *prefix]
         if held or not facts:
             continue
         for c, value in enumerate(row):
@@ -1051,6 +1072,8 @@ def prepare(
     extract_table_facts: bool,
     generate: Callable[[str], str] | None,
     build_index: bool,
+    max_chunk_tokens: int = 256,
+    build_graph: bool = True,
 ) -> PreIngestionDocument:
     from . import __version__
 
@@ -1058,6 +1081,8 @@ def prepare(
         raise ValueError("Choose ar, en or both for sentence splitting")
     if max_passage_chars < 1:
         raise ValueError("max_passage_chars must be positive")
+    if type(max_chunk_tokens) is not int or max_chunk_tokens < 1:
+        raise ValueError("max_chunk_tokens must be a positive integer")
     pages = [{"page": p.page_idx + 1, "status": p.status, "processing": p.processing} for p in doc.pages]
     total = doc.total_pages or len(pages)
     out = PreIngestionDocument(
@@ -1072,10 +1097,12 @@ def prepare(
             "page_sources": [list(span) for span in doc.page_sources],
             "languages": list(languages),
             "max_passage_chars": max_passage_chars,
+            "max_chunk_tokens": max_chunk_tokens,
             "extract_sentences": extract_sentences,
             "extract_table_facts": extract_table_facts,
             "extract_triples": generate is not None,
             "build_index": build_index,
+            "build_graph": build_graph,
         },
         doc,
     )
@@ -1114,8 +1141,17 @@ def prepare(
         cursor = plan.position
     out.passages.extend(other[cursor:])
     _verify_figures(out)
+    if extract_table_facts:
+        enrich_facts(out.passages, out.table_facts, out.tables)
     for passage in out.retrieval_passages():
         passage["normalized_text"] = normalize_for_search(passage["text"])
+    build_chunks(out, _key)
+    prepare_search_text(out)
+    if build_graph:
+        out.knowledge_graph = build_knowledge_graph(out, _key)
+    report["graph_nodes"] = len(out.knowledge_graph["nodes"])
+    report["graph_edges"] = len(out.knowledge_graph["edges"])
+    report["graph_relations"] = dict(Counter(edge["type"] for edge in out.knowledge_graph["edges"]))
     if doc.vision_reviews:
         reviews = {r["locator"]: r for r in doc.vision_reviews}
         outcomes = Counter()
@@ -1151,6 +1187,9 @@ def prepare(
         arithmetic_checks=dict(Counter(check["status"] for t in out.tables for check in t["checks"])),
         tables_checked=sum(bool(t["checks"]) for t in out.tables),
         numeric_cells=sum("numeric_value" in f for f in out.table_facts),
+        normalized_cells=sum("normalized_value" in f for f in out.table_facts),
+        cells_with_status=sum("data_status" in f for f in out.table_facts),
+        oversized_chunks=sum(bool(c.get("oversized")) for c in out.chunks),
         cells_checked=sum("arithmetic_status" in f for f in out.table_facts),
         status="needs_review" if review else "partial" if partial else "ready",
         total_pages=total,

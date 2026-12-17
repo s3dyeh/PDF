@@ -12,6 +12,7 @@ from pdf_gradio import ORIGIN, application
 
 from realsoft_pdf import Page, ParseResult, Table
 from realsoft_pdf.gradio_ui import _CSS
+from realsoft_pdf.rag_markdown import SEPARATOR
 
 password = secrets.token_hex(24)
 os.environ["PDF_PASSWORD_SHA256"] = hashlib.sha256(password.encode()).hexdigest()
@@ -53,6 +54,9 @@ with TestClient(application(), base_url=ORIGIN) as client:
 
     def predict(name: str, inputs: list) -> list:
         dep = next(d for d in cfg["dependencies"] if d["api_name"] == name)
+        assert len(inputs) == len(dep["inputs"]), (
+            f"{name} probe sent {len(inputs)} inputs, but the hosted UI expects {len(dep['inputs'])}"
+        )
         r = client.post(
             "/gradio_api/queue/join",
             json={
@@ -70,24 +74,31 @@ with TestClient(application(), base_url=ORIGIN) as client:
         assert msg["success"], str(msg)[:260]
         return msg["output"]["data"]
 
+    def export_file(fmt: str, *, separator: str = SEPARATOR, detailed: bool = False, title: str = "") -> bytes:
+        # Raw queue calls must include hidden controls even for non-RAG formats.
+        files = predict("export_file", [None, fmt, separator, detailed, title])
+        url = files[0]["url"]
+        assert url.startswith(ORIGIN + "/"), url
+        response = client.get(url)
+        assert response.status_code == 200, (fmt, response.status_code)
+        return response.content
+
     fd = {"path": upload.json()[0], "orig_name": "test.pdf", "meta": {"_type": "gradio.FileData"}}
     out = predict("extract", [fd, "", True])
     assert "service test 2026" in str(out), str(out)[:800]
     print("PASS: Gradio extract")
-    files = predict("export_file", [None, "markdown"])
-    url = files[0]["url"]
-    assert url.startswith(ORIGIN + "/"), url
-    assert "service test 2026" in client.get(url).text
-    package = predict("export_file", [None, "zip"])
-    result = ParseResult.from_zip(client.get(package[0]["url"]).content)
+    assert b"service test 2026" in export_file("markdown")
+    markdown = export_file("rag_md", separator="---PROBE---", detailed=True, title="Release check").decode("utf-8")
+    assert "service test 2026" in markdown and "# Release check" in markdown and "\n---PROBE---\n" in markdown
+    print("PASS: Gradio RAG Markdown settings")
+    result = ParseResult.from_zip(export_file("zip"))
     assert result.tier == "basic" and result.parse_mode == "auto"
     assert result.pages[0].processing["layout"]
     runs = [r for b in result.pages[0].blocks for r in b.runs]
     assert any(r.bold for r in runs) and any(r.italic for r in runs)
     print("PASS: Basic layout, automatic text, bold and italic")
     print("PASS: Gradio authenticated export")
-    export = predict("export_file", [None, "pre_ingestion"])
-    evidence = client.get(export[0]["url"]).json()
+    evidence = json.loads(export_file("pre_ingestion"))
     assert evidence["knowledge_graph"]["nodes"] and evidence["chunks"][0]["embedding_text"]
 
     rows = [["Item", "2024", "2023"], ["Exports", "12", "10"]]

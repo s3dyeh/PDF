@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from dataclasses import replace
 from decimal import Decimal, localcontext
 from html import escape
 from itertools import groupby, pairwise
 from typing import Any
 
 from .analytics import period_labels
+from .book import search_key
 from .evidence_chunks import _count, _pieces
 from .partition import optimal_ranges
 from .rag_grids import annual_grids, period_panels, rank_changes, series_grid
+from .rag_partition import Fragment, RagChunking, plan
 from .semantic_facts import _PATTERN, _scoped_units, _unit
 from .statistical_checks import _role
 from .table_metadata import table_profiles
@@ -24,7 +27,9 @@ _ABBREVIATION = re.compile(r"(?<!\w)(?:[A-Z](?:\.[A-Z])+|[A-Z]{2,})(?!\w)")
 _UNIT_MENTION = re.compile(_PATTERN.pattern, re.I)
 
 
-def _separate(chunks: list[str], separator: str) -> str:
+def _separate(
+    sections: list[str | Fragment], separator: str, chunking: RagChunking | None = None
+) -> str:
     if not isinstance(separator, str) or not separator.strip() or separator.splitlines() != [separator]:
         raise ValueError("Choose a nonempty, single-line separator")
     # Split on a literal line. Escape collisions in the source, including symbols
@@ -39,7 +44,15 @@ def _separate(chunks: list[str], separator: str) -> str:
             return chunk.replace(marker, encoded)
         return "\n".join(encoded if line.strip() == marker else line for line in chunk.split("\n"))
 
-    return ("\n\n" + marker + "\n\n").join(protect(c) for c in chunks if c.strip()) + "\n"
+    if chunking:
+        chunks = plan(sections, "", protect, chunking)
+    else:
+        chunks = []
+        for section in sections:
+            text = section.text if isinstance(section, Fragment) else section
+            if text.strip():
+                chunks.append(protect(text))
+    return ("\n\n" + marker + "\n\n").join(chunks) + "\n"
 
 
 def _plain(text: str) -> str:
@@ -71,7 +84,8 @@ class _Markdown:
         self.passages = {p["id"]: p for p in data["passages"] if not p.get("requires_review")}
         self.ar = any(re.search("[ء-ي]", p["text"]) for p in self.passages.values())
         self.budget = data["document"].get("max_chunk_tokens", 256)
-        self.source = ""
+        self.book = search_key(data["document"].get("title") or "")
+        self.local_metadata = self.chunk_metadata(data.get("chunks", []))
         self.rows = defaultdict(list)
         self.facts = {}
         for f in data["table_facts"]:
@@ -136,6 +150,8 @@ class _Markdown:
                 title = _join([_plain(x) for x in parts if not _unit(x) and not _scoped_units(x)])
             else:
                 title = _plain(ds["label"])
+                if ds["label"] == " / ".join(root.get("section_path", [])):
+                    title = self.local_path(root)
             if not parts and root["id"] in self.captions:
                 title = self.captions[root["id"]]
             self.dataset_titles[ds["id"]] = title
@@ -223,6 +239,35 @@ class _Markdown:
     def tr(self, ar: str, en: str) -> str:
         return ar if self.ar else en
 
+    def chunk_metadata(self, chunks: list[Record]) -> dict[str, str]:
+        """Only attach metadata attributable to the entire released source passage."""
+        result = {}
+        seen = set()
+        for chunk in chunks:
+            ids = chunk.get("passage_ids", [])
+            if not ids or chunk.get("requires_review") or any(pid not in self.passages for pid in ids):
+                continue
+            metadata = chunk.get("metadata")
+            fields = []
+            if isinstance(metadata, dict):
+                for key, value in metadata.items():
+                    if key in {"book_title", "document_title", "source_title"} or not isinstance(value, (str, int, float)):
+                        continue
+                    if str(value).strip() and search_key(str(value)) != self.book:
+                        fields.append(f"{_plain(str(key))} = {_plain(str(value))}")
+            for pid in ids:
+                if pid in seen:
+                    # Markdown may split or combine prose differently from the JSON export.
+                    result.pop(pid, None)
+                elif fields:
+                    result[pid] = _join(fields)
+                seen.add(pid)
+        return result
+
+    def local_path(self, p: Record) -> str:
+        # Saved exports can contain the book title as the first outline entry.
+        return " › ".join(_plain(s) for s in p.get("section_path", []) if s.strip() and search_key(s) != self.book)
+
     def nearby_labels(self) -> dict[str, str]:
         """Keep adjacent source headings for grids without an explicit caption.
 
@@ -259,14 +304,21 @@ class _Markdown:
         return labels
 
     def pack(self, header: str, lines: list[str], keys: list[set[str]] | None = None, *, join: str = "\n") -> list[str]:
-        """Minimize fragmentation after charging the repeated document and local context."""
+        """Minimize fragmentation after charging the local header."""
         if not lines:
             return [header]
-        capacity = self.budget - _count(self.source) - _count(header) - _count("## Page 1")
+        capacity = self.budget - _count(header) - _count("## Page 1")
         affinity = [len(a & b) for a, b in pairwise(keys)] if keys else []
         ranges = optimal_ranges([_count(s) for s in lines], capacity, affinity)
         if len(ranges) == 1:
             return [header + "\n\n" + join.join(lines)]
+        if self.chunking and keys is None and len(ranges) > 1:
+            # One analytical view (a ranking, series or calculation) has a
+            # shared key, unlike neighbouring physical rows. Keep it intact
+            # when the target tokenizer can fit all the cited operands.
+            whole = header + "\n\n" + join.join(lines)
+            if self.model_count(whole) <= self.model_limit:
+                return [whole]
         part = self.tr("جزء", "Part")
         ranges = optimal_ranges([_count(s) for s in lines], capacity - _count(f"{part} 1/2"), affinity)
         return [
@@ -339,7 +391,7 @@ class _Markdown:
         fact_ids = {fid for m in measures for fid in m["fact_ids"]}
         local = {mid for fid in fact_ids for mid in self.coordinates[fid].values()}
         heading = self.tr("دليل الجدول", "Table guide") + " " + profile["ref"]
-        caption = self.captions.get(tid) or _join([_plain(s) for s in table.get("section_path", [])])
+        caption = self.captions.get(tid) or self.local_path(table)
         header = f"### {heading} · PDF {table['source_page']}"
         if measures:
             unit = _units(self.facts[measures[0]["fact_ids"][0]])
@@ -546,7 +598,6 @@ class _Markdown:
                     head = heading + "\n\n" + header
                     capacity = (
                         self.budget
-                        - _count(self.source)
                         - _count(head)
                         - _count("## Page 1")
                         - sum(map(_count, points))
@@ -623,7 +674,7 @@ class _Markdown:
                     intro = self.opening([label, context])
                     if (
                         intro
-                        and _count(self.source) + _count(header) + sum(map(_count, lines)) + _count(intro) + 4
+                        and _count(header) + sum(map(_count, lines)) + _count(intro) + 4
                         <= self.budget
                     ):
                         header += "\n\n" + intro
@@ -708,7 +759,7 @@ class _Markdown:
             self.members[mid].get("parent_id") for f in facts for mid in self.coordinates.get(f["id"], {}).values()
         )
 
-    def row(self, p: Record) -> list[str]:
+    def row(self, p: Record) -> list[str | Fragment]:
         facts = self.rows[p["id"]]
         t = self.tables[p["table_id"]]
         context = self.context_label(p)
@@ -852,7 +903,7 @@ class _Markdown:
                 labels = _join([_plain(f["column_path"][0]) for f in candidates])
                 if (
                     _count(labels) <= self.budget // 6
-                    and _count(_join(context) + title + labels) + sum(map(_count, numbers)) + _count(self.source)
+                    and _count(_join(context) + title + labels) + sum(map(_count, numbers))
                     < self.budget - 30
                 ):
                     title += " · " + labels
@@ -877,7 +928,7 @@ class _Markdown:
         lines = ["- " + s for s in numbers]
         # Reserve room for the widest evidence unit and the partition labels.
         # Optional navigation hints must never force a source cell over budget.
-        capacity = self.budget - _count(self.source) - _count(header) - _count("## Page 1 Part 1/2")
+        capacity = self.budget - _count(header) - _count("## Page 1 Part 1/2")
         sizes = list(map(_count, lines))
         # Keep an entire row together when only optional hints would split it.
         reserved = sum(sizes) if sum(sizes) <= capacity + _count("Part 1/2") else max(sizes, default=0)
@@ -898,14 +949,17 @@ class _Markdown:
             summary = self.block(p, heading, _join(context))
             raw = self.pack(summary, originals, keys)
             if len(raw) == 1:
-                return raw + chunks
-        return chunks
+                # This view intentionally isolates the printed measurements
+                # from deltas. A second packing pass must preserve that boundary.
+                return [*raw, *self.source_parts(p, chunks)] if self.chunking else raw + chunks
+        return self.source_parts(p, chunks) if self.chunking else chunks
 
     def block(self, p: Record, title: str, body: str) -> str:
-        path = " › ".join(_plain(s) for s in p.get("section_path", []))
-        return f"### {title}\n\n{_join([path, self.cite(p)])}\n\n{body.strip()}".strip()
+        path = self.local_path(p)
+        header = _join([path if path != title else "", self.cite(p), self.local_metadata.get(p["id"], "")])
+        return f"# {header}\n\n### {title}\n\n{body.strip()}".strip()
 
-    def passage(self, p: Record) -> list[str]:
+    def passage(self, p: Record) -> list[str | Fragment]:
         if "table_id" in p:
             return self.row(p)
         if fid := p.get("figure_id"):
@@ -1459,7 +1513,7 @@ class _Markdown:
                 return
             first = current[0]
             lines = [s.strip() for p in current for s in p["text"].splitlines() if s.strip()]
-            heading = " › ".join(first.get("section_path", []))
+            heading = " › ".join(s for s in first.get("section_path", []) if search_key(s) != self.book)
             if len(lines) > 1 and not re.match(r"^[-•▪●]\s", lines[0]) and re.match(r"^[-•▪●]\s", lines[1]):
                 heading = lines.pop(0)
             bullets = [s[0] for s in lines if re.match(r"^[-•▪●]\s", s)]
@@ -1499,9 +1553,9 @@ class _Markdown:
                 continue
             block = "\n\n".join(s for _, s in pairs)
             intro = self.opening([], page=items[0]["page"])
-            if intro and _count("\n".join([self.source, block, intro])) <= self.budget:
+            if intro and _count("\n".join([block, intro])) <= self.budget:
                 block += "\n\n" + intro
-            if _count(self.source + "\n" + block) <= self.budget:
+            if _count(block) <= self.budget:
                 output.append(block)
         return output
 
@@ -1574,7 +1628,7 @@ class _Markdown:
                 hints = _join(phrases)
                 context = _join([header, hints, *topics])
                 block = context + "\n\n" + body + "\n\n" + "\n".join(lines[1:])
-                if _count(block) + _count(self.source) <= self.budget:
+                if _count(block) <= self.budget:
                     result[p["page"]].append(block)
                     continue
                 indexed_topics = False
@@ -1592,15 +1646,15 @@ class _Markdown:
                             if not any(s.replace(".", "") in codes for s in _ABBREVIATION.findall(sentence)):
                                 continue
                             extra = "\n\n" + sentence + " · " + self.cite(other)
-                            if _count(block + extra) + _count(self.source) <= self.budget:
+                            if _count(block + extra) <= self.budget:
                                 block += extra
-                    if _count(block) + _count(self.source) <= self.budget:
+                    if _count(block) <= self.budget:
                         result[p["page"]].append(block)
                         indexed_topics = True
                 if len(lines) > 1:
                     for topic in topics:
                         block = _join([header, hints, topic]) + "\n\n" + body + "\n\n" + "\n".join(lines[1:])
-                        if _count(block) + _count(self.source) <= self.budget:
+                        if _count(block) <= self.budget:
                             result[p["page"]].append(block)
                             lines = [body]
                             break
@@ -1608,11 +1662,11 @@ class _Markdown:
                     continue
                 lines.extend("- " + s for s in topics)
                 if (
-                    _count(header + hints + body + self.source) + max(map(_count, lines[1:]), default=0) + 12
+                    _count(header + hints + body) + max(map(_count, lines[1:]), default=0) + 12
                     <= self.budget
                 ):
                     header = _join([header, hints])
-            if len(lines) > 1 and _count(body) + _count(header) + _count(self.source) <= self.budget:
+            if len(lines) > 1 and _count(body) + _count(header) <= self.budget:
                 # Keep source wording with each cited use, including split panels.
                 result[p["page"]].extend(self.pack(header + "\n\n" + body, lines[1:]))
         return result
@@ -1658,17 +1712,54 @@ class _Markdown:
                     blocks.extend(self.pack(f"### {warning}\n\n{header}", fields))
         return blocks
 
-    def render(self, title: str, separator: str, detailed: bool, include_review: bool) -> str:
+    def source_parts(self, p: Record, blocks: list[str]) -> list[Fragment]:
+        """Build relation boundaries from released observations before serializing."""
+        tid = p.get("table_id")
+        rows = self.rows.get(p["id"], ())
+        facts = [f for f in rows if "numeric_value" in f]
+        if not tid or not facts or p.get("review_status") == "partial" or any(f["id"] in self.ambiguous for f in facts):
+            return [Fragment(s) for s in blocks]
+        # Same hierarchy and measurement scheme are necessary but insufficient.
+        # Require a direct time, comparison or checked calculation edge as well.
+        ids = frozenset(f["id"] for f in facts)
+        units = tuple((f["column"], _units(f)) for f in facts)
+        lineage = set()
+        related = set()
+        for fid in ids:
+            if old := self.previous.get(fid):
+                related.add(old["id"])
+            # Bare neighbours on a flat axis are alternatives, but can be
+            # unrelated topics. Require a common parent for a sibling edge.
+            related.update(
+                f["id"] for mid, f in self.comparisons.get(fid, {}).values() if self.members[mid].get("parent_id")
+            )
+            related.update(self.arithmetic.get(fid, ()))
+            for axis, member in self.coordinates.get(fid, {}).items():
+                if self.dims[axis]["kind"] != "time":
+                    m = self.members[member]
+                    lineage.add((axis, m["level"], m.get("parent_id")))
+        scope = ("row", tid, units, frozenset(lineage))
+        return [Fragment(s, scope, p["id"], ids, frozenset(related)) for s in blocks]
+
+    def render(
+        self, separator: str, detailed: bool, include_review: bool, chunking: RagChunking | None = None
+    ) -> str:
         doc = self.data["document"]
         self.detailed = detailed
-        name = title.strip() or doc.get("title")
-        self.source = "# " + _plain(name) if name else ""
+        self.chunking = chunking
+        if chunking:
+            self.model_count, self.model_limit = chunking.counter()
+        self.arithmetic = defaultdict(set)
+        if chunking:
+            for (target, _, _), edges in self.calculations.items():
+                if target in self.facts:
+                    self.arithmetic[target].update(edge["target"] for edge in edges if edge["target"] in self.facts)
         with localcontext() as ctx:
             ctx.prec = 100
             changes = self.changes()
         report = self.data["quality_report"]
         overview = [
-            self.source or self.tr("# مصادر البيانات", "# Source coverage"),
+            self.tr("# مصادر البيانات", "# Source coverage"),
             self.tr("صفحات المصدر", "Source pages") + f" · {len(doc['pages'])} / {doc['total_pages']}",
         ]
         overview.append(
@@ -1689,7 +1780,7 @@ class _Markdown:
                 + " · "
                 + ", ".join(map(str, report["unresolved_pages"]))
             )
-        sections = ["\n\n".join(overview)] if detailed or report.get("unresolved_pages") else []
+        sections: list[str | Fragment] = ["\n\n".join(overview)] if detailed or report.get("unresolved_pages") else []
         introduced = set()
         terminology = self.terminology()
         highlights = []
@@ -1700,7 +1791,7 @@ class _Markdown:
         for page, passages in groupby(self.data["passages"], key=lambda p: p["page"]):
             head = "## " + self.tr("صفحة", "Page") + f" {page}"
             prose = []
-            blocks = []
+            blocks: list[str | Fragment] = []
             page_items = list(passages)
             for i, p in enumerate(page_items):
                 held = p["id"] not in self.passages
@@ -1709,10 +1800,15 @@ class _Markdown:
                     and "table_id" not in p
                     and "figure_id" not in p
                 )
-                if prose and (held or not is_prose or p.get("section_path") != prose[-1].get("section_path")):
+                if prose and (
+                    held or not is_prose or self.local_path(p) != self.local_path(prose[-1])
+                    or self.local_metadata.get(p["id"]) != self.local_metadata.get(prose[-1]["id"])
+                ):
                     blocks.extend(self.prose(prose))
                     prose = []
                 if held:
+                    continue
+                if p["role"] in {"doc_title", "paragraph_title"} and search_key(p["text"]) == self.book:
                     continue
                 if p["role"] in {"paragraph_title", "doc_title"} and i + 1 < len(page_items):
                     following = page_items[i + 1]
@@ -1734,8 +1830,13 @@ class _Markdown:
                         blocks.extend(self.passage(p))
             if prose:
                 blocks.extend(self.prose(prose))
-            if blocks:
-                blocks[0] = head + "\n\n" + blocks[0]
+            if blocks and not (blocks[0].text if isinstance(blocks[0], Fragment) else blocks[0]).startswith("# "):
+                first = blocks[0]
+                blocks[0] = (
+                    replace(first, text=head + "\n\n" + first.text)
+                    if isinstance(first, Fragment)
+                    else head + "\n\n" + first
+                )
             pages.extend(blocks)
             if self.ar:
                 pages.extend(self.parallel_lists(page_items))
@@ -1780,29 +1881,23 @@ class _Markdown:
         if include_review:
             sections.extend(self.review_rows())
         # A literal delimiter in the input must never introduce a second boundary.
-        chunks = [
-            self.source + "\n\n" + section if self.source and not section.startswith("# ") else section
-            for section in sections
-        ]
-        return _separate(chunks or ["\n\n".join(overview)], separator)
+        return _separate(sections or ["\n\n".join(overview)], separator, chunking)
 
-    def prose(self, passages: list[Record]) -> list[str]:
+    def prose(self, passages: list[Record]) -> list[str | Fragment]:
         first = passages[0]
-        title = " › ".join(map(_plain, first.get("section_path", [])))
+        title = self.local_path(first)
         if not title:
             if any(p["role"] == "caption" for p in passages):
                 title = self.tr("عنوان الجدول ووحدات القياس", "Table caption and units")
             elif any(p["role"] == "footnote" for p in passages):
                 title = self.tr("حاشية", "Footnote")
-            else:
-                title = self.tr("نص", "Text")
-        header = "### " + title
+        header = _join([title, self.local_metadata.get(first["id"], "")])
         lines = []
         cites = []
         keys = []
         for p in passages:
             citation = self.cite(p)
-            available = max(1, self.budget - _count(self.source + header + citation))
+            available = max(1, self.budget - _count(header + citation))
             for start, end, _ in _pieces(p, available, self.data["document"]["languages"]):
                 links = {p["id"]}
                 for sentence in self.sentences[p["id"]]:
@@ -1812,7 +1907,7 @@ class _Markdown:
                 keys.append(links)
                 lines.append(_plain(p["text"][start:end]))
                 cites.append(citation)
-        cap = self.budget - _count(self.source) - _count(header) - 2 * max(map(_count, cites), default=0)
+        cap = self.budget - _count(header) - 2 * max(map(_count, cites), default=0)
         affinities = [len(x & y) + int(not re.search(r"[.!?؟]$", s)) for s, (x, y) in zip(lines, pairwise(keys))]
         results = []
         # The combined citation adds a comma and a number for each new block.
@@ -1843,18 +1938,24 @@ class _Markdown:
                 ]
                 if tables:
                     refs.append(label + " ↔ " + self.preview(tables))
-            chunk = f"{header}\n\n{body}\n\n{loc}"
+            heading = "# " + _join([header, loc])
+            chunk = f"{heading}\n\n{body}"
             if sum(s.startswith(("•", "▪", "●", "- ")) for s in lines[left:right]) >= 2:
                 dates = sorted(set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", body)))
                 if dates:
                     extra = " · " + " · ".join(dates)
-                    if _count(chunk + extra + self.source) + 4 <= self.budget:
-                        chunk = header + extra + chunk[len(header) :]
+                    if _count(chunk + extra) + 4 <= self.budget:
+                        chunk = heading + extra + chunk[len(heading) :]
             if refs:
                 hint = self.tr("تطابق لفظي", "Matching labels") + " · " + self.preview(refs)
-                if _count(self.source + "\n" + chunk + "\n" + hint) + _count("## Page 1") <= self.budget:
+                if _count(chunk + "\n" + hint) + _count("## Page 1") <= self.budget:
                     chunk += "\n\n" + hint
-            results.append(chunk)
+            if self.chunking and all(p["role"] in {"text", "body", "paragraph"} for p in passages):
+                members = frozenset().union(*keys[left:right])
+                scope = ("prose", first["page"], tuple(first.get("section_path", ())), first["id"])
+                results.append(Fragment(chunk, scope, entities=members))
+            else:
+                results.append(chunk)
         return results
 
 
@@ -1865,6 +1966,7 @@ def rag_markdown(
     separator: str = SEPARATOR,
     detailed: bool = True,
     include_review: bool = False,
+    chunking: RagChunking | None = None,
 ) -> str:
-    """Render the pre-ingestion JSON as one text-only document without a model or the PDF."""
-    return _Markdown(evidence).render(title, separator, detailed, include_review)
+    """Render local evidence. The legacy title argument no longer prefixes retrieval chunks."""
+    return _Markdown(evidence).render(separator, detailed, include_review, chunking or RagChunking.configured())

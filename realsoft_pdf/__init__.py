@@ -22,6 +22,7 @@ from .pdf import (
 )
 from .pre_ingestion import PreIngestionDocument
 from .rag_markdown import rag_markdown
+from .rag_partition import RagChunking
 from .render import render
 from .vision import VisionReader
 
@@ -40,6 +41,7 @@ __all__ = [
     "Page",
     "ParseResult",
     "PreIngestionDocument",
+    "RagChunking",
     "compare",
     "rag_markdown",
     "normalize_for_search",

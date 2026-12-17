@@ -91,7 +91,8 @@ with TestClient(application(), base_url=ORIGIN) as client:
     print("PASS: Gradio extract")
     assert b"service test 2026" in export_file("markdown")
     markdown = export_file("rag_md", separator="---PROBE---", detailed=True, title="Release check").decode("utf-8")
-    assert "service test 2026" in markdown and "# Release check" in markdown and "\n---PROBE---\n" in markdown
+    assert "service test 2026" in markdown and "Release check" not in markdown and "\n---PROBE---\n" in markdown
+    assert "PDF 1" in markdown and "rag-title" not in components
     assert b"service test 2026" in export_file("rag_md_review")
     print("PASS: Gradio RAG Markdown settings")
     result = ParseResult.from_zip(export_file("zip"))

@@ -41,7 +41,8 @@ def test_source_markers_cannot_split_the_document() -> None:
     md = result.rag_markdown(title="Measurements")
     chunks = md.split("\n\n" + SEPARATOR + "\n\n")
     assert len(chunks) > 2 and md.count(SEPARATOR) == len(chunks) - 1
-    assert all(c.startswith("# Measurements") and "PDF 1" in c for c in chunks[1:])
+    assert "Measurements" not in md
+    assert all(c.startswith("# PDF 1") for c in chunks[1:])
     assert all(md.count(word) == 1 for word in ("First", "second", "25,054 million OMR", "Final"))
     assert "25,054 million OMR" in md
     assert md == result.rag_markdown(title="Measurements")

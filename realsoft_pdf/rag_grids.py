@@ -155,9 +155,9 @@ def period_panels(md: _Markdown) -> tuple[list[str], list[str]]:
             for col, name in zip(columns, names):
                 lines.append(" | ".join([name, *(_value(row[col]) for _, _, _, row in rows)]))
             block = f"### {title}\n\n{source}\n\n" + "\n".join(lines)
-            if source_hint and _count(md.source) + _count(block) + _count(source_hint) <= md.budget:
+            if source_hint and _count(block) + _count(source_hint) <= md.budget:
                 block += "\n\n" + source_hint
-            if _count(md.source) + _count(block) <= md.budget:
+            if _count(block) <= md.budget:
                 (totals if is_total else details).append(block)
     return totals, details
 
@@ -228,7 +228,7 @@ def annual_grids(md: _Markdown) -> list[str]:
                 ["---"] * (len(columns) + 2)
             )
             block = header + "\n" + "\n".join(lines)
-            if _count(block) + _count(md.source) <= md.budget:
+            if _count(block) <= md.budget:
                 result.append(block)
                 break
         # Paired values use only the renderer's validated prior-year links.
@@ -248,7 +248,7 @@ def annual_grids(md: _Markdown) -> list[str]:
                 lines.append(" | ".join([name, *values]))
             header = f"{heading}\n\n{source}\n\n{columns_text}\n" + " | ".join(["---"] * (len(columns) + 1))
             block = header + "\n" + "\n".join(lines)
-            if _count(block) + _count(md.source) <= md.budget:
+            if _count(block) <= md.budget:
                 result.append(block)
                 break
     return result
@@ -310,7 +310,7 @@ def series_grid(md: _Markdown, primary: tuple[str, ...], series: dict, title: st
         header = _join([heading, source]) + "\n\n" + title
         header += " · " + md.tr("القيم بترتيب السنوات", "Values in year order")
         grouped = {mid: [lines[mid]] for mid in group}
-        space = md.budget - _count(md.source) - _count(header) - sum(_count(lines[mid]) for mid in group)
+        space = md.budget - _count(header) - sum(_count(lines[mid]) for mid in group)
         if tuple(group) == primary:
             for mid, line in lines.items():
                 parent = md.members[mid].get("parent_id")
@@ -348,7 +348,7 @@ def series_grid(md: _Markdown, primary: tuple[str, ...], series: dict, title: st
                 columns.append([date, "---", *(_plain(f["value"]) for f in facts)])
             else:
                 columns.append([str(y), "---", *map(_value, facts)])
-        capacity = md.budget - _count(md.source) - _count(head) - sum(map(_count, labels))
+        capacity = md.budget - _count(head) - sum(map(_count, labels))
         costs = [sum(map(_count, column)) + len(column) for column in columns]
         for start, end in optimal_ranges(costs, capacity):
             if end - start < 2:
@@ -369,7 +369,7 @@ def rank_changes(md: _Markdown, group: list, header: str) -> list[str]:
         ranked.append(observations)
     lines = []
     best = 0
-    space = md.budget - _count(header) - _count(md.source)
+    space = md.budget - _count(header)
     for i, pair in enumerate(zip(*ranked), 1):
         parts = [
             f"{md.member(mid)} = {_value(f)} ({md.profiles[f['table_id']]['ref']} · {f['row'] + 1})" for mid, f in pair

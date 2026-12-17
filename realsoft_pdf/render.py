@@ -389,7 +389,9 @@ def render(result: ParseResult, target: str, **options: Any) -> Any:
     if key == "pre_ingestion":
         return result.pre_ingest(**options).to_dict()
     if key in {"rag_md", "rag_markdown", "rag_md_review"}:
-        settings = {k: options.pop(k) for k in ("title", "separator", "detailed", "include_review") if k in options}
+        settings = {
+            k: options.pop(k) for k in ("title", "separator", "detailed", "include_review", "chunking") if k in options
+        }
         if key == "rag_md_review":
             settings["include_review"] = True
         return result.pre_ingest(**options).rag_markdown(**settings)

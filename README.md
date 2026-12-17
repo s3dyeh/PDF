@@ -45,7 +45,7 @@ For tables with verified merged cells, `table.cell_spans` records the zero-based
 
 Choose **RAG MD** in Gradio or request `format=rag_md` in the local HTTP viewer. Upload the resulting UTF-8 file alone. The text contains page references, labelled rows, headings, units, notes and available verified chart data. It has no embedded images or dependency on an assets directory. The regular Markdown export remains available for reading with images.
 
-Select **RAG MD** to edit the separator, optional title and comparison appendix checkbox in Gradio. Both web viewers start in focused mode. Both modes put the original values, local relationships and available changes together in each row. Enable the checkbox for additional relationship, comparison and time series sections. Python, CLI and direct HTTP calls retain the detailed export by default.
+Select **RAG MD** to edit the separator and comparison appendix checkbox in Gradio. Both web viewers start in focused mode. Both modes put the original values, local relationships and available changes together in each row. Enable the checkbox for additional relationship, comparison and time series sections. Python, CLI and direct HTTP calls retain the detailed export by default.
 
 Use a distinctive single line and configure the retriever to split on that same literal line with zero overlap. Disable secondary fixed-width splitting when possible. The default marker is
 
@@ -53,7 +53,7 @@ Use a distinctive single line and configure the retriever to split on that same 
 %%%%%%%%%%%%%%
 ```
 
-The detailed file starts with a coverage note. The focused file includes that note when pages remain unresolved. Each passage carries its local references and the document title when available. Multi-part groups repeat the labels and give the part number. Numeric cells stay with their headings and units. A comparison keeps both operands and their citations. A ratio keeps the numerator and denominator together. A split total repeats the target and the full component count on each part. Source lines that would collide with the delimiter are escaped.
+The detailed file starts with a coverage note. The focused file includes that note when pages remain unresolved. Source chunks use their local section path and available page, block, table and row references. The book title stays in document metadata. The legacy Python title argument is accepted for compatibility and no longer adds a heading to chunks. Multi-part groups repeat the labels and give the part number. Numeric cells stay with their headings and units. A comparison keeps both operands and their citations. A ratio keeps the numerator and denominator together. A split total repeats the target and the full component count on each part. Source lines that would collide with the delimiter are escaped.
 
 The partitioner solves an ordered shortest-path problem separately within each compatible group. Sentences, measurements, labelled cells, chart rows and comparison lines supply candidate boundaries. The cost of a segment is one plus squared unused capacity as a fraction of the budget, plus the penalty for severing shared context at its start. Dynamic programming minimizes the total cost. The default budget is 256 estimated tokens. Adjust it with `--max-chunk-tokens` during pre-ingestion or `max_chunk_tokens` in Python. This is a soft limit. An indivisible item may exceed it. Source spans do not overlap. The same fact can also appear in other views such as an annual comparison or a checked equation.
 
@@ -70,13 +70,37 @@ from pathlib import Path
 from realsoft_pdf import rag_markdown
 
 data = json.loads(Path("pre_ingestion.json").read_bytes())
-text = rag_markdown(data, title="Annual report", separator="---CHUNK---", detailed=False)
+text = rag_markdown(data, separator="---CHUNK---", detailed=False)
 Path("report.rag.md").write_text(text, encoding="utf-8")
 ```
 
 An in-memory parse supports `doc.render("rag_md")`. A prepared evidence object supports `evidence.rag_markdown()` and `evidence.save("report.rag.md")`. All accept the `separator` and `detailed` keywords. HTTP clients can use `?format=rag_md&separator=---CHUNK---&detailed=false` on both parse and task result requests. Exported page numbers follow the physical PDF. Printed page numbers appear separately when available. Row and block numbers start at one and rows include headers.
 
 The main section uses released passages, with partial rows marked. Repeated or conflicting comparison coordinates are flagged in those rows. The reference index connects identical labels in text and tables without asserting identity. Checked arithmetic relationships show components and ratio operands. The comparison sections vary each discovered axis in turn at the same hierarchy depth, keeping all other dimensions fixed. They include time series and changes between adjacent years. Percent changes are rounded to two decimal places and require a positive baseline. Percentage series use percentage points. Candidate claims, held passages and withheld cells do not supply comparison values. A Markdown reader can retrieve these passages but cannot execute arbitrary queries against the original evidence index.
+
+### Dynamic multi-size Markdown
+
+Point the exporter at the same local Hugging Face `tokenizer.json` used by your embedding service. The library loads the tokenizer offline. It never fetches a model. With no path or environment setting, existing exports retain their original estimated-token boundaries.
+
+```sh
+realsoft-pdf pre-ingest report.pdf search.md --compact --rag-tokenizer ./model/tokenizer.json --rag-max-tokens 1024
+realsoft-pdf convert saved.zip search.md --format rag_md --compact --rag-tokenizer ./model/tokenizer.json
+```
+
+```python
+from realsoft_pdf import RagChunking, rag_markdown
+
+policy = RagChunking("./model/tokenizer.json", max_tokens=1024)
+text = rag_markdown(data, detailed=False, chunking=policy)
+```
+
+The same `chunking` argument works with `doc.render("rag_md")`, `evidence.rag_markdown()` and `evidence.save("search.md")`. For Gradio or HTTP, set `REALSOFT_PDF_RAG_TOKENIZER` to a server-local path and optionally set `REALSOFT_PDF_RAG_MAX_TOKENS`. Keep model paths in trusted deployment settings. The HTTP client never supplies a filesystem path.
+
+The initial evidence budget controls the source views. The final Markdown budget counts model tokens including local headings, citations, units, special tokens and escaped delimiters. Set `prefix="passage: "` if the indexer adds that text before encoding. The counter reserves space for it without writing it into the file. It disables padding and truncation and uses the smallest positive limit among the requested maximum (default 1024), adjacent `tokenizer_config.json` model_max_length and `sentence_bert_config.json` max_seq_length. If serving limits are lower, specify the lower value. Strip the separator and outer blank lines before ingestion.
+
+The optimizer considers adjacent passages within compatible scopes. Shared entities, source rows, temporal links, comparisons under the same parent and checked arithmetic relationships can support a merge. Its shortest-path cost includes broken links, the dissimilarity of joined passages and squared token utilization. Small standalone facts can stay small. A complete analytical series can occupy the full available budget. Oversized lists or grids split with their labels repeated. An indivisible measurement or header that cannot fit raises an error. Source data, JSON indexes and review flags stay unchanged.
+
+To compare two Markdown files without boosting headings, run `python tools/check_trade_questions.py search.md --plain-text --top-k 3 --cases cases.json --report results.json` on each file with the same cases. Results measure evidence coverage. Ties follow file order.
 
 ### Table guides and multidimensional retrieval
 

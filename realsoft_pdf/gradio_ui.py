@@ -389,7 +389,8 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                     with gr.Column(visible=False, min_width=0, elem_id="rag-options") as rag_options:
                         separator = gr.Textbox(label="فاصل المقاطع", value=SEPARATOR, max_lines=1,
                             info="أدخل الفاصل نفسه في نظام الاسترجاع مع تداخل صفر.", elem_id="rag-separator")
-                        title = gr.Textbox(label="عنوان المستند (اختياري)", max_lines=1, elem_id="rag-title")
+                        # Retain the fifth argument for existing Gradio API clients.
+                        title = gr.Textbox(value="", visible=False, label="title")
                         detailed = gr.Checkbox(label="إضافة فهارس المقارنات والسلاسل الزمنية", value=False)
                     save = gr.Button("تجهيز الملف للتنزيل", interactive=False, elem_id="save")
                     output = gr.File(label="تنزيل النتيجة", interactive=False, elem_id="download", show_label=False)
@@ -493,9 +494,8 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
             lambda value: (gr.update(visible=value in {"rag_md", "rag_md_review"}), None),
             [fmt], [rag_options, output], show_progress="hidden"
         )
-        for control in (separator, title, detailed):
+        for control in (separator, detailed):
             control.input(lambda: None, [], output, show_progress="hidden", queue=False)
-        upload.change(lambda: "", [], title, show_progress="hidden", queue=False)
     return app
 
 

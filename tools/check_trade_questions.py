@@ -51,6 +51,7 @@ def main() -> None:
     parser.add_argument("markdown", type=Path)
     parser.add_argument("--separator", default="%%%%%%%%%%%%%%")
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--plain-text", action="store_true", help="Keep heading text with normal body weight")
     parser.add_argument("--report", type=Path)
     parser.add_argument(
         "--cases",
@@ -62,6 +63,8 @@ def main() -> None:
     if args.top_k < 1 or not args.separator.strip():
         parser.error("Provide a positive top-k and a nonempty separator")
     chunks = args.markdown.read_text("utf8").split("\n" + args.separator.strip() + "\n")
+    if args.plain_text:
+        chunks = [re.sub(r"^### ", "", chunk, flags=re.M) for chunk in chunks]
     if len(chunks) <= args.top_k or any(not c.strip() for c in chunks):
         parser.error("Check the separator. This benchmark needs more nonempty chunks than the requested top-k.")
     questions = json.loads(args.cases.read_text("utf8"))
@@ -87,6 +90,7 @@ def main() -> None:
     report = dict(
         chunks=len(chunks),
         top_k=args.top_k,
+        plain_text=args.plain_text,
         matched=matched,
         expected=expected,
         manual_review=len(cases) - expected,

@@ -24,6 +24,7 @@ from .hierarchy import continuation_heading, flat_continuation, numbered_hierarc
 from .knowledge_graph import Graph, build_knowledge_graph, related_facts
 from .pdf import Block, Formula, Image, Page, ParseResult, Table
 from .rag_markdown import SEPARATOR, rag_markdown
+from .rag_partition import RagChunking
 from .semantic_facts import enrich_facts
 from .semantic_links import semantic_links
 from .statistical_checks import (
@@ -87,11 +88,22 @@ class PreIngestionDocument:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
 
     def rag_markdown(
-        self, *, title: str = "", separator: str = SEPARATOR, detailed: bool = True, include_review: bool = False
+        self,
+        *,
+        title: str = "",
+        separator: str = SEPARATOR,
+        detailed: bool = True,
+        include_review: bool = False,
+        chunking: RagChunking | None = None,
     ) -> str:
         """Export released passages and comparable annual series as standalone Markdown."""
         return rag_markdown(
-            self.to_dict(), title=title, separator=separator, detailed=detailed, include_review=include_review
+            self.to_dict(),
+            title=title,
+            separator=separator,
+            detailed=detailed,
+            include_review=include_review,
+            chunking=chunking,
         )
 
     def retrieval_passages(self) -> Iterator[Record]:
@@ -164,12 +176,20 @@ class PreIngestionDocument:
         return results
 
     def save(
-        self, target: str | Path, *, separator: str = SEPARATOR, detailed: bool = True, include_review: bool = False
+        self,
+        target: str | Path,
+        *,
+        separator: str = SEPARATOR,
+        detailed: bool = True,
+        include_review: bool = False,
+        chunking: RagChunking | None = None,
     ) -> Path:
         """Write a new .json or .md file or an empty directory with UTF-8 JSONL and assets."""
         path = Path(target)
         if path.suffix.lower() == ".md":
-            content = self.rag_markdown(separator=separator, detailed=detailed, include_review=include_review)
+            content = self.rag_markdown(
+                separator=separator, detailed=detailed, include_review=include_review, chunking=chunking
+            )
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8", newline="\n") as stream:
                 stream.write(content)
@@ -893,7 +913,8 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
     doc = out._source
     n = page.page_idx + 1
     prefix = f"doc:{doc.document_id}/tier:{doc.tier}/" if doc.document_id else ""
-    section = list(page.outline)
+    book = search_key(out.document.get("title", ""))
+    section = [label for label in page.outline if search_key(label) != book]
     blocks = page.blocks or [Block(n, f"page:{n}", None, page.text)]
     positions = Counter(map(_position, blocks))
     figure_labels = len(page.images) >= 3 and sum(map(_small_label, page.tables)) >= 3
@@ -903,7 +924,11 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
         if block.role in {"doc_title", "paragraph_title"} and block.text.strip():
             if block.role == "doc_title" and not out.document.get("title"):
                 out.document["title"] = block.text.strip()
-            section = list(page.outline)
+                book = search_key(block.text)
+            section = [label for label in page.outline if search_key(label) != book]
+            # Keep the book title on the document and the original source block.
+            if book and search_key(block.text) == book:
+                continue
             if not section or section[-1] != block.text.strip():
                 section.append(block.text.strip())
         # Keep citations navigable in this specific export. Identity follows

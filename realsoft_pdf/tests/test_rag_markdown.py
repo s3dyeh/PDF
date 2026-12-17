@@ -77,7 +77,8 @@ def test_row_alone_has_values_comparisons_and_local_references(detailed: bool) -
     report.pages[0].blocks.append(other)
     md = report.render("rag_md", title="Survey", separator="---CUT---", detailed=detailed)
     row = next(part for part in md.split("---CUT---") if "### Sample = Amber" in part)
-    assert all(v in row for v in ("Survey", "T1.1", "Kiln measurements", "PDF 1", "row 2", "2023 = 100", "2024 = 125"))
+    assert "Survey" not in md
+    assert all(v in row for v in ("Laboratory", "T1.1", "Kiln measurements", "PDF 1", "row 2", "2023 = 100", "2024 = 125"))
     assert "change from 2023 (100) = +25 (+25.00%)" in row
     assert "Shared label · Amber ↔ T1.2" in row and "901" not in row
     assert "Compare by Sample · Cobalt" in row and "versus Cobalt = 50" in row
@@ -301,7 +302,7 @@ def test_arabic_and_wide_rows_preserve_context() -> None:
     rows = [["الفئة", *map(str, range(2012, 2024))], ["أزرق", *map(str, range(1, 13))]]
     doc = ParseResult([Page(0, "", "extracted", [Table(1, "t", None, "", rows, 1, [], "t.csv")])])
     text = doc.render("rag_md", title="تجربة")
-    assert text.startswith("# تجربة")
+    assert "تجربة" not in text and text.startswith("# مصادر البيانات")
     assert text.count("### الفئة = أزرق") == 1
     smaller = doc.render("rag_md", title="تجربة", max_chunk_tokens=45)
     assert smaller.count("### الفئة = أزرق") > 1
@@ -339,7 +340,7 @@ def test_user_separator_compact_and_gradio(tmp_path: Path) -> None:
             doc.render("rag_md", separator=bad)
 
 
-def test_report_title_joins_prose_and_survives_zip() -> None:
+def test_report_title_stays_in_document_metadata_and_survives_zip() -> None:
     from realsoft_pdf import parse
 
     with pymupdf.open() as pdf:
@@ -347,7 +348,9 @@ def test_report_title_joins_prose_and_survives_zip() -> None:
         pdf.new_page().insert_text((50, 70), "A short introduction.")
         report = parse(pdf.tobytes())
     assert ParseResult.from_zip(report.render("zip")).source_title == "Survey results"
-    assert report.render("rag_md").startswith("# Survey results")
+    assert report.pre_ingest().document["title"] == "Survey results"
+    assert "Survey results" not in report.render("rag_md")
+    assert report.render("rag_md", detailed=False).startswith("# PDF 1")
     doc = ParseResult(
         [
             Page(

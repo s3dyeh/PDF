@@ -14,6 +14,7 @@ from . import (
     use_pdf_runtime,
 )
 from .rag_markdown import SEPARATOR
+from .rag_partition import RagChunking
 
 
 def _page_number(value: str) -> int:
@@ -76,9 +77,13 @@ def main() -> None:
     convert.add_argument("target", type=Path)
     convert.add_argument("--format", default="")
     for command in (convert, prepare):
+        command.add_argument("--rag-tokenizer", type=Path, help="Local tokenizer.json for semantic RAG chunking")
+        command.add_argument("--rag-max-tokens", type=_page_number, help="Maximum model tokens per Markdown passage")
         command.add_argument("--separator", default=SEPARATOR, help="Literal line separating RAG Markdown chunks")
         command.add_argument("--include-review", action="store_true", help="Append quarantined cells for audit only")
-        command.add_argument("--compact", action="store_true", help="Omit separate analytical appendices from RAG Markdown")
+        command.add_argument(
+            "--compact", action="store_true", help="Omit separate analytical appendices from RAG Markdown"
+        )
     convert.add_argument("--source", type=Path)
     convert.add_argument("--layout", choices=["auto", "original", "reflow"], default="auto")
     serve = commands.add_parser("serve", help="Start the optional local Arabic document viewer and API")
@@ -112,6 +117,11 @@ def main() -> None:
     doctor.add_argument("--config", type=Path)
     args = parser.parse_args()
     try:
+        chunking = None
+        if getattr(args, "rag_tokenizer", None) or getattr(args, "rag_max_tokens", None):
+            if not args.rag_tokenizer:
+                parser.error("--rag-max-tokens requires --rag-tokenizer")
+            chunking = RagChunking(args.rag_tokenizer, args.rag_max_tokens or 1024)
         if getattr(args, "config", None) is not None and not args.config.is_file():
             parser.error(f"Configuration file not found: {args.config}")
         if args.operation == "doctor":
@@ -162,7 +172,13 @@ def main() -> None:
                 max_chunk_tokens=args.max_chunk_tokens,
                 build_graph=not args.no_graph,
             )
-            evidence.save(args.target, separator=args.separator, detailed=not args.compact, include_review=args.include_review)
+            evidence.save(
+                args.target,
+                separator=args.separator,
+                detailed=not args.compact,
+                include_review=args.include_review,
+                chunking=chunking,
+            )
             result = {"ok": True, "output": str(args.target), "quality_report": evidence.quality_report}
         elif args.operation in {"read", "convert"}:
             if (
@@ -188,7 +204,12 @@ def main() -> None:
                     fmt = "latex"
                 settings = {"source": args.source, "layout": args.layout} if fmt == "pdf" else {}
                 if fmt.lower().replace("-", "_") in {"rag_md", "rag_markdown", "rag_md_review"}:
-                    settings = {"separator": args.separator, "detailed": not args.compact, "include_review": args.include_review}
+                    settings = {
+                        "separator": args.separator,
+                        "detailed": not args.compact,
+                        "include_review": args.include_review,
+                        "chunking": chunking,
+                    }
                 data = document.render(fmt, **settings)
                 if not isinstance(data, (str, bytes)):
                     data = json.dumps(data, ensure_ascii=False)

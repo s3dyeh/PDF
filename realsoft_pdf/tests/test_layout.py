@@ -94,8 +94,15 @@ def test_export_text_only(sample: Path, monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert not (dest / "images").exists()
     assert (dest / "middle_json.json").read_text("utf8") == result.to_json()
     assert not result.middle_json["is_full_document"]
+    assert result.tier == "auto"
+    plan = result.pages[0].processing
+    assert plan["tier_path"] == ["flash"] and plan["layout_unavailable"] and not plan["layout"]
+    quick = parse(sample, tier="flash")
+    assert quick.tier == "flash" and not any(p.processing["layout"] for p in quick.pages)
     with pytest.raises(ValueError, match="layout.onnx"):
-        parse(sample, tier="basic")
+        parse(sample, tier="flash", layout_pages="all")
+    with pytest.raises(ValueError, match="layout.onnx"):
+        parse(sample, tier="basic", layout_pages="all")
 
 
 def test_table_annotations_keep_their_own_boxes(sample: Path) -> None:

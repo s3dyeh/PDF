@@ -142,3 +142,29 @@ def test_local_worker_timeout_preserves_native_result(
 
     assert pipeline.extract_pdf_document(path) is native
     assert [r["recovery"] for r in native["pageProcessing"]] == ["timeout", "timeout"]
+
+
+def test_failed_ocr_batch_is_split_before_page_review(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    native = {"ok": True, "units": [], "parserVersions": {}, "needsVlmPages": [1, 2],
+              "coverage": {"totalPages": 2, "pages": [{"page": n, "status": "needs_ocr"} for n in (1, 2)]},
+              "pageProcessing": [{"page": n, "route": "scan", "issues": []} for n in (1, 2)]}
+    monkeypatch.setattr(pipeline, "extract_pdf", lambda *_a, **_k: native)
+    attempts = []
+
+    def recover(_path, pages, *, deadline):
+        attempts.append(pages)
+        if len(pages) > 1:
+            return {"ok": False, "error": "timeout"}
+        number = pages[0]
+        return {"ok": True, "units": [_unit(f"ocr-{number}", f"page:{number}:ocr", f"Text {number}",
+                                           extraction_method="realsoft-ocr", page=number, bounds=[10, 10, 50, 20])],
+                "coverage": {"totalPages": 2, "pages": [{"page": number, "status": "ocr_extracted"}]},
+                "parserVersions": {}, "pageProcessing": [{"page": number, "ocr_calls": {"onnx_detection": 1},
+                                                          "line_retries": 0, "issues": []}]}
+
+    monkeypatch.setattr(pipeline, "_recover_local_pages", recover)
+    result = pipeline.extract_with_recovery(tmp_path / "source.pdf", retry_failed=True)
+    assert attempts == [[1, 2], [1], [2]]
+    assert result["needsVlmPages"] == []
+    assert [p["recovery"] for p in result["pageProcessing"]] == ["completed", "completed"]
+    assert [p["ocr_calls"] for p in result["pageProcessing"]] == [{"onnx_detection": 1}] * 2

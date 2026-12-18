@@ -8,8 +8,15 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from .book import normalize_for_search
+from .currencies import ARABIC_CURRENCY_NOUNS, CURRENCY_PATTERN
 from .evidence_text import sentence_spans
 from .partition import optimal_ranges
+from .resources import VOCABULARY
+
+_MIN_SECTION_WORDS = 3
+_MIN_STANDALONE_WORDS = 6
+_MAX_BLOCK_OVERLAP = 3
+_MAX_BLOCK_GAP = 36
 
 if TYPE_CHECKING:
     from .pre_ingestion import PreIngestionDocument
@@ -20,9 +27,9 @@ _PROSE = {"text", "paragraph", "body"}
 _END = re.compile(r"""[.!?؟۔…:؛]["'»”’)\]]*$""")
 # Keep decimal groups and multi-word units together even for very small targets.
 _AMOUNT = re.compile(
-    r"[+−-]?\d+(?:[.,٫٬]\d+)*(?:\s+(?:ألف|الف|آلاف|مليون|مليار|thousand|million|billion|mn\.?))?"
-    r"(?:\s+(?:ريال|دينار|دولار|درهم|ر\.?\s*ع\.?|طن|كغ|كم|عدد|%|٪|OMR|USD|JOD|AED|SAR|R\.?\s*O\.?|kg|km|tons?)"
-    r"(?:\s+(?:عماني|أردني|أمريكي|سعودي|إماراتي))?)?(?=\s|[.,،؛!?؟]|$)",
+    VOCABULARY["amount_pattern"].replace(
+        "{currency}", CURRENCY_PATTERN + "|" + "|".join(map(re.escape, sorted(ARABIC_CURRENCY_NOUNS)))
+    ),
     re.I,
 )
 
@@ -73,9 +80,9 @@ def _related(a: Record, b: Record) -> bool:
         head = b["text"].lstrip()
         # A cover, short label or page number is weak evidence of a continuation.
         words = re.findall(r"[^\W\d_]+", tail)
-        if len(words) < (3 if a["section_path"] else 6) or _END.search(tail) or tail[-1:].isdigit():
+        if len(words) < (_MIN_SECTION_WORDS if a["section_path"] else _MIN_STANDALONE_WORDS) or _END.search(tail) or tail[-1:].isdigit():
             return False
-        if not head or re.match(r"^(?:[•●▪]|\d+\s*[-–/]\s*\d+|\d+[.)]\s|[A-Z]|تابع\b|Contd\.)", head):
+        if not head or re.match(VOCABULARY["prose_marker_pattern"], head):
             return False
         if re.match(r"^(?:[-(⁽*•]|\d+\s*[-.)])", a["text"].lstrip()):
             return False
@@ -87,7 +94,7 @@ def _related(a: Record, b: Record) -> bool:
     left, right = a["bbox"], b["bbox"]
     if left and right:
         overlap = min(left[2], right[2]) - max(left[0], right[0])
-        return overlap > 0 and -3 <= right[1] - left[3] <= 36
+        return overlap > 0 and -_MAX_BLOCK_OVERLAP <= right[1] - left[_MAX_BLOCK_OVERLAP] <= _MAX_BLOCK_GAP
     return bool(a["section_path"]) or not _END.search(a["text"].rstrip())
 
 

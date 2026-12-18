@@ -11,6 +11,12 @@ from typing import TYPE_CHECKING
 
 from pdfplumber.utils import cluster_objects, extract_text
 
+_MIN_RUN_BREAK = 14
+_RUN_BREAK_EM = 1.65
+_MIN_WORD_GAP = 0.45
+_WORD_GAP_EM = 0.12
+_EXPLICIT_SPACE_GAP = 0.15
+
 if TYPE_CHECKING:
     from pdfplumber.table import Table
 
@@ -90,7 +96,7 @@ def visual_line(glyphs: list[tuple[float, float, str]], size: float) -> str:
             blank = x
             continue
         gap = x - edge
-        if gap > max(14, size * 1.65) and part:
+        if gap > max(_MIN_RUN_BREAK, size * _RUN_BREAK_EM) and part:
             sections.append("".join(part))
             part = []
         # Some embedded Arabic fonts have ink boxes wider than their advance.
@@ -103,7 +109,7 @@ def visual_line(glyphs: list[tuple[float, float, str]], size: float) -> str:
             and _has_arabic(part[-1])
             and _has_arabic(token)
         )
-        separated = gap > max(0.45, size * 0.12) or (blank is not None and gap > 0.15) or between_letters
+        separated = gap > max(_MIN_WORD_GAP, size * _WORD_GAP_EM) or (blank is not None and gap > _EXPLICIT_SPACE_GAP) or between_letters
         if part and separated and not unicodedata.combining(token[0]):
             part.append(" ")
         blank = None

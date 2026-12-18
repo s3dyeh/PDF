@@ -8,6 +8,11 @@ from collections.abc import Sequence
 
 import numpy as np
 
+_MIN_GLYPH_CONTRAST = 50
+_MIN_WORD_GAP_RATIO = 0.27
+_MAX_WORD_GAPS = 15
+_MIN_RECOVERY_CONFIDENCE = 0.95
+
 _LTR_RUN = re.compile(r"(?:[+−-](?=\d))?[A-Za-z0-9٠-٩۰-۹]+(?:[ .,:/+_&٫٬−-]+[A-Za-z0-9٠-٩۰-۹]+)*[%٪]?")
 _BRACKETS = str.maketrans("()[]{}<>", ")(][}{><")
 
@@ -60,14 +65,14 @@ def missing_word_crops(image: np.ndarray, text: str) -> list[np.ndarray]:
     # Measure gaps against ink height, independent of the crop's surrounding margins.
     gray = image.mean(axis=2, dtype=np.float32)
     low, high = gray.min(), gray.max()
-    if high - low < 50:
+    if high - low < _MIN_GLYPH_CONTRAST:
         return []
     ink = gray < (low + high) / 2
     rows = np.flatnonzero(ink.any(axis=1))
     columns = np.flatnonzero(ink.any(axis=0))
     height = rows[-1] - rows[0] + 1
-    gaps = np.flatnonzero(np.diff(columns) - 1 >= max(3, height * 0.27))
-    if len(gaps) < len(text.split()) or len(gaps) > 15:
+    gaps = np.flatnonzero(np.diff(columns) - 1 >= max(3, height * _MIN_WORD_GAP_RATIO))
+    if len(gaps) < len(text.split()) or len(gaps) > _MAX_WORD_GAPS:
         return []
     cuts = (columns[gaps] + columns[gaps + 1] + 1) // 2
     return list(np.split(image, cuts, axis=1))
@@ -84,7 +89,7 @@ def recover_mixed_line(original: tuple[str, float], parts: Sequence[tuple[str, f
             return original
         if has_arabic(word):
             arabic.append(word)
-        elif score < 0.95 or not _LTR_RUN.fullmatch(word) or not (word.isascii() or word.isdecimal()):
+        elif score < _MIN_RECOVERY_CONFIDENCE or not _LTR_RUN.fullmatch(word) or not (word.isascii() or word.isdecimal()):
             return original
     # Multiple adjacent digit fragments can be one value or separate
     # measurements. Don't invent a space or concatenate them.

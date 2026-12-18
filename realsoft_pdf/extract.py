@@ -8,10 +8,11 @@ from contextlib import ExitStack
 from importlib.metadata import version
 from typing import TYPE_CHECKING, Literal
 
-from . import scan
+from . import defaults, scan
 from .arabic_copy import extraction_source
-from .book import column_divider
+from .book import column_divider, search_key
 from .charts import chart_evidence
+from .infographics import printed_comparisons
 from .ligatures import restore_arabic_blocks
 from .lists import (
     is_decorative_list_frame,
@@ -20,6 +21,9 @@ from .lists import (
 )
 from .notes import attach_table_note_locators
 from .outline import PdfDocumentOutline
+from .printed_text import covered_percentage_blocks
+from .positioned_tables import packed_body, recover_positioned_grids
+from .resources import VOCABULARY, YEAR_PATTERN
 from .rtl import restore_arabic_table_order
 from .runtime import load_pdf_runtime
 from .sideways import insert_sideways, read_sideways
@@ -27,11 +31,28 @@ from .tables import (
     Bounds,
     PdfGrid,
     StatisticalGrid,
+    _PositionedWord,
     _display_words,
     align_native_merged_headers,
     align_statistical_bands,
+    comparison_card,
+    recover_unresolved_statistical_grid,
     repair_statistical_grids,
+    restore_native_numbers,
 )
+
+_MIN_ROTATED_BLOCK_SHARE = 0.5
+_TITLE_LENGTH_LIMIT = 60
+_TITLE_WIDTH_RATIO = 0.65
+_MIN_CLIP_INSIDE_PAGE = 0.95
+_MIN_LINE_OVERLAP = 0.5
+_BODY_START_RATIO = 0.12
+_BODY_END_RATIO = 0.88
+_FULL_WIDTH_RATIO = 0.95
+_FULL_HEIGHT_RATIO = 0.9
+_LONG_TEXT_LENGTH = 80
+_NATIVE_NOISE_SCORE = 0.05
+_PREVIEW_ZOOM = 1.5
 
 OCR_MIN_DPI = scan.MIN_DPI
 PARALLEL_COLUMN_MIN_BLOCKS = 2
@@ -90,7 +111,7 @@ def _extract_native(
     parser_versions["pdf-arabic-reading-order"] = "positioned-bidi-runs-v3"
     parser_versions["pdf-vector-charts"] = "axes-and-sectors-v1"
     parser_versions["pdf-embedded-fonts"] = "embedded-unicode-and-outlines-v1"
-    parser_versions["pdf-native-extraction"] = "pymupdf-strict-v2"
+    parser_versions["pdf-native-extraction"] = "pymupdf-strict-v3"
     parser_versions["pdf-arabic-ligatures"] = "cmap-and-native-clusters-v2"
     parser_versions["arabic-presentation-forms"] = "nfkc-v1"
     parser_versions["pdf-visible-page"] = "cropbox-v1"
@@ -98,7 +119,8 @@ def _extract_native(
     parser_versions["pdf-table-headers"] = "merged-physical-columns-v2"
     parser_versions["pdf-table-arabic-order"] = "visual-glyphs-v2"
     parser_versions["pdf-table-unmapped-glyphs"] = "pdfplumber-cid-region-v1"
-    parser_versions["pdf-statistical-table-alignment"] = "positioned-native-columns-v6"
+    parser_versions["pdf-statistical-table-alignment"] = "positioned-native-columns-v9"
+    parser_versions["pdf-printed-bar-comparisons"] = "two-year-legend-v1"
     parser_versions["pdf-table-note-locators"] = "visual-nearest-grid-v2"
     parser_versions["pdf-native-lists"] = "tagged-block-geometry-v1"
     parser_versions["pdf-document-outline"] = "source-outline-folio-v1"
@@ -150,6 +172,7 @@ def _extract_native(
                 page_tables, chart_units = chart_evidence(page, tables)
                 text_page = page.get_textpage(flags=native_block_flags)
                 native_blocks = page.get_text("blocks", sort=True, textpage=text_page)
+                covered_percentages = covered_percentage_blocks(page, native_blocks)
                 # A font repair can change block segmentation. Retain the source
                 # only for a one-to-one match by physical block number and box.
                 source_blocks = native_blocks
@@ -165,9 +188,9 @@ def _extract_native(
                 turned = {
                     i
                     for i, lines in lines_by_block.items()
-                    if lines and all(abs(line["dir"][1]) > 0.99 for line in lines)
+                    if lines and all(abs(line["dir"][1]) > defaults.AXIS_ALIGNMENT for line in lines)
                 }
-                sideways = read_sideways(page, None) if turned and len(turned) >= len(lines_by_block) * 0.5 else None
+                sideways = read_sideways(page, None) if turned and len(turned) >= len(lines_by_block) * _MIN_ROTATED_BLOCK_SHARE else None
                 if sideways is not None:
                     # Fragments of a turned grid must never be published as unrelated rows.
                     page_tables = []
@@ -178,7 +201,7 @@ def _extract_native(
                     if is_sideways and sideways:
                         continue
                     bounds = list(block[:4])
-                    if block[6] != 0 or (
+                    if block[6] != 0 or block[5] in covered_percentages or (
                         covered_tables
                         and _inside_table(list(pymupdf.Rect(bounds) * page.rotation_matrix), covered_tables)
                     ):
@@ -215,12 +238,12 @@ def _extract_native(
                     if (
                         sep
                         and len(lines) > 1
-                        and len(first) < 60
+                        and len(first) < _TITLE_LENGTH_LIMIT
                         and re.search(r"[\u0621-\u064a]", first)
                         and not page.rotation
                         and not page_tables
                         and first[0] not in "•-"
-                        and lines[0]["bbox"][2] - lines[0]["bbox"][0] < 0.65 * (bounds[2] - bounds[0])
+                        and lines[0]["bbox"][2] - lines[0]["bbox"][0] < _TITLE_WIDTH_RATIO * (bounds[2] - bounds[0])
                         and lines[1]["bbox"][1] > lines[0]["bbox"][1] + 5
                         and lines[0]["spans"][0].get("color") != lines[1]["spans"][0].get("color")
                     ):
@@ -249,7 +272,7 @@ def _extract_native(
                             bounds=bounds,
                         )
                     )
-                    if original_text and not is_sideways and re.search(r"[ء-ي]", text):
+                    if original_text and not is_sideways and re.search(r"[ء-ي٠-٩۰-۹]", text):
                         blocks[-1]["originalText"] = original_text
             except (RuntimeError, ValueError, IndexError) as exc:
                 raise RuntimeError("pdfNativeExtractionFailed") from exc
@@ -270,6 +293,8 @@ def _extract_native(
                 allow_ocr,
                 tessdata if ocr_revision else None,
             )
+            if page is not None and covered_percentages:
+                report["covered_percentages"] = len(covered_percentages)
             processing.append(report)
             outline_context = outline.context_at(number)
             if outline_context:
@@ -322,16 +347,13 @@ def _process_page(
     if sideways:
         report["route"] = "sideways"
         return status, report
-    if (
-        not units
-        and not damaged
-        and not page.get_bboxlog()
-        and not page.first_annot
-        and not page.read_contents().strip()
-    ):
-        # Keep the legacy wire status. The Python Page API exposes blank.
-        report["route"] = "blank"
-        return status, report
+    if not units and not damaged and not page.first_annot and not page.first_widget:
+        paint_log = page.get_bboxlog()
+        blank = scan.blank_background(page, paint_log) if paint_log else not page.read_contents().strip()
+        if blank:
+            # Keep the legacy wire status. The Python Page API exposes blank.
+            report["route"] = "blank"
+            return status, report
     if damaged:
         report["route"] = "damaged_text"
     elif needs_scan:
@@ -384,7 +406,7 @@ def _process_page(
                 if _text_identity(text) in native or not _readable(text):
                     continue
                 box = Rect(unit["locatorJson"]["bbox"])
-                if box.is_empty or (box & original.rect).get_area() < 0.95 * box.get_area():
+                if box.is_empty or (box & original.rect).get_area() < _MIN_CLIP_INSIDE_PAGE * box.get_area():
                     continue
                 unit["textContent"] = text
                 recovered.append(unit)
@@ -427,7 +449,7 @@ def _ordered(items: list, width: float, *, keep_model_order: bool = False) -> li
         if min(len(left), len(right)) >= PARALLEL_COLUMN_MIN_BLOCKS:
             tops = [min(item[0][1] for item in column) for column in (left, right)]
             bottoms = [max(item[0][3] for item in column) for column in (left, right)]
-            if min(bottoms) - max(tops) >= 0.5 * min(b - t for b, t in zip(bottoms, tops, strict=True)):
+            if min(bottoms) - max(tops) >= _MIN_LINE_OVERLAP * min(b - t for b, t in zip(bottoms, tops, strict=True)):
 
                 def arabic_column(column: list) -> bool:
                     scripts = [unicodedata.bidirectional(c) for _, text, _ in column for c in text]
@@ -454,7 +476,7 @@ def _ordered(items: list, width: float, *, keep_model_order: bool = False) -> li
     return [item[2] for item in ordered]
 
 
-_YEAR = r"(?:19|20|١٩|٢٠|۱۹|۲۰)\d{2}"
+_YEAR = YEAR_PATTERN
 _NOTE = r"(?:[(⁽][0-9٠-٩۰-۹⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2}[)⁾]|[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})"
 _YEAR_NOTE = re.compile(rf"({_YEAR})\s*({_NOTE})|({_NOTE})\s*({_YEAR})")
 
@@ -507,7 +529,7 @@ def _has_scan_with_overlay(page: Page, units: list[dict]) -> bool:
         # Long running headers alone do not establish that the body is readable.
         height = page.cropbox.height
         if any(
-            height * 0.12 < (b[1] + b[3]) / 2 < height * 0.88
+            height * _BODY_START_RATIO < (b[1] + b[3]) / 2 < height * _BODY_END_RATIO
             for unit in units
             if (b := unit["locatorJson"].get("bbox"))
         ):
@@ -532,14 +554,14 @@ def _normalize_presentation_forms(text: str) -> str:
 
 
 def _ocr_blocks(
-    page: Page, number: int, tessdata: str, *, native_bounds: list[list[float]], dpi: int = 200
+    page: Page, number: int, tessdata: str, *, native_bounds: list[list[float]], dpi: int = defaults.DEFAULT_OCR_DPI
 ) -> list[dict]:
     import pymupdf
 
     longest_edge = max(page.rect.width, page.rect.height)
     if longest_edge <= 0:
         return []
-    dpi = min(dpi, int(MAX_RENDERED_PAGE_EDGE * 72 / longest_edge))
+    dpi = min(dpi, int(MAX_RENDERED_PAGE_EDGE * defaults.PDF_POINTS_PER_INCH / longest_edge))
     if dpi < OCR_MIN_DPI:
         return []
     flags = pymupdf.TEXTFLAGS_BLOCKS & ~(
@@ -592,7 +614,7 @@ def _join_continuations(units: list[dict], grids: list[PdfGrid]) -> list[dict]:
     previous = None
     for unit in units:
         idx = int(unit["locator"].rsplit(":", 1)[1])
-        grid = grids[idx] if idx < len(grids) and unit["extractionMethod"] == "pdfplumber" else None
+        grid = grids[idx] if idx < len(grids) and unit["extractionMethod"] in {"pdfplumber", "realsoft-native-numbers"} else None
         if previous is not None and grid is not None and _continues_body(previous, grid):
             last = joined[-1]
             offset = len(last["locatorJson"]["cells"])
@@ -774,7 +796,16 @@ def _extract_tables(
                     for panel in panels
                     for index in panel.grid_indices[1:]
                 }
+                cards = {
+                    i: card
+                    for i, grid in enumerate(grids)
+                    if i not in merged_indices
+                    and i not in repaired_by_index
+                    and (card := comparison_card(i, grid)) is not None
+                }
+                card_context = _comparison_card_context(fitz_page, cards, origin_y) if cards else []
                 next_table_index = len(grids)
+                unit_regions: dict[str, list[Bounds]] = {}
                 for table_index, (table, grid) in enumerate(zip(tables, grids, strict=True)):
                     if (
                         table_index in merged_indices
@@ -790,6 +821,14 @@ def _extract_tables(
                         ):
                             garbled_pages.add(page_number)
                             continue
+                        if card_context and (card := cards.get(table_index)) is not None:
+                            method = "realsoft-comparison-card"
+                            year_label, measure, change = card.cells[0]
+                            repairs = [StatisticalGrid(
+                                card.grid_indices, card.bounds, card.cells, card.header_rows,
+                                column_header_paths=[[year_label], [*card_context, measure], [*card_context, measure, change]],
+                            )]
+                    if not repairs:
                         # A vertically merged first-row cell can span several header rows.
                         first = next((i for i, row in enumerate(grid.cells) if any(v.strip() for v in row)), 0)
                         # A full-width ruled title can precede the real multi-tier heading.
@@ -804,12 +843,15 @@ def _extract_tables(
                             first += 1
                         header_bottom = max(cell[3] for cell in table.rows[first].cells if cell is not None)
                         header_row_count = sum(
-                            any(cell is not None and cell[1] < header_bottom - 0.01 for cell in row.cells)
+                            any(cell is not None and cell[1] < header_bottom - defaults.CELL_EDGE_EPSILON for cell in row.cells)
                             for row in table.rows
                         )
                         native = align_native_merged_headers(table_index, grid, header_row_count, positioned_words)
                         if native and native.cells != grid.cells:
                             method = "pymupdf"
+                        elif (complete := restore_native_numbers(grid, header_row_count, positioned_words)) is not None:
+                            method = "realsoft-native-numbers"
+                            native = StatisticalGrid((table_index,), grid.bounds, complete, header_row_count)
                         repairs = [native or StatisticalGrid((table_index,), grid.bounds, grid.cells, header_row_count)]
                     for part, repair in enumerate(repairs):
                         cells = [[_table_text(cell) for cell in row] for row in repair.cells]
@@ -836,28 +878,205 @@ def _extract_tables(
                             units[page_number][-1]["locatorJson"]["cellSpans"] = repair.cell_spans
                         elif repair.bounds == grid.bounds and (spans := grid.spans(cells)):
                             units[page_number][-1]["locatorJson"]["cellSpans"] = spans
-                        covered = (
+                        covered = repair.coverage_bounds or (
                             [repair.bounds]
                             if len(repairs) > 1 or repair.cover_contiguous_bounds
                             else [grids[index].bounds for index in repair.grid_indices]
                         )
-                        for left, top, right, bottom in covered:
-                            coverage.setdefault(page_number, []).append(
-                                (
-                                    left - origin_x,
-                                    top - origin_y,
-                                    right - origin_x,
-                                    bottom - origin_y,
-                                )
-                            )
+                        unit_regions[units[page_number][-1]["locator"]] = [
+                            (left - origin_x, top - origin_y, right - origin_x, bottom - origin_y)
+                            for left, top, right, bottom in covered
+                        ]
                 if page_number in units:
                     aligned = align_statistical_bands(units[page_number], grids, positioned_words)
-                    units[page_number] = _join_continuations(aligned, grids)
+                    joined = _join_continuations(aligned, grids)
+                    existing = {int(unit["locator"].rsplit(":", 1)[1]): unit for unit in joined}
+                    consumed = set(repaired_by_index) | merged_indices | set(cards)
+                    for index, unit in existing.items():
+                        if index >= len(grids) or index in consumed:
+                            continue
+                        meta = unit["locatorJson"]
+                        # A successful detached-header or continuation join may
+                        # already contain cells from beyond this physical grid.
+                        if abs(meta["bbox"][3] + origin_y - grids[index].bounds[3]) > 1:
+                            continue
+                        repair = recover_unresolved_statistical_grid(
+                            index, grids, positioned_words, meta["cells"], meta["headerRowCount"],
+                        )
+                        if not repair or consumed.intersection(repair.grid_indices):
+                            continue
+                        nested = [existing[i] for i in repair.grid_indices[1:] if i in existing]
+                        if any(len(u["locatorJson"]["cells"]) > u["locatorJson"]["headerRowCount"] for u in nested):
+                            continue
+                        cells = [[_table_text(cell) for cell in row] for row in repair.cells]
+                        x0, y0, x1, y1 = repair.bounds
+                        meta.update(
+                            cells=cells,
+                            headerRowCount=repair.header_rows,
+                            columnHeaderPaths=[[_table_text(label) for label in path] for path in repair.column_header_paths],
+                            bbox=[x0 - origin_x, y0 - origin_y, x1 - origin_x, y1 - origin_y],
+                        )
+                        meta.pop("cellSpans", None)
+                        unit["textContent"] = "\n".join(" | ".join(row) for row in cells)
+                        unit["extractionMethod"] = repair.extraction_method
+                        unit_regions[unit["locator"]] = [
+                            (a - origin_x, b - origin_y, c - origin_x, d - origin_y)
+                            for a, b, c, d in repair.coverage_bounds
+                        ]
+                        consumed.update(repair.grid_indices)
+                        for child in nested:
+                            joined.remove(child)
+                            unit_regions.pop(child["locator"], None)
+                    if any(packed_body(u["locatorJson"]["cells"]) for u in joined):
+                        existing = {int(u["locator"].rsplit(":", 1)[1]): u for u in joined}
+                        existing = {i: u for i, u in existing.items() if i < len(grids)
+                                    and all(abs(v - w) < 1.1 for v, w in zip(u["locatorJson"]["bbox"],
+                                        (grids[i].bounds[0] - origin_x, grids[i].bounds[1] - origin_y,
+                                         grids[i].bounds[2] - origin_x, grids[i].bounds[3] - origin_y), strict=True))}
+                        plumber_words = [_PositionedWord((w["x0"] + w["x1"]) / 2, (w["top"] + w["bottom"]) / 2, w["text"],
+                                                         (w["x0"], w["top"], w["x1"], w["bottom"])) for w in page.extract_words()]
+                        horizontal = [(e["top"], e["x0"], e["x1"]) for e in page.horizontal_edges]
+                        for owner, panels in recover_positioned_grids(grids, existing, positioned_words, plumber_words, horizontal):
+                            indices = {i for panel in panels for i in panel.grid_indices}
+                            original_text = "\n\n".join(existing[i]["textContent"] for i in sorted(indices))
+                            for i in indices:
+                                old = existing[i]
+                                joined.remove(old)
+                                unit_regions.pop(old["locator"], None)
+                            for part, repair in enumerate(panels):
+                                locator_index = owner if part == 0 else next_table_index
+                                next_table_index += int(part != 0)
+                                cells = [[_table_text(cell) for cell in row] for row in repair.cells]
+                                x0, y0, x1, y1 = repair.bounds
+                                current = _unit(f"pdf-table-{page_number - 1}-{locator_index}", f"page:{page_number}:table:{locator_index}",
+                                                "\n".join(" | ".join(row) for row in cells), extraction_method=repair.extraction_method,
+                                                page=page_number, bounds=[x0-origin_x, y0-origin_y, x1-origin_x, y1-origin_y],
+                                                cells=cells, header_row_count=repair.header_rows, column_header_paths=repair.column_header_paths)
+                                current["originalText"] = original_text
+                                current["locatorJson"]["positionedHeader"] = [v - (origin_x if i % 2 == 0 else origin_y)
+                                                                             for i, v in enumerate(repair.coverage_bounds[0])]
+                                current["locatorJson"]["positionedBody"] = [v - (origin_x if i % 2 == 0 else origin_y)
+                                                                           for i, v in enumerate(repair.coverage_bounds[1])]
+                                if repair.cell_spans:
+                                    current["locatorJson"]["cellSpans"] = repair.cell_spans
+                                joined.append(current)
+                                unit_regions[current["locator"]] = [(a-origin_x, b-origin_y, c-origin_x, d-origin_y)
+                                                                    for a,b,c,d in repair.coverage_bounds]
+                    units[page_number] = [
+                        unit for unit in joined if not _decorative_header(unit, page.width, page.height, page_number)
+                    ]
+                    retained = {unit["locator"]: unit["locatorJson"]["bbox"] for unit in units[page_number]}
+                    coverage[page_number] = [
+                        region for locator, regions in unit_regions.items() for region in regions
+                        if locator in retained or _inside_table(list(region), list(retained.values()))
+                    ]
+                comparisons = _infographic_units(document.load_page(page_number - 1), next_table_index)
+                if comparisons:
+                    units[page_number] = [
+                        unit for unit in units.get(page_number, []) if not _infographic_fragment(unit, comparisons)
+                    ] + comparisons
+                    coverage.setdefault(page_number, []).extend(
+                        tuple(unit["locatorJson"]["bbox"]) for unit in comparisons
+                    )
             finally:
                 if page is not original:
                     page.close()
                 original.close()  # Release cached layout objects as each page finishes.
     return units, garbled_pages, coverage, tagged
+
+
+def _comparison_card_context(page: Page, cards: dict[int, StatisticalGrid], origin_y: float) -> list[str]:
+    """Keep the shared period and scope above a group of comparison cards."""
+    if len(cards) < 2:
+        return []
+    years = {int(row[0]) for card in cards.values() for row in card.cells[1:]}
+    return _comparison_context(page, years, min(card.bounds[1] for card in cards.values()) - origin_y)
+
+
+def _comparison_context(page: Page, years: set[int], top: float) -> list[str]:
+    if len(years) != 2 or page.rotation:
+        return []
+    center = page.rect.width / 2
+    text_page = page.get_textpage()
+    headings = [
+        block for block in page.get_text("blocks", textpage=text_page, sort=True)
+        if block[6] == 0 and block[0] <= center <= block[2] and block[3] <= top
+        and any(char.isalpha() for char in block[4]) and not _GARBLED_TEXT.search(block[4])
+    ]
+    matching = [i for i, block in enumerate(headings) if {int(y) for y in re.findall(YEAR_PATTERN, block[4])} == years]
+    if not matching:
+        return []
+    index = matching[-1]
+    restored = restore_arabic_blocks(page, text_page, headings)
+    return [
+        " ".join(_flow_text("\n".join(restored.get(block[5], [block[4]]))).split())
+        for block in headings[max(0, index - 2) : index + 1]
+    ]
+
+
+def _infographic_units(page: Page, next_index: int) -> list[dict]:
+    comparisons = printed_comparisons(page)
+    if len(comparisons) < 2:
+        return []
+    years = {int(year) for comparison in comparisons for year in comparison.years}
+    units = []
+    number = page.number + 1
+    for index, comparison in enumerate(comparisons, next_index):
+        context = _comparison_context(page, years, comparison.box.y0)
+        if not context:
+            continue
+        label = comparison.label
+        is_arabic = bool(re.search(r"[\u0621-\u064a]", label))
+        year, change = ("السنة", "مقدار التغير المنشور") if is_arabic else ("Year", "Reported change magnitude")
+        later, earlier = comparison.years
+        first, second = comparison.values
+        cells = [[year, label, change], [later, first, comparison.change], [earlier, second, ""]]
+        units.append(_unit(
+            f"pdf-table-{page.number}-{index}", f"page:{number}:table:{index}",
+            "\n".join(" | ".join(row) for row in cells), extraction_method="realsoft-printed-bars",
+            page=number, bounds=list(comparison.box), cells=cells,
+            column_header_paths=[[year], [*context, label], [*context, label, change]],
+        ))
+    return units
+
+
+def _infographic_fragment(unit: dict, comparisons: list[dict]) -> bool:
+    from pymupdf import Rect
+
+    meta = unit["locatorJson"]
+    values = {value for row in meta["cells"] for cell in row for value in cell.split()}
+    if not values:
+        return False
+    box = Rect(meta["bbox"])
+    if box.is_empty:
+        return False
+    return any(
+        (box & Rect(item["locatorJson"]["bbox"])).get_area() >= 0.8 * box.get_area()
+        and values <= {v for row in item["locatorJson"]["cells"][1:] for v in row}
+        for item in comparisons
+    )
+
+
+def _decorative_header(unit: dict, page_width: float, page_height: float, page_number: int) -> bool:
+    """Keep ornamental panels in the native text flow without dropping detached table headings."""
+    meta = unit["locatorJson"]
+    rows = [row for row in meta["cells"] if any(value.strip() for value in row)]
+    if any(any(value.strip() for value in row) for row in meta["cells"][meta["headerRowCount"] :]):
+        return False
+    left, top, right, bottom = meta["bbox"]
+    values = [value.strip() for row in rows for value in row if value.strip()]
+    if right - left >= 0.9 * page_width and bottom <= 0.1 * page_height:
+        return len(values) <= 3 and str(page_number) in values and any(re.fullmatch(YEAR_PATTERN, v) for v in values)
+    if right - left >= 0.75 * page_width and bottom - top <= 0.08 * page_height:
+        if len(values) >= 2 and len({search_key(value) for value in values}) == 1:
+            return True
+    if len(rows) != 1 or len(values) not in {3, 6}:
+        return False
+    return all(
+        bool(re.search(r"[\u0621-\u064a]", arabic)) and bool(re.search(r"[A-Za-z]", english))
+        and bool(re.fullmatch(r"[%٪]?[+\-−]?\d[\d,.٬٫]*\s*[%٪]?", number))
+        for arabic, number, english in zip(values[::3], values[1::3], values[2::3], strict=True)
+    )
 
 
 def _text_frame(grid: PdfGrid, width: float, height: float) -> bool:
@@ -870,7 +1089,7 @@ def _text_frame(grid: PdfGrid, width: float, height: float) -> bool:
     lines = [v.strip() for row in grid.cells for v in row if v.strip()]
     if not lines:
         return True
-    if x1 - x0 >= 0.95 * width and y1 - y0 >= 0.9 * height:
+    if x1 - x0 >= _FULL_WIDTH_RATIO * width and y1 - y0 >= _FULL_HEIGHT_RATIO * height:
         visible = [
             [value for value, box in zip(row, boxes) if box and box[0] < width - 1 and box[2] > 1]
             for row, boxes in zip(grid.cells, grid.row_cells)
@@ -878,12 +1097,12 @@ def _text_frame(grid: PdfGrid, width: float, height: float) -> bool:
         return (
             bool(visible)
             and not any(sum(bool(value.strip()) for value in row) > 2 for row in visible)
-            and any(len(v) > 80 for v in lines)
+            and any(len(v) > _LONG_TEXT_LENGTH for v in lines)
         )
     if all(len(row) == 1 for row in grid.cells):
         return (
             len(grid.cells) == 2 and not grid.cells[0][0].strip() and len(lines) == 1 and not lines[0].isdecimal()
-        ) or bool(re.match(r"^(?:notes?|ملاحظة)\s*[:：]", _table_text(lines[0]), re.I))
+        ) or bool(re.match(VOCABULARY["notes_pattern"], _table_text(lines[0]), re.I))
     return False
 
 
@@ -914,14 +1133,14 @@ def _unit(
         "locatorKind": "page_bbox" if bounds is not None else "page",
         "locatorJson": metadata,
         "textContent": _normalize_presentation_forms(text),
-        "noiseScore": 0.05,
+        "noiseScore": _NATIVE_NOISE_SCORE,
         "completenessScore": 1.0,
         "extractionMethod": extraction_method,
     }
 
 
 def render_pdf_pages(path: Path, pages: list[int], render_dir: Path) -> dict:
-    """Render bounded page PNGs for VLM. Page numbers are caller-supplied."""
+    """Render bounded page PNGs for caller-supplied physical page numbers."""
     try:
         import pymupdf
     except ImportError as exc:
@@ -954,7 +1173,7 @@ def _render_page(page: Page) -> bytes | None:
     if rect.is_empty:
         return None
     # Keep the original scale for ordinary pages and bound the raster before allocating it.
-    scale = min(1.5, MAX_RENDERED_PAGE_EDGE / max(rect.width, rect.height))
+    scale = min(_PREVIEW_ZOOM, MAX_RENDERED_PAGE_EDGE / max(rect.width, rect.height))
     for zoom in (scale, scale / 2):
         png = page.get_pixmap(matrix=Matrix(zoom, zoom), alpha=False).tobytes("png")
         if len(png) <= MAX_RENDERED_PAGE_BYTES:

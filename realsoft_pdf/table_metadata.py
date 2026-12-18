@@ -6,6 +6,9 @@ from collections import Counter, defaultdict
 from decimal import Decimal, localcontext
 from typing import Any
 
+from . import defaults
+from .relations import CALCULATION_EDGES
+
 Record = dict[str, Any]
 
 
@@ -78,7 +81,7 @@ def _comparisons(
             dimensions[axis]["origin"] != "period:year" or int(points[1]["member"]) == int(points[0]["member"]) + 1
         ):
             with localcontext() as ctx:
-                ctx.prec = 100
+                ctx.prec = defaults.DECIMAL_PRECISION
                 delta = Decimal(pair[1]["value"]) - Decimal(pair[0]["value"])
             field = "percentage_points" if metrics[metric]["unit"].get("unit_kind") == "percent" else "difference"
             entry["example"][field] = format(delta, "f")
@@ -125,7 +128,7 @@ def table_profiles(data: Record) -> dict[str, Record]:
             figures[dst][src] = None
         elif rel == "supported_by" and src in facts and edge["passage_id"] in released:
             notes[facts[src]["table_id"]][edge["passage_id"]] = None
-        elif rel in {"has_component", "has_numerator", "has_denominator"}:
+        elif rel in CALCULATION_EDGES:
             if src in facts:
                 tid = facts[src]["table_id"]
                 check = equations[tid].setdefault(

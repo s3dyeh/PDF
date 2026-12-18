@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .book import search_key
+from .digits import normalize_digits
 from .knowledge_graph import _period_labels
 from .statistical_checks import _role, column_context, year
 
@@ -20,11 +21,12 @@ Rows = dict[int, dict[int, Record]]
 
 
 def _text(label: str) -> str:
-    return " ".join(label.split())
+    return " ".join(normalize_digits(label).split())
 
 
 def _period(label: str) -> tuple[str, str] | None:
     """Recognize explicit time values, never treat arbitrary amounts as dates."""
+    label = normalize_digits(label)
     if y := year(label):
         return "year", str(y)
     match = re.fullmatch(r"(?i)(?:Q([1-4])\s*[-/]?\s*(\d{4})|(\d{4})\s*[-/]?\s*Q([1-4]))", label.strip())
@@ -58,6 +60,31 @@ def _horizontal(previous: Record, current: Record, data: dict[str, Rows]) -> boo
     a, left = signature(previous)
     b, right = signature(current)
     return bool(a and b and set(a).isdisjoint(b) and len(left[1]) >= 2 and all(left[1]) and left == right)
+
+
+def wide_label_origins(table: Record) -> dict[tuple[int, int], tuple[int, int]]:
+    """Explicit multi-column row headers on the margins of a vertical time series."""
+    origins = {}
+    cells = table["cells"]
+    width = len(table["column_paths"])
+    years = table.get("year_columns", [])
+    if len(years) != 1:
+        return origins
+    ready = {q["row"] for q in table["row_quality"] if q["status"] == "ready" and not q["excluded_columns"]}
+    for r, c, h, w in table.get("cellSpans", []):
+        if h < 2 or w < 2 or c < 0 or c + w > width or (c != 0 and c + w != width):
+            continue
+        if r < 0 or r + h > len(cells) or c <= years[0] < c + w:
+            continue
+        rows = range(r, r + h)
+        if not all(i in ready and len(cells[i]) == width and year(cells[i][years[0]]) for i in rows):
+            continue
+        block = [(i, j) for i in rows for j in range(c, c + w)]
+        if not any(ch.isalpha() for ch in cells[r][c]) or any(cells[i][j].strip() for i, j in block[1:]):
+            continue
+        for coord in block:
+            origins[coord] = (r, c)
+    return origins
 
 
 def _profile(rows: Rows, paths: list[list[str]]) -> tuple[list[int], bool, dict[int, str]]:
@@ -211,7 +238,11 @@ class _Discovery:
             ds, dict(id=ds, label=caption, table_ids=[], measure_ids=[], dimension_ids=[])
         )
         dataset["table_ids"].append(t["id"])
-        merged = {}
+        merged = {
+            coord: rows[i][j]
+            for coord, (i, j) in wide_label_origins(t).items()
+            if coord[1] in axes and j in rows.get(i, {}) and "numeric_value" not in rows[i][j]
+        }
         for r, c, h, w in t.get("cellSpans", []):
             if w == 1 and h > 1 and c in axes and c in rows.get(r, {}):
                 for rr in range(r + 1, min(r + h, len(t["cells"]))):

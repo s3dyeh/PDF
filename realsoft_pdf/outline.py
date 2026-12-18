@@ -12,27 +12,21 @@ from unicodedata import normalize
 
 import pymupdf
 
+from .resources import VOCABULARY
+
 if TYPE_CHECKING:
     from pymupdf import Document, Page
 
 OutlineKind = Literal["chapter", "section", "subsection"]
 Bounds = tuple[float, float, float, float]
 
-_CONTENTS = re.compile(r"(?:table of )?contents|(?:الفهرس|المحتويات)")
-_NUMBER_COLUMN = re.compile(r"(?:page (?:no\.?|number|#)|رقم الصفحة)")
+_CONTENTS = re.compile(VOCABULARY["contents_pattern"])
+_NUMBER_COLUMN = re.compile(VOCABULARY["page_number_pattern"])
 _HEADING = re.compile(
-    r"(?P<kind>chapter|section|subsection|الفصل|القسم|القسم الفرعي)\s*"
-    r"(?:\d{1,3}|[ivxlcdm]{1,8})\s*[:\uff1a.\-–]\s*(?P<title>.+)",
+    VOCABULARY["heading_pattern"],
     re.IGNORECASE,
 )
-_KINDS: dict[str, OutlineKind] = {
-    "chapter": "chapter",
-    "section": "section",
-    "subsection": "subsection",
-    "الفصل": "chapter",
-    "القسم": "section",
-    "القسم الفرعي": "subsection",
-}
+_KINDS: dict[str, OutlineKind] = VOCABULARY["outline_levels"]
 _DEPTH = {"chapter": 1, "section": 2, "subsection": 3}
 _FOLIO = re.compile(r"\d{1,5}")
 _MAX_CONTENTS_LOOKAHEAD = 64

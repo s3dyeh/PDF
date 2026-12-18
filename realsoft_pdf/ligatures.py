@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -10,20 +9,72 @@ from itertools import groupby
 from operator import itemgetter
 from typing import TYPE_CHECKING
 
-from .arabic_copy import _font_tables, _identity_child, _outline
+from . import defaults
+from .arabic_copy import _font_tables, _identity_child, _outline, outline_fingerprint
+from .resources import YEAR_PATTERN, rules
 from .rtl import visual_line
 
+_GLYPH_OVERLAP_TOLERANCE = 0.5
+_GLYPH_STEP_RATIO = 0.18
+_MIN_DESCENDING_FRACTION = 0.4
+_VISUAL_GLYPH_WIDTH_RATIO = 0.68
+_CROSS_AXIS_TOLERANCE = 0.48
+_MAX_ORIGIN_GAP_RATIO = 0.6
+_MAX_GLYPH_OVERLAP = 3.5
+
 if TYPE_CHECKING:
-    from pymupdf import Page, TextPage
+    from pymupdf import Page, Rect, TextPage
 
 GlyphPosition = tuple[str, tuple[float, float]]
 TextBlock = tuple[float, float, float, float, str, int, int]
 TextWord = tuple[float, float, float, float, str, int, int, int]
 
 
+_EASTERN_DIGIT = re.compile(r"[٠-٩۰-۹]")
+_NUMERIC_RUN = re.compile(r"\d(?:[\d.,٬٫:/+\-−]*\d)?")
+
+
+def _positioned_numbers(text: str, chars: list[dict], direction: tuple[float, float]) -> str:
+    """Restore left-to-right digit runs when MuPDF returned visually reversed glyphs.
+
+    Work on each numeric token alone. Never reorder columns, letters or separate
+    numbers. A missing or shared origin cannot establish the printed order.
+    """
+    if len(text) != len(chars) or max(map(abs, direction)) < defaults.AXIS_ALIGNMENT:
+        return text
+    axis = int(abs(direction[1]) > defaults.AXIS_ALIGNMENT)
+    sign = 1 if direction[axis] > 0 else -1
+
+    def restore(match: re.Match[str]) -> str:
+        token = match[0]
+        if len(token) < 2 or not _EASTERN_DIGIT.search(token):
+            return token
+        run = chars[match.start():match.end()]
+        if any(g["synthetic"] or g["c"] != c for c, g in zip(token, run, strict=True)):
+            return token
+        positions = [sign * g["origin"][axis] for g in run]
+        if len(set(positions)) != len(run):
+            return token
+        return "".join(c for _, c in sorted(zip(positions, token, strict=True)))
+
+    return _NUMERIC_RUN.sub(restore, text)
+
+
+def numeric_words(page: Page, *, clip: Rect | None = None) -> list[TextWord]:
+    """Use the same physical digits for plotted values and native text."""
+    words = page.get_text("words", clip=clip) if clip is not None else page.get_text("words")
+    if not any(_EASTERN_DIGIT.search(w[4]) for w in words):
+        return words
+    import pymupdf
+
+    text_page = page.get_textpage(clip=clip, flags=pymupdf.TEXTFLAGS_WORDS)
+    corrected = restore_arabic_word_ligatures(page, text_page, words)
+    return [(*w[:4], corrected.get(w[5:8], w[4]), *w[5:]) for w in words]
+
+
 def restore_arabic_blocks(page: Page, text_page: TextPage, blocks: list[TextBlock]) -> dict[int, list[str]]:
     originals = {
-        block[5]: block[4].strip() for block in blocks if block[6] == 0 and any(_is_arabic(char) for char in block[4])
+        block[5]: block[4].strip() for block in blocks if block[6] == 0 and (_EASTERN_DIGIT.search(block[4]) or any(map(_is_arabic, block[4])))
     }
     if not originals:
         return {}
@@ -42,13 +93,14 @@ def restore_arabic_blocks(page: Page, text_page: TextPage, blocks: list[TextBloc
 def restore_arabic_word_ligatures(
     page: Page, text_page: TextPage, words: list[TextWord]
 ) -> dict[tuple[int, int, int], str]:
-    if not any(_is_arabic(char) for word in words for char in word[4]):
+    has_digits = any(_EASTERN_DIGIT.search(w[4]) for w in words)
+    if not has_digits and not any(_is_arabic(char) for word in words for char in word[4]):
         return {}
     source_lines: defaultdict[tuple[int, int], list[tuple[int, str]]] = defaultdict(list)
     for _, _, _, _, text, block, line, word_index in words:
         source_lines[(block, line)].append((word_index, text))
     corrected = {}
-    for block, lines in _restore_lines(page, text_page).items():
+    for block, lines in _restore_lines(page, text_page, word_splits=source_lines if has_digits else None).items():
         for line, (original, repaired) in enumerate(lines):
             if original == repaired:
                 continue
@@ -61,10 +113,39 @@ def restore_arabic_word_ligatures(
     return corrected
 
 
-def _restore_lines(page: Page, text_page: TextPage, *, order_words: bool = False) -> dict[int, list[tuple[str, str]]]:
+def _number_words(
+    original: str,
+    repaired: str,
+    words: list[tuple[int, str]],
+    chars: list[dict],
+    direction: tuple[float, float],
+) -> tuple[str, str]:
+    """Keep the original bounding box when MuPDF splits a number at a script change."""
+    offsets = [i for i, glyph in enumerate(chars) if not glyph["c"].isspace()]
+    if len(chars) != len(original) or len(repaired) != len(original):
+        return original, repaired
+    if "".join(original[i] for i in offsets) != "".join(s for _, s in words):
+        return original, repaired
+    parts = []
+    cursor = 0
+    for _, word in words:
+        indices = offsets[cursor : cursor + len(word)]
+        segment = "".join(repaired[i] for i in indices)
+        parts.append(_positioned_numbers(segment, [chars[i] for i in indices], direction))
+        cursor += len(word)
+    return " ".join(s for _, s in words), " ".join(parts)
+
+
+def _restore_lines(
+    page: Page,
+    text_page: TextPage,
+    *,
+    order_words: bool = False,
+    word_splits: dict[tuple[int, int], list[tuple[int, str]]] | None = None,
+) -> dict[int, list[tuple[str, str]]]:
     try:
         glyphs = _ligatures_by_position(page)
-        if not glyphs and not order_words:
+        if not glyphs and not order_words and word_splits is None:
             return {}
         raw_blocks = text_page.extractRAWDICT()["blocks"]
     except (RuntimeError, ValueError):
@@ -76,9 +157,17 @@ def _restore_lines(page: Page, text_page: TextPage, *, order_words: bool = False
             spans = [span["chars"] for span in line["spans"]]
             original = "".join(char["c"] for chars in spans for char in chars)
             repaired = "".join(_restore_span(chars, glyphs) for chars in spans)
-            if order_words and any(map(_is_arabic, repaired)):
+            digits = _EASTERN_DIGIT.search(repaired)
+            arabic = order_words and any(map(_is_arabic, repaired))
+            if digits or arabic:
                 chars = [c for span in spans for c in span]
-                repaired = _positioned_line(repaired, chars, line["dir"], glyphs)
+                if digits and word_splits is not None:
+                    words = word_splits.get((block["number"], len(lines)), [])
+                    original, repaired = _number_words(original, repaired, words, chars, line["dir"])
+                elif digits:
+                    repaired = _positioned_numbers(repaired, chars, line["dir"])
+                if arabic:
+                    repaired = _positioned_line(repaired, chars, line["dir"], glyphs)
             lines.append((original, repaired))
         if order_words and any(_is_arabic(c) for original, _ in lines for c in original):
             _combine_fragments(block["lines"], lines, glyphs)
@@ -99,7 +188,7 @@ def _order_arabic_words(text: str, chars: list[dict]) -> str:
         if len(run) > 1:
             ordered = sorted(run, key=lambda item: item[1], reverse=True)
             # A shared x interval can mean overprinting or more than one baseline.
-            if all(right[1] >= left[2] - 0.5 for right, left in zip(ordered, ordered[1:])):
+            if all(right[1] >= left[2] - _GLYPH_OVERLAP_TOLERANCE for right, left in zip(ordered, ordered[1:])):
                 words = [parts[i] for i, _, _ in ordered]
                 for (index, _, _), word in zip(run, words, strict=True):
                     parts[index] = word
@@ -137,7 +226,7 @@ def _nun_clusters(page: Page, span: dict) -> list[GlyphPosition]:
     chars = span["chars"]
     matches = []
     for i in range(2, len(chars)):
-        if chars[i][0] != ord("ئ") or chars[i - 1][0] != 32 or chars[i - 2][0] != ord("ي"):
+        if chars[i][0] != ord("ئ") or chars[i - 1][0] != ord(" ") or chars[i - 2][0] != ord("ي"):
             continue
         tail, dot, base = chars[i - 2 : i + 1]
         if max(abs(dot[2][j] - base[2][j]) for j in (0, 1)) > span["size"]:
@@ -147,17 +236,13 @@ def _nun_clusters(page: Page, span: dict) -> list[GlyphPosition]:
         return []
     result = []
     # SHA-256 prefixes for the two lower dots, upper dot and bare bowl.
-    expected = (
-        "60d87a7005afc80e052d93153d337c3c",
-        "f99a35344e872634e414a07246ae4532",
-        "0dda8f4c0bbcfb02fdcf39d4d23f8de3",
-    )
+    expected = tuple(rules("glyphs")["split_hamza"])
     for ref, _, kind, name, *_ in page.get_fonts():
         if kind != "Type0" or name.split("+")[-1] != span["font"] or not _identity_child(page.parent, ref):
             continue
         tables = _font_tables(page.parent.extract_font(ref)[3] or b"")
         for cluster in matches:
-            hashes = tuple(hashlib.sha256(_outline(tables, c[1]) or b"").hexdigest()[:32] for c in cluster)
+            hashes = tuple(outline_fingerprint(_outline(tables, c[1]) or b"") for c in cluster)
             if hashes == expected:
                 result.append(("ئ", cluster[2][2]))
     return result
@@ -205,7 +290,7 @@ def _has_zero_advance(char: dict) -> bool:
 
 
 def _positioned_line(text: str, chars: list[dict], direction: tuple[float, float], ligatures: dict) -> str:
-    if max(map(abs, direction)) < 0.99 or len(chars) != len(text):
+    if max(map(abs, direction)) < defaults.AXIS_ALIGNMENT or len(chars) != len(text):
         return text
     # A second paint of the same line must coincide glyph by glyph.
     half = len(chars) // 2
@@ -215,7 +300,7 @@ def _positioned_line(text: str, chars: list[dict], direction: tuple[float, float
         and all(a["origin"] == b["origin"] and a["bbox"] == b["bbox"] for a, b in zip(chars[:half], chars[half:]))
     ):
         text, chars = text[:half], chars[:half]
-    axis = int(abs(direction[1]) > 0.99)
+    axis = int(abs(direction[1]) > defaults.AXIS_ALIGNMENT)
     scale = 1 if direction[axis] > 0 else -1
     glyphs = []
     sizes = []
@@ -256,7 +341,7 @@ def _positioned_line(text: str, chars: list[dict], direction: tuple[float, float
     # Restore missing word breaks only in an already logical Arabic run.
     # Preserve the source sequence, even if a ligature or vowel is ambiguous.
     if len(glyphs) == len(text) >= 4 and descending == len(text) - 1 and all(c.isalpha() for c in text):
-        threshold = max(1.0, max(sizes) * 0.18)
+        threshold = max(1.0, max(sizes) * _GLYPH_STEP_RATIO)
         return text[0] + "".join(
             (" " if prev[0] - cur[1] >= threshold else "") + c for prev, cur, c in zip(glyphs, glyphs[1:], text[1:])
         )
@@ -264,14 +349,14 @@ def _positioned_line(text: str, chars: list[dict], direction: tuple[float, float
     if len(positions) == 1 and re.fullmatch(r"[.\s\dم]+", text):
         ordered = sorted(glyphs)
         visual = "".join(c for _, _, c in ordered if not c.isspace())
-        if re.fullmatch(r"\.?م(?:19|20|١٩|٢٠|۱۹|۲۰)\d{2}", visual) and len({x for x, _, _ in ordered}) == len(ordered):
+        if re.fullmatch(r"\.?م" + YEAR_PATTERN, visual) and len({x for x, _, _ in ordered}) == len(ordered):
             return visual.lstrip(".")[1:] + "م" + ("." if visual.startswith(".") else "")
     if (
         descending
-        and descending >= len(positions) * 0.4
+        and descending >= len(positions) * _MIN_DESCENDING_FRACTION
         and (replacements or re.search(r"[^\s\u0621-\u065f\ufb50-\ufdff\ufe70-\ufefc]", text))
     ):
-        physical = visual_line(glyphs, max(1, max(sizes) * 0.68))
+        physical = visual_line(glyphs, max(1, max(sizes) * _VISUAL_GLYPH_WIDTH_RATIO))
         if physical and Counter("".join(physical.split())) == Counter("".join(text.split())):
             return physical
     return _order_arabic_words(text, chars) if not axis else text
@@ -283,7 +368,7 @@ def _combine_fragments(raw: list[dict], values: list[tuple[str, str]], ligatures
     while i < len(raw):
         first = raw[i]
         direction = first["dir"]
-        axis = int(abs(direction[1]) > 0.99)
+        axis = int(abs(direction[1]) > defaults.AXIS_ALIGNMENT)
         cross = 1 - axis
         start = first["bbox"][cross]
         end = first["bbox"][cross + 2]
@@ -291,7 +376,7 @@ def _combine_fragments(raw: list[dict], values: list[tuple[str, str]], ligatures
         while boundary < len(raw):
             line = raw[boundary]
             box = line["bbox"]
-            if line["dir"] != direction or abs(box[cross] + box[cross + 2] - start - end) > 0.48 * (end - start):
+            if line["dir"] != direction or abs(box[cross] + box[cross + 2] - start - end) > _CROSS_AXIS_TOLERANCE * (end - start):
                 break
             boundary += 1
         if boundary - i > 1:
@@ -306,7 +391,7 @@ def _combine_fragments(raw: list[dict], values: list[tuple[str, str]], ligatures
                     and sep
                     and _is_arabic(arabic[-1])
                     and re.search(r"[A-Za-z]", other)
-                    and 0 <= min(origins) - group[1]["bbox"][0] <= (end - start) * 0.6
+                    and 0 <= min(origins) - group[1]["bbox"][0] <= (end - start) * _MAX_ORIGIN_GAP_RATIO
                 ):
                     values[i] = (values[i][0], arabic + ".\n" + other)
                     values[i + 1] = (values[i + 1][0], "")
@@ -316,7 +401,7 @@ def _combine_fragments(raw: list[dict], values: list[tuple[str, str]], ligatures
             boxes = sorted((segment["bbox"][axis], segment["bbox"][axis + 2]) for segment in group)
             # Overlapping baselines can be separate layers or marginal numbers.
             if any(_is_arabic(c) for c in fragments) and all(
-                left[1] <= right[0] + 3.5 for left, right in zip(boxes, boxes[1:])
+                left[1] <= right[0] + _MAX_GLYPH_OVERLAP for left, right in zip(boxes, boxes[1:])
             ):
                 chars = [c for segment in group for span in segment["spans"] for c in span["chars"]]
                 combined = _positioned_line(fragments, chars, direction, ligatures)

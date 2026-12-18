@@ -12,7 +12,7 @@ Record = dict[str, Any]
 
 # Ordinal evidence weights, not calibrated probabilities of correctness.
 CONFIDENCE_POLICY = {"exact": 1.0, "rounded": 0.95, "unchecked": 0.85, "ocr_cap": 0.75, "withheld": 0.0}
-_LOCAL = {"packed_numbers", "uneven_rows", "arithmetic_mismatch"}
+_LOCAL = {"packed_numbers", "invalid_numeric_cell", "shared_numeric_cell", "uneven_rows", "arithmetic_mismatch"}
 
 
 @dataclass
@@ -25,6 +25,8 @@ class TableQuality:
     dimensions: set[int]
     ocr: bool
     validated: dict[Coord, str] = field(default_factory=dict)
+    invalid: set[Coord] = field(default_factory=set)
+    shared: set[Coord] = field(default_factory=set)
 
     def assess(self) -> None:
         t = self.table
@@ -52,6 +54,12 @@ class TableQuality:
         packed_by_row: dict[int, set[int]] = defaultdict(set)
         for r, c in self.packed:
             packed_by_row[r].add(c)
+        invalid_by_row: dict[int, set[int]] = defaultdict(set)
+        for r, c in self.invalid:
+            invalid_by_row[r].add(c)
+        shared_by_row: dict[int, set[int]] = defaultdict(set)
+        for r, c in self.shared:
+            shared_by_row[r].add(c)
         global_risk = bool(set(reasons) - _LOCAL) or any(
             r not in body and (len(row) != width or r in packed_by_row) for r, row in enumerate(cells)
         )
@@ -66,12 +74,16 @@ class TableQuality:
         for r in self.body:
             row = cells[r]
             populated = {i for i, v in enumerate(row) if v.strip()}
-            blocked = set(affected[r]) | packed_by_row[r]
+            blocked = set(affected[r]) | packed_by_row[r] | invalid_by_row[r] | shared_by_row[r]
             issues = []
             if affected[r]:
                 issues.append("arithmetic_mismatch")
             if packed_by_row[r]:
                 issues.append("packed_numbers")
+            if invalid_by_row[r]:
+                issues.append("invalid_numeric_cell")
+            if shared_by_row[r]:
+                issues.append("shared_numeric_cell")
             if len(row) != width:
                 issues.append("uneven_rows")
             if global_risk:

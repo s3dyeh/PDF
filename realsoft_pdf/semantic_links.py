@@ -7,6 +7,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+_MAX_PREFIX_WORDS = 20
+
 if TYPE_CHECKING:
     from .pre_ingestion import PreIngestionDocument
 
@@ -47,7 +49,7 @@ def semantic_links(doc: PreIngestionDocument, key: Callable[..., str]) -> Record
             parts = re.split(r"[,،;؛]|\s+and\s+", tail.strip().rstrip(".。"), flags=re.I)
             if (
                 2 <= len(parts)
-                and len(prefix.split()) <= 20
+                and len(prefix.split()) <= _MAX_PREFIX_WORDS
                 and all(0 < len(p.split()) <= 6 and any(ch.isalpha() for ch in p) for p in parts)
             ):
                 label = head.strip() or predicate.strip()

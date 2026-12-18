@@ -7,15 +7,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .book import search_key
+from .resources import VOCABULARY
 from .statistical_checks import _RATE, _TOTAL, additive_column, arithmetic, literal_number, sum_result
 
 Record = dict[str, Any]
 _GROUP = re.compile(r"^(\d{1,3})\s+[^\W\d_]")
 _DETAIL = re.compile(r"^\d{1,3}\s*[.٫]\s*[^\W\d_]")
 _SUBGROUP = re.compile(r"^[^\W\d_]\)\s*[^\W\d_]")
-_CONTINUED = re.compile(r"^(?:تابع|contd|continued)\b")
+_CONTINUED = re.compile(VOCABULARY["continuation_pattern"])
 _NUMBER = re.compile(r"\b(\d{1,3})\s*[-–]\s*(\d{1,3})\b")
-_GEOGRAPHY = {"region/country", "المنطقة/الدولة"}
+_GEOGRAPHY = frozenset(VOCABULARY["geographic_axis"])
 
 
 def continuation_heading(text: str) -> bool:

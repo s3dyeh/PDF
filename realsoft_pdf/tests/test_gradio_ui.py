@@ -77,10 +77,7 @@ def test_gradio_finds_workspace_config_without_changing_other_parsers(
     assert runtime.config_path() is None
 
 
-@pytest.mark.parametrize("layout,vision", [(False, False), (True, False), (True, True)])
-def test_gradio_uses_fixed_reading_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: bool, vision: bool
-) -> None:
+def test_gradio_uses_automatic_reading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gr = pytest.importorskip("gradio")
     from realsoft_pdf import gradio_ui, runtime
 
@@ -90,13 +87,6 @@ def test_gradio_uses_fixed_reading_settings(
     config = tmp_path / "RealKnowledgeHub-FastAPI" / "config" / "pdf-parsers.json"
     config.parent.mkdir(parents=True)
     config.write_text('{"version":1}', encoding="utf8")
-    received = []
-
-    def resources(path: Path) -> dict:
-        received.append(path)
-        return {"layout_files": layout, "vision_files": vision, "installed": {"torch": True, "transformers": True}}
-
-    monkeypatch.setattr(gradio_ui, "diagnostics", resources)
     parser = Mock()
     parser.parse.return_value = ParseResult([Page(0, "", "extracted", [])], 1)
     factory = Mock(return_value=parser)
@@ -105,22 +95,15 @@ def test_gradio_uses_fixed_reading_settings(
     assert app.config["title"] == "S3dyeh PDF | قارئ المستندات"
     mast = next(c["props"]["value"] for c in app.config["components"] if c["props"].get("elem_id") == "mast")
     assert "S3dyeh <em>PDF</em>" in mast
-    assert received == [config]
     factory.assert_called_once_with(config=config)
-    ids = {c["props"].get("elem_id") for c in app.config["components"]}
-    assert ids.isdisjoint({"tier", "options"})
-    assert not any(c["type"] == "radio" for c in app.config["components"])
+    assert not any(c["props"].get("elem_id") == "tier" for c in app.config["components"])
     fn = next(dep for dep in app.fns.values() if dep.api_name == "extract")
     assert [c.elem_id for c in fn.inputs] == ["upload", "range", "auto"]
     for target, auto in [(fn.inputs[0], True), (next(c for c in fn.outputs if c.elem_id == "run"), False)]:
         result = list(fn.fn("book.pdf", "1،3", auto, gr.EventData(target, {})))[-1]
-        if not layout:
-            parser.parse.assert_not_called()
-            assert any("layout.onnx" in v for v in result.values() if isinstance(v, str))
-            continue
         assert result[fn.outputs[0]] is parser.parse.return_value
         kwargs = parser.parse.call_args.kwargs
-        assert kwargs["tier"] == "basic" and kwargs["layout_pages"] == "all"
+        assert kwargs["tier"] == "auto" and not kwargs.get("layout_pages")
         assert kwargs["ocr_mode"] == "auto" and kwargs["preserve_styles"] is True
         assert kwargs["split_long_pages"] is False and kwargs["page_range"] == "1,3"
         parser.parse.reset_mock()
@@ -159,6 +142,7 @@ def test_upload_replaces_old_result_and_allows_manual_mode(tmp_path: Path) -> No
     assert len(manual) == 1 and manual[0][state] is None
     automatic = list(fn.fn(str(path), "", True, trigger))
     assert automatic[0][state] is None
+    assert automatic[-1][state].usage["requested_tier"] == "auto"
     assert automatic[-1][state].pages[0].text == "التجارة الخارجية"
     invalid = list(fn.fn(str(path), "8", True, trigger))
     assert invalid[-1][state] is None

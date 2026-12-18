@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import math
 import re
@@ -12,26 +11,39 @@ from typing import Any
 import numpy as np
 import pymupdf
 
+from . import defaults
 from .book import normalize_for_search
 from .pdf import ParseResult
+from .resources import message
+
+_MAX_PAGE_SLICES = 200
+_TARGET_PAGE_ASPECT = 1.45
+_PREVIEW_WIDTH = 640
+_PREVIEW_HEIGHT = 32000
+_LIGHT_PIXEL_THRESHOLD = 232
+_BREAK_SEARCH_RADIUS = 0.14
+_BREAK_DISTANCE_PENALTY = 0.015
 
 
 def _cuts(page: pymupdf.Page) -> list[float]:
     w, h = page.rect.width, page.rect.height
     if h <= 3 * w or page.rotation:
         return [0, h]
-    count = min(200, round(h / (1.45 * w)))
-    zoom = min(1, 640 / w, 32000 / h)
+    count = min(_MAX_PAGE_SLICES, round(h / (_TARGET_PAGE_ASPECT * w)))
+    zoom = min(1, _PREVIEW_WIDTH / w, _PREVIEW_HEIGHT / h)
     sample = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csGRAY)
     ink = np.frombuffer(sample.samples, np.uint8).reshape(sample.height, sample.width)
-    cost = np.mean(ink < 232, axis=1)
+    cost = np.mean(ink < _LIGHT_PIXEL_THRESHOLD, axis=1)
     cost = np.convolve(cost, np.ones(3), mode="same")
     step = sample.height / count
     cuts = [0.0]
     for i in range(1, count):
         target = round(i * step)
-        radius = max(1, int(step * 0.14))
-        best = min(range(target - radius, target + radius), key=lambda y: cost[y] + abs(target - y) * 0.015 / radius)
+        radius = max(1, int(step * _BREAK_SEARCH_RADIUS))
+        best = min(
+            range(target - radius, target + radius),
+            key=lambda y: cost[y] + abs(target - y) * _BREAK_DISTANCE_PENALTY / radius,
+        )
         cuts.append(round(best / zoom, 2))
     return [*cuts, h]
 
@@ -45,14 +57,15 @@ def prepare_pages(source: Path, scratch: Path, split: bool) -> tuple[Path, tuple
                 buf = io.BytesIO()
                 im = ImageOps.exif_transpose(frame).convert("RGB")
                 im.save(buf, "PNG")
-                output.new_page(width=im.width * 0.75, height=im.height * 0.75).insert_image(
-                    output[-1].rect, stream=buf.getvalue()
-                )
+                output.new_page(
+                    width=im.width * defaults.PDF_POINTS_PER_INCH / defaults.DEFAULT_IMAGE_DPI,
+                    height=im.height * defaults.PDF_POINTS_PER_INCH / defaults.DEFAULT_IMAGE_DPI,
+                ).insert_image(output[-1].rect, stream=buf.getvalue())
             source = scratch / "frames.pdf"
             output.save(source)
     with pymupdf.open(source) as doc:
         if doc.needs_pass:
-            raise ValueError("Encrypted document")
+            raise ValueError(message("error.encrypted_document"))
         if not doc.is_pdf:
             source = scratch / "converted.pdf"
             source.write_bytes(doc.convert_to_pdf())
@@ -86,7 +99,7 @@ def _select(result: ParseResult, locator: str) -> tuple[int, int | None]:
     if match:
         doc, tier, n, i = match.groups()
         if doc and (doc != result.document_id or tier != result.tier):
-            raise ValueError("Citation belongs to another result")
+            raise ValueError(message("error.citation_belongs_to_another_result"))
         page = next((p for p in result.pages if p.page_idx + 1 == int(n)), None)
         if page and (not i or 1 <= int(i) <= len(page.blocks)):
             return int(n), int(i) if i else None
@@ -95,14 +108,14 @@ def _select(result: ParseResult, locator: str) -> tuple[int, int | None]:
             for i, block in enumerate(page.blocks, 1):
                 if block.locator == locator:
                     return page.page_idx + 1, i
-    raise ValueError("Location not available in this export")
+    raise ValueError(message("error.location_not_available_in_this_export"))
 
 
 def window(
     result: ParseResult, page: int | None, locator: str, query: str, context: int, offset: int, limit: int
 ) -> dict[str, Any]:
     if offset < 0 or limit < 1 or context < 0 or sum(bool(x) for x in (page is not None, locator, query)) > 1:
-        raise ValueError("Invalid selection or continuation")
+        raise ValueError(message("error.invalid_selection_or_continuation"))
     number, index = _select(result, locator or f"page:{page}") if locator or page is not None else (None, None)
     key = normalize_for_search(query)
     prefix = f"doc:{result.document_id}/tier:{result.tier}/" if result.document_id else ""
@@ -147,22 +160,25 @@ def crop(result: ParseResult, source: Path, locator: str, dpi: int) -> bytes:
 
     from .engine import _pdf_lock
 
-    if not 36 <= dpi <= 600:
-        raise ValueError("DPI outside 36..600")
-    with source.open("rb") as stream:
-        if result.document_id and hashlib.file_digest(stream, "sha256").hexdigest() != result.document_id:
-            raise ValueError("Source differs from the parsed file")
+    if not defaults.MIN_CROP_DPI <= dpi <= defaults.MAX_CROP_DPI:
+        raise ValueError(message("error.invalid_dpi", minimum=defaults.MIN_CROP_DPI, maximum=defaults.MAX_CROP_DPI))
+    result.verify_source(source)
     n, i = _select(result, locator)
     p = next(p for p in result.pages if p.page_idx + 1 == n)
     box = p.blocks[i - 1].bbox if i else (0, 0, p.width, p.height)
     if not box or not p.width or result.parse_mode == "native":
-        raise ValueError("Page has no source geometry")
+        raise ValueError(message("error.page_has_no_source_geometry"))
     with _pdf_lock, TemporaryDirectory() as tmp:
         path, _ = prepare_pages(source, Path(tmp), False)
         with pymupdf.open(path) as pdf:
             origin, y, _ = result.page_sources[n - 1] if result.page_sources else (n, 0, 0)
             page = pdf[origin - 1]
             clip = (pymupdf.Rect(box) + (0, y, 0, y)) & page.rect
-            if clip.is_empty or math.ceil(clip.width * dpi / 72) * math.ceil(clip.height * dpi / 72) > 40_000_000:
-                raise ValueError("Invalid or oversized crop")
+            if (
+                clip.is_empty
+                or math.ceil(clip.width * dpi / defaults.PDF_POINTS_PER_INCH)
+                * math.ceil(clip.height * dpi / defaults.PDF_POINTS_PER_INCH)
+                > defaults.MAX_CROP_PIXELS
+            ):
+                raise ValueError(message("error.invalid_or_oversized_crop"))
             return page.get_pixmap(clip=clip, dpi=dpi).tobytes("png")

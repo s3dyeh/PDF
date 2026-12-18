@@ -1,0 +1,31 @@
+{
+  "aliases": {
+    "count": "عدد|no|count|number",
+    "percent": "%|percent(?:age)?|بالمائة|بالمئة|نسبة مئوية",
+    "ton": "طن|(?:metric )?ton(?:ne)?s?",
+    "feddan": "فدان|feddans?",
+    "mm": "ملم|مليمتر|mm|millimet(?:er|re)s?",
+    "kg": "kg|كغ",
+    "km": "km|كم",
+    "MW": "mw|ميجاوات",
+    "MWh": "mwh|ميجاوات ساعة"
+  },
+  "scale_aliases": {
+    "1000": "[أا]لف|[آا]لاف|thousands?|\\(000\\)",
+    "1000000": "مليون|ملايين|millions?|mn",
+    "1000000000": "مليار|مليارات|billions?|bn"
+  },
+  "status_patterns": {
+    "provisional": "provisional|preliminary|مبدئي[ةه]?|اولي[ةه]?",
+    "revised": "revised|مراجع[ةه]?|معدل[ةه]?|منقح[ةه]?",
+    "updated": "updated|محدث[ةه]?"
+  },
+  "measure_scope": {
+    "القيمة": "value",
+    "value": "value",
+    "الوزن": "weight",
+    "weight": "weight",
+    "الكمية": "quantity",
+    "quantity": "quantity"
+  }
+}

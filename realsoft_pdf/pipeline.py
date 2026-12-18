@@ -14,7 +14,7 @@ from typing import Any
 
 import pymupdf
 
-from .extract import extract_pdf
+from .extract import _unit, extract_pdf
 from .runtime import config_path, load_pdf_runtime
 from .sideways import insert_sideways
 
@@ -26,6 +26,34 @@ _EXTRACTED_STATUSES = frozenset({"extracted", "ocr_extracted"})
 
 
 def extract_pdf_document(path: Path, max_pages: int | None = None, start_page: int = 1) -> dict[str, Any]:
+    """Expose visible QR values as located text units after OCR reconciliation."""
+    from .qr import read_codes
+
+    result = extract_with_recovery(path, max_pages, start_page)
+    if not result.get("ok") or not result.get("pageProcessing") or "units" not in result:
+        return result
+    units = list(result["units"])
+    with pymupdf.open(path) as pdf:
+        for plan in result["pageProcessing"]:
+            number = plan["page"]
+            page = pdf[number - 1]
+            for code in read_codes(page, plan):
+                # Native text units use unrotated crop coordinates.
+                bounds = pymupdf.Rect(code.bbox) * page.derotation_matrix
+                item = _unit(
+                    code.locator, code.locator, code.value, extraction_method="zxing-cpp", page=number, bounds=list(bounds)
+                )
+                # Skip the text reader's presentation-form folding for machine data.
+                item["textContent"] = code.value
+                item["locatorJson"].update(kind=code.kind, **code.payload())
+                units.append(item)
+    if len(units) > len(result["units"]):
+        result["units"] = sorted(units, key=lambda u: u["locatorJson"]["page"])
+    return result
+
+
+def extract_with_recovery(path: Path, max_pages: int | None = None, start_page: int = 1, *, retry_failed: bool = False) -> dict[str, Any]:
+    """Recover text only. The caller handles symbols once, after layout and OCR."""
     deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
     native = extract_pdf(path, max_pages=max_pages, start_page=start_page)
     unresolved = native.get("needsVlmPages")
@@ -37,12 +65,25 @@ def extract_pdf_document(path: Path, max_pages: int | None = None, start_page: i
     pending = [n for n in unresolved if plans.get(n, {}).get("route") not in {"blank", "mixed"}]
     if not pending:
         return native
-    recovered = _recover_local_pages(path, pending, deadline=deadline)
-    result = _combine_pdf_evidence(native, recovered) if recovered and recovered.get("ok") else native
-    details = {r["page"]: r for r in (recovered or {}).get("pageProcessing", [])}
-    for n in pending:
-        if n in plans:
+    result = native
+    batches = [pending]
+    while batches:
+        batch = batches.pop()
+        recovered = _recover_local_pages(path, batch, deadline=deadline)
+        if retry_failed and len(batch) > 1 and recovered and not recovered.get("ok"):
+            middle = len(batch) // 2
+            batches.extend([batch[middle:], batch[:middle]])
+            deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
+            continue
+        if recovered and recovered.get("ok"):
+            result = _combine_pdf_evidence(result, recovered)
+        details = {r["page"]: r for r in (recovered or {}).get("pageProcessing", [])}
+        for n in batch:
+            if n not in plans:
+                continue
             if n in details:
+                if "ocr_calls" in details[n]:
+                    plans[n]["ocr_calls"] = details[n]["ocr_calls"]
                 plans[n]["line_retries"] = details[n]["line_retries"]
                 plans[n]["issues"].extend(details[n]["issues"])
             if n not in result["needsVlmPages"]:
@@ -51,6 +92,8 @@ def extract_pdf_document(path: Path, max_pages: int | None = None, start_page: i
                 plans[n]["recovery"] = "unavailable"
             else:
                 plans[n]["recovery"] = recovered.get("error", "incomplete")
+        if batches:
+            deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
     return result
 
 

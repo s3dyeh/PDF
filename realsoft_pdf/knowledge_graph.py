@@ -9,8 +9,11 @@ from decimal import Decimal, localcontext
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
+from . import defaults
 from .book import search_key
 from .charts import chart_period
+from .relations import COMPONENT, DENOMINATOR, NUMERATOR, RATIO_OPERANDS
+from .resources import message
 from .statistical_checks import year
 
 if TYPE_CHECKING:
@@ -39,15 +42,15 @@ _SHARED = {
 }
 _FORWARD = {
     "previous_year": "previous_year",
-    "components": "has_component",
-    "numerator": "has_numerator",
-    "denominator": "has_denominator",
+    "components": COMPONENT,
+    "numerator": NUMERATOR,
+    "denominator": DENOMINATOR,
 }
 _REVERSE = {
     "next_year": "previous_year",
-    "totals": "has_component",
-    "as_numerator": "has_numerator",
-    "as_denominator": "has_denominator",
+    "totals": COMPONENT,
+    "as_numerator": NUMERATOR,
+    "as_denominator": DENOMINATOR,
 }
 
 
@@ -225,7 +228,10 @@ class _Builder:
                 self.dimension(fid, "has_status", "status", status, label=status)
                 for chunk in note["chunk_ids"]:
                     self.link(fid, "supported_by", chunk, passage_id=note["id"], marker=f["status_marker"])
-            if group := _series_key(f, labels[f["passage_id"]]):
+            row_labels = dict(labels[f["passage_id"]])
+            for label in f.get("row_labels", []):
+                row_labels.setdefault(label["column"], search_key(label["value"]))
+            if group := _series_key(f, sorted(row_labels.items())):
                 self.series[group].append(f)
 
     def periods(self) -> None:
@@ -242,7 +248,7 @@ class _Builder:
                 change = {}
                 if "normalized_value" in current and "normalized_value" in prior:
                     with localcontext() as ctx:
-                        ctx.prec = 100
+                        ctx.prec = defaults.DECIMAL_PRECISION
                         delta = Decimal(current["normalized_value"]) - Decimal(prior["normalized_value"])
                     change["normalized_change"] = format(delta, "f")
                 self.link(current["id"], "previous_year", prior["id"], **change)
@@ -261,7 +267,7 @@ class _Builder:
                 parts = [self.cells.get((src["table_id"], *pos)) for src in sources for pos in src["operands"]]
                 if not target or not parts or not all(parts):
                     continue
-                if rule == "female_share" and len(parts) != 2:
+                if rule == "female_share" and len(parts) != len(RATIO_OPERANDS):
                     continue
                 if any(f["id"] in self.period_labels for f in [target, *parts]):
                     continue
@@ -270,9 +276,7 @@ class _Builder:
                 if len({(f.get("unit_kind"), f.get("currency"), f.get("scale")) for f in amounts}) > 1:
                     continue
                 for offset, part in enumerate(parts):
-                    relation = (
-                        ("has_numerator", "has_denominator")[offset] if rule == "female_share" else "has_component"
-                    )
+                    relation = RATIO_OPERANDS[offset] if rule == "female_share" else COMPONENT
                     self.link(target["id"], relation, part["id"], rule=rule, status=check["status"], check_index=i)
 
     def dimensions(self) -> None:
@@ -391,11 +395,11 @@ def related_facts(
 ) -> list[Record]:
     """Traverse one direct link or a single shared dimension. Return full source facts."""
     if relation not in _SHARED and relation not in _FORWARD and relation not in _REVERSE:
-        raise ValueError(f"Unknown fact relation: {relation}")
+        raise ValueError(message("error.unknown_fact_relation_relation", relation=relation))
     if limit is not None and (type(limit) is not int or limit < 1):
-        raise ValueError("limit must be a positive integer")
+        raise ValueError(message("error.limit_must_be_a_positive_integer"))
     if rule is not None and (relation not in {"components", "totals"} or rule not in _SUMS):
-        raise ValueError("A total rule requires the components or totals relation")
+        raise ValueError(message("error.invalid_total_relation"))
     eligible = {p["id"] for p in doc.retrieval_passages()}
     facts = {f["id"]: f for f in doc.table_facts if "numeric_value" in f and f["passage_id"] in eligible}
     if fact_id not in facts:

@@ -7,9 +7,42 @@ Read Arabic and English PDFs locally, extract tables and page coordinates, rende
 From a source checkout, run `python -m pip install .`. To install a downloaded wheel, run the following commands in its directory.
 
 ```sh
-python -m pip install realsoft_pdf-1.4.0-py3-none-any.whl
+python -m pip install realsoft_pdf-1.4.1-py3-none-any.whl
 realsoft-pdf --version
 ```
+
+## Language and package resources
+
+Set `REALSOFT_PDF_LANGUAGE` to `ar` or `en` before importing the library or starting the reader. With no setting, the reader uses Arabic and command help and diagnostics use English. RAG labels follow the source text automatically. Bilingual evidence keeps both scripts regardless of the reader language.
+
+```powershell
+$env:REALSOFT_PDF_LANGUAGE = "en"
+realsoft-pdf --help
+```
+
+The package reads its UTF-8 resources with `importlib.resources` and caches them in the process. Edit the source resources, rebuild the distribution and restart the application to ship a change.
+
+| Resource | Purpose |
+| --- | --- |
+| `realsoft_pdf/resources/ar.json` and `en.json` | Matching keys for reader labels, RAG text, evidence labels, help and diagnostics. Keep named placeholders identical across languages. |
+| `realsoft_pdf/resources/recognition.json` | Parser vocabulary, patterns, headings, abbreviations and chart mappings |
+| `realsoft_pdf/resources/units.json` | Physical unit aliases, numeric scales and status recognition |
+| `realsoft_pdf/resources/glyphs.json` | Verified outline fingerprints for Arabic font recovery |
+| `realsoft_pdf/resources/prompts.json` | Instructions for the existing optional extraction and vision readers |
+| `realsoft_pdf/resources/viewer.html` | HTTP reader template |
+| `realsoft_pdf/defaults.py` | Shared limits, token budgets, precision and service defaults |
+| `realsoft_pdf/formats.py` | Supported inputs, reader formats and download extensions |
+| `realsoft_pdf/relations.py` | Calculation edge identifiers and the order of ratio operands |
+
+Keep machine-readable schema keys, format identifiers and status codes stable across languages. Change a detection threshold next to the algorithm that uses it. Run `python -m pytest realsoft_pdf/tests` before packaging. The resource tests check catalog parity, placeholders, referenced keys, unit labels, reader templates and arithmetic tolerances.
+
+The reader language controls presentation. Fallback chart labels used as extraction evidence retain their historical language, and monthly checks use the packaged month sequence independently of the operating system locale. The `{year}` placeholder in recognition patterns uses `year_pattern`. The amount splitter expands its currency placeholder from the shared monetary recognizer.
+
+Currency and nationality recognition runs offline. Babel supplies current tender codes, localized monetary names and dotted symbols from Unicode CLDR. Explicit ISO codes use uppercase. For bilingual abbreviations the reader also derives dotted initials and discards collisions. Source values, labels and coordinates stay available for review. Mixed codes, conflicting scales and unqualified currency nouns cannot establish a unique unit. Scaling describes powers of ten and never converts exchange rates.
+
+Demographic headers use countryinfo demonyms, CLDR territory names and language morphology. A document's origin never sets the nationality of its rows. The parser checks a population total only when the two groups are complementary. Unknown or ambiguous headers retain their original text and may have no nationality tag. Coverage depends on the language and installed data versions.
+
+Each status pattern also needs `evidence.status_<name>` in both catalogs. Run `python -m pytest realsoft_pdf/tests/test_release_review.py realsoft_pdf/tests/test_resources.py` to check these contracts.
 
 ## Read pages in physical order
 
@@ -110,7 +143,19 @@ To measure these two effects independently, run the following command from the r
 python -m tools.compare_rag_chunking evidence.json cases.json ./model/tokenizer.json results --shuffles 10
 ```
 
-The four Markdown files use the same evidence, tokenizer, budget and plain-text scoring. `comparison.json` includes passage counts, model token counts, per-question evidence ranks and shuffled-order trials. Cases with no evidence groups require manual review. Index only the desired Markdown variant.
+The comparison runs in memory and writes one indexable file, `document.rag.md`. Keep `comparison.json` outside the index. It includes passage counts, model token counts, per-question evidence ranks and shuffled-order trials. Cases with no evidence groups require manual review.
+
+For a before-and-after test against an existing file, use a fresh output directory and the same tokenizer, evidence and cases.
+
+```sh
+python -m tools.compare_rag_chunking evidence.json cases.json ./model/tokenizer.json results --previous old.rag.md --source report.pdf --shuffles 100
+```
+
+The optional `--source` checks the PDF digest against the evidence and reports a separate run without the filename. The CLI and Gradio use the source basename on terminology and parallel list citations when space permits. Python callers can pass `source_name="report.pdf"` to `rag_markdown`. Omit it for anonymous exports. No directory path is included.
+
+The scorer gives headings and body text the same weight. A case counts toward `guaranteed_top3` when every required evidence group is present for every ordering of the tied passages. A group can be missed if it has no match above the cutoff and enough tied passages lack it to fill the remaining slots. Seeded trials also report observed hit rates. This guarantee applies to this scorer, the supplied evidence checks and the exact chunk boundaries.
+
+Matrix views distinguish row subtotals from grand totals. Qualified siblings can share a comparison within the same period, measure, parent and unit. Where a single pair of varying series explains both a sum and a difference over at least three periods, an inferred formula panel can show the operands, published results and rounding discrepancy. These numerical observations do not establish the publisher's methodology.
 
 ### Table guides and multidimensional retrieval
 
@@ -128,7 +173,7 @@ To check retrieval, use `python tools/check_trade_questions.py report.rag.md --t
 
 ### Reviewing excluded cells
 
-The standard RAG file excludes quarantined values. For an audit copy, select **RAG MD مع ملحق القيم غير المتحقّق منها للمراجعة** in Gradio, request `format=rag_md_review` over HTTP, pass `include_review=True` to the Python Markdown exporter or use the CLI option below.
+The web viewers offer one RAG Markdown export, which excludes quarantined values. For an explicit audit outside the index, request `format=rag_md_review` over HTTP, pass `include_review=True` to the Python Markdown exporter or use the CLI option below.
 
 ```sh
 realsoft-pdf pre-ingest report.pdf audit.rag.md --include-review --separator="---CHUNK---"
@@ -170,9 +215,12 @@ for passage in evidence.retrieval_passages():
 
 ```sh
 realsoft-pdf pre-ingest book.pdf pre_ingestion.json
+realsoft-pdf pre-ingest book.pdf clean.pre_ingestion.json --compact
 realsoft-pdf pre-ingest book.pdf evidence --pages 2,4-6 --max-chunk-tokens 256
 realsoft-pdf convert existing-export evidence.json --format pre_ingestion
 ```
+
+For statistical retrieval use the clean JSON option in the reader, `evidence.retrieval_dict()` or `evidence.save("clean.pre_ingestion.json", detailed=False)`. This projection has `profile="retrieval"`. It contains released numerical facts, contextual passages, citations, comparisons and the graph links used for annual series and calculations. The RAG loader regenerates per-cell embedding text and builds its vectors separately. Keep the full JSON for review, raw cell matrices, figures, full graph traversal and rebuilding Markdown.
 
 Use a new file or empty directory. A `.json` target contains the entire evidence record, including table cells and figure metadata. Asset paths refer to the matching directory export. Use `evidence.to_dict()`, `evidence.to_json()` or `doc.render("pre_ingestion")` for in-memory access. The viewer, Gradio and local HTTP service also offer `pre_ingestion` as an output format.
 
@@ -281,6 +329,29 @@ Calculation edges preserve the arithmetic rule, status and zero-based `check_ind
 
 ### Statistical reports and table review
 
+#### Assigning printed values to cells
+
+Run `parse()` on the original PDF to use the geometry. A saved parse can retain an earlier assignment, but a matrix by itself cannot recover lost word positions.
+
+* In merged numeric rectangles, the reader minimizes the sum of squared distances from the printed word centers to cell centers, normalized by cell dimensions. It assigns every word once and permits at most one word per slot. A neighboring slot needs physical overlap near the divider. Each competing group is solved exactly by dynamic programming with a mask of occupied slots. A group larger than 14 words or 16 candidate slots, an infeasible assignment or a near tie leaves this repair unapplied. The result must still agree with the table text. Missing cells stay empty.
+* For weak ruled tables with labels on both edges, a shortest-path solver groups adjacent printed lines. It scores the vertical alignment of both labels with the numeric baseline and the cost of wrapping. It respects horizontal dividers, allows section headings and prevents duplicate measurements in a cell. It rejects incomplete paths and near ties. This fallback can run without a layout model when the native table contains a vertical stack of numbers.
+* The second solver stores approximate printed number bounds in `table.value_boxes` keyed by zero-based `"row:column"`. These boxes use visible PDF points from the upper left. They survive ZIP round trips. In evidence JSON, the corresponding table fields are `valueBoxes` and `assignment_method`. Only released numeric facts receive `value_bbox`, along with physical `row_labels`, `column_path` and applicable `section_labels`. The quality report counts these tables and their released measurements in `assigned_tables` and `assigned_numeric_cells`. These counters cover the ruled row fallback only. The original arithmetic checks and exclusions still apply.
+
+* The row solver penalizes a font change inside a wrapped label. For overlapping Latin words at the left edge, the numeric baseline can distinguish the current name from the previous line's continuation. Partial horizontal rules can identify a merged group label. Repeated categories under separate indicators retain their section labels.
+* Repeated fill boundaries can supply a grid when printed lines are absent. This fallback requires multiple years and a label for each row. A raised footnote prefix is separated only with a matching note and a reconciled total. The table retains `number_notes` and the fact retains `value_note`.
+* When male, female and combined percentage distributions each total 100 at the printed precision and pass the range checks, arithmetic checks run down those columns. For retrieval, include the indicator, group, row label and all relevant header levels to distinguish repeated measurements.
+* For a detached header, the reader assigns numeric words to header slots using the same minimum-cost solver. A vertical merge containing independently numbered names is split only when both sides and their printed row coordinates agree. Repeated bilingual section codes and their spanning descriptions supply context to every year of the same cycle. The original cells remain available for inspection.
+* Call `evidence.label_conflicts()` for a cross-table review of annual series. A finding reports a closed permutation of labels with the same periods, measure, unit, scale and distinctive numeric series. It includes both sets of fact IDs. Treat findings as review leads. The function never swaps values or suppresses printed observations.
+
+```python
+from realsoft_pdf import parse
+
+evidence = parse("yearbook.pdf").pre_ingest()
+for fact in evidence.table_facts:
+    if "value_bbox" in fact:
+        print(fact["citation"], fact["row_labels"], fact["column_path"], fact["value"], fact["value_bbox"])
+```
+
 Use `retrieval_passages.jsonl` or `evidence.retrieval_passages()` for a first indexing pass. These exclude passages marked `requires_review`. The full `passages.jsonl` and table matrices retain flagged material for review. A page can still have incomplete OCR or missing visual context. Check unresolved pages separately. The filtering applies to individual passages, not the whole page.
 
 When changing table reconstruction, parse the original PDF again. A saved export cannot restore missing word coordinates. The parser can combine a separated header, rows and total when their printed column edges and numerical word positions agree. Table counts refer to detected regions after merging. They can differ from the number of numbered tables in the book.
@@ -322,6 +393,55 @@ Each numeric fact retains its literal `value` and can include `numeric_value` as
 
 `table_review.json` lists the affected rows, local conflicts and cross-page `linked_checks` with the originating table ID and zero-based check index. The original matrix and calculation remain available. Check `tables_checked`, `arithmetic_checks` and `cells_checked` for coverage. The quality report counts partially released tables and rows, fully withheld tables and rows, and excluded nonempty cells.
 
+#### Where to start checking conflicting totals
+
+`pre_ingest()` computes a statistical review plan in `quality_report["statistical_review"]`. A cell shared by two failed checks can be inspected once. For example, if both the gender and nationality breakdowns disagree with the same grand total, the plan can point to that total first. It may still be correct. Inspect the operands and source page before drawing conclusions. All disputed cells remain withheld.
+
+```python
+from realsoft_pdf import parse, plan_statistical_review
+
+evidence = parse("book.pdf").pre_ingest()
+plan = evidence.quality_report["statistical_review"]
+print(plan["status"], plan["selected_cells"], plan["lower_bound"])
+for cell in plan["cells"]:
+    print(cell["page"], cell["locator"], cell["row"] + 1, cell["column"] + 1, cell["checks"])
+
+# Also works on the dictionary loaded from an earlier pre_ingestion.json
+plan = plan_statistical_review(evidence.to_dict(), max_nodes=20_000)
+```
+
+The binary set cover model minimizes the number of selected physical cells. Each `mismatch` requires at least one selected target or operand, including operands on earlier pages. The solver separates independent groups, builds a greedy cover and uses branch and bound with a lower bound from disjoint checks. Equal coverage favors printed targets, then source order. The default search visits at most 10,000 nodes per document. Groups with more than 256 connected mismatches keep their greedy cover. `optimal` means the minimum was proved. With `feasible`, all conflicts are covered and the minimum lies between `lower_bound` and `selected_cells`.
+
+Rows, columns and check indices start at zero in JSON. Each check reference points to the originating table's `checks` array. The directory export includes the plan in `quality_report.json`. Use `evidence.rag_markdown(include_review=True)` to see priority markers in the audit appendix. The regular retrieval export omits these markers and withheld values.
+
+#### Local table completeness checks
+
+Before selecting Terra targets, PDF parsing checks every extracted table, including previously unflagged matrices. Inspect `page.processing["table_completeness"][table.locator]` or the evidence table's `completeness` field. The check uses positioned PDF words, printed headers and recurring row and column positions. A scan with no usable text can trigger a review based on grid lines alone.
+
+* `recovered` records a local reconstruction, its source dimensions, label column and original bounds. The original text remains on the table. Regular row and column gaps, detached label strips and packed rows require agreement with printed evidence. All normal pre-ingestion review rules still apply.
+* `matched` indicates a matching grid. `numeric_coverage` and `contextual_numbers` compare token counts and values only. Shared year legends and detached percent signs can contribute to the latter. Neither proves the correct assignment of every value.
+* `conflict`, `missing_band`, `collapsed_rows`, `ruling_gap` and `review` retain the original matrix for review. `inconclusive` leaves prior checks in effect. Missing evidence never supplies new numbers.
+
+#### Optional page context for a failed table
+
+The parser runs locally by default. To review one flagged table, `realsoft_pdf.table_review.review_table` accepts two callbacks. The first sees a PNG of the entire page and a point inside the failed region. It identifies the header, first and last row, row count and table bounds. The second receives a separate image of the table and its proposed layout. A detected pair of year columns around a label strip is also checked against positioned PDF text, row by row, in physical column order.
+
+The source checkout includes `tools/terra_table_review.py`. For unresolved targets it sends the **whole selected page** and then its resolved crop to GPT-6.1 Terra. This is a separate, explicit operation for pages approved for external processing.
+
+```python
+import pymupdf
+from realsoft_pdf import parse
+from tools.terra_table_review import review_with_terra
+
+def inspect_failed_table(path, locator):
+    evidence = parse(path).pre_ingest()
+    target = evidence.visual_targets()[locator]
+    with pymupdf.open(path) as pdf:
+        return review_with_terra(pdf[target["page"] - 1], target)
+```
+
+Check `status` and `reason` before using a reading. `source_match="positioned_rows"` means the year headers, row labels and values match the positioned text. Other candidates require manual checks against the source. Confirm units, time periods and conflicting bilingual labels before use. All records retain `requires_review=True` and stay outside the index.
+
 #### Numbered groups and continued tables
 
 Run `pre_ingest()` with all pages of the table in physical order. The reader recognizes explicit row patterns such as `1 North`, `A) Area`, `1. Town` and their Arabic equivalents. It checks the grand total against the numbered groups once each. The check does not validate every child value. The original page tables stay separate. A child passage includes the parent labels and both passages and facts carry zero-based `ancestor_rows` within that page table.
@@ -330,14 +450,16 @@ An explicit `تابع`, `Contd.` or `Continued` heading can link consecutive par
 
 For each `hierarchical_column_total` or `continued_column_total`, read `target` and `operands` in the current table. Each entry in `prior_operands` identifies an earlier table by ID, page and its own zero-based cell coordinates. The original two-page flat fields `previous_table_id` and `previous_operands` remain available. A discrepancy leaves the printed number unchanged. Missing group amounts, incompatible continuation evidence and ambiguous row numbering are flagged for review.
 
-For automatic visual review, use `parse(path, tier="advanced", config=config)` with image analysis enabled. The library checks the selected pages together before sending flagged native tables and charts to the local reader. Already recognized vision-only tables are skipped. `on_vision_progress(done, total)` reports this separate stage.
+For configured Terra review, use `parse(path, tier="advanced", config=config)` with image analysis enabled. The library checks the selected pages together before sending flagged table and chart crops for review. `on_vision_progress(done, total)` reports this separate stage.
+
+Basic in `ocr_mode="auto"` reviews flagged table and chart crops on pages that still need OCR when Terra is enabled or a `vision` reader is supplied. The review appears in `vision_review` and stays out of searchable evidence until independently verified.
 
 Inspect `vision_review` on the corresponding table or figure. It includes the crop digest, task and outcome. Incomplete generations, errors, blank grids and mismatched chart categories stay visible in the audit. A model suggestion alone never releases a value. ZIP exports preserve the attempts so reopening or exporting evidence needs no model. Use the Python API below for a bounded manual selection of flagged tables or charts.
 
 ```python
-from realsoft_pdf import VisionReader
+from realsoft_pdf import TerraReader
 
-reader = VisionReader("models/vision", max_seconds=90)
+reader = TerraReader()
 pending = [t["locator"] for t in evidence.tables if t["requires_review"]]
 suggestions = evidence.vision_candidates(reader, locators=pending[:2], limit=2)
 ```
@@ -409,6 +531,19 @@ The standard export includes an offline Arabic reader at `book.html` and searcha
 
 ### Arabic text and search
 
+The public `normalize_digits(text)` helper converts decimal digits to ASCII in place order. It preserves the number of characters, leading zeros, punctuation and superscript note markers. Use it on identifiers as well as quantities.
+
+```python
+from realsoft_pdf import normalize_digits
+
+assert normalize_digits("٠١٢٣٤٥٦٧٨٩") == "0123456789"
+assert normalize_digits("ملف ۰۰۷/٢٠٢٣⁽¹⁾") == "ملف 007/2023⁽¹⁾"
+```
+
+Markdown, RAG Markdown and embedding text use ASCII digits and numeric punctuation, so `−١٬٢٣٤٫٥٠٪` becomes `-1,234.50%`. Conversion precedes delimiter escaping and final token counting. Queries, period filters and comparison baselines accept both spellings. The original PDF, source passage text, table cells, CSV and literal fact `value` remain available. When a table fact needs conversion, `ascii_value` holds its display spelling. Use `numeric_value` for arithmetic.
+
+Native PDF digit runs sometimes arrive in reverse order. The reader uses distinct glyph positions along the printed line to recover those runs. It leaves ambiguous overlaps alone. Plain strings and OCR text are never reversed by the digit converter. Reparse the original PDF to recover glyph order from a previous extraction.
+
 | Block field | Example | Use |
 | --- | --- | --- |
 | `original_text` | إجمالـي الصَّادرات السِّلعية | Audit native Arabic text before font and reading-order repairs. |
@@ -437,6 +572,20 @@ realsoft-pdf read report --locator page:32:table:0
 The reader keeps individual CSV files and adds joined exports for consecutive tables with aligned boundaries, matching column headings and a repeated title or continuation marker. Each joined row maps to the source page and one-based original row. A changed set of columns, for example a continuation with different years, remains separate. The parser checks positioned numbers against ruled columns. Dense rows can be recovered even when the PDF stores several values as one cell. Verify totals before using the output for analysis.
 
 `parse` also accepts raster images supported by the local renderer. It wraps them as temporary pages. OCR requires the same offline assets as scanned PDFs. A large selection runs in bounded batches and returns one in-memory document. Use page ranges if memory is limited.
+
+## QR codes
+
+`parse` decodes visible QR codes locally with ZXing-C++ during image analysis. This works for vector artwork and raster images, including scanned pages and rotated placements. The parser never opens a URL or executes the content. Small, damaged or low-contrast symbols may be unreadable. Disable the visual pass with `image_analysis=False` or `export --no-images`.
+
+```python
+from realsoft_pdf import parse
+
+doc = parse("book.pdf")
+for code in doc.qr_codes:
+    print(code.page_number, code.value, code.encoding, code.bbox)
+```
+
+Each placement has its own locator. `page.qr_codes` returns just that page's results. Text values keep their original digits. Leading and trailing line breaks are removed from the display value and retained in `original_text` when present. Binary values use Base64. The `qr_code` block survives ZIP export, and Markdown quotes the payload as data. Pre-ingestion includes a separate passage with `qr_code.value`, a source citation and a searchable chunk. In low-level `extract` results, look for `locatorJson.kind == "qr_code"` and read `textContent`. A QR code does not resolve an OCR review flag.
 
 ## Extract, repair and render
 
@@ -481,6 +630,48 @@ For missing Identity-H maps, the engine uses the embedded TrueType cmap, unambig
 
 ## Layout and local OCR
 
+### Per-file usage
+
+```python
+from realsoft_pdf import parse
+
+doc = parse("book.pdf")
+print(doc.usage)
+evidence = doc.pre_ingest()
+print(evidence.usage)  # Also in document.usage inside pre_ingestion.json
+```
+
+Each Auto page starts with native extraction at Flash. Escalation is per page.
+A document requested with `tier="auto"` keeps `auto` in its citations and cache
+key so a saved Basic result cannot silently satisfy an Auto request.
+Existing archives retain their original tier and remain readable.
+
+| Stage | When it runs |
+| --- | --- |
+| Flash | Inspect native content and geometry. Blank and straightforward text pages finish here. |
+| Basic | Use selective layout for complex reading order, tables or graphics. Apply OCR to damaged text, scans or uncovered image panels when needed. |
+| Standard | After cross-page checks, submit flagged tables and charts and unread formula crops to the configured visual reader. |
+| Advanced | When a supported visual result remains incomplete, rejected or conflicting, reuse the first layout pass, inspect four overlapping tiles and retry changed crops once. |
+
+`doc.usage["final_tiers"]` gives the number of pages stopping at each stage.
+For each selected page, `tier_path` and `tier_reasons` explain the decisions.
+`layout_calls` includes tile calls. `layout_unavailable` and `blocked_reason`
+explain resource limits. A missing optional model leaves the available evidence
+in place. Unreadable prose remains marked for OCR when the visual reader has
+no supported region. Table and chart suggestions stay under review. Configuring
+Terra enables external review for the selected document. Explicit tier and OCR
+settings are available to Python, CLI and API callers.
+
+The PDF reader, task status endpoint, CLI and Python output report actual work.
+JSON and ZIP include the counters under `extensions.realsoft_pdf.usage`.
+Only the live parse reports wall-clock `elapsed_ms` so repeat exports stay stable.
+
+- `details` reports each selected page, original source page, route, layout, OCR calls, line retries, VLM calls and issues. A split source page can produce several records.
+- `ocr.pages` identifies physical pages. `ocr.calls` counts detection, recognition and Tesseract attempts separately. An unavailable recovery worker does not count as successful OCR. See `unresolved_pages` and the recovery status.
+- `vlm` counts table, chart and formula requests and records token counts when the reader reports them.
+- `llm` counts relation-generation callbacks during `pre_ingest(generate=...)`. Plain JSON strings remain supported. A response with `output_text` and `usage.input_tokens` and `usage.output_tokens` also records token counts. Unknown counts after a call are null. With no calls they are zero.
+- `pre_ingestion` counts evidence records, chunks, numeric facts, sentences, triples and graph nodes and edges. Retrieval, embedding and answer generation occur outside this file report.
+
 ### Automatic page and region selection
 
 The default `ocr_mode="auto"` keeps usable native text, grids and chart evidence. It skips OCR on structurally empty pages. Full scans and scans with small native overlays use a bounded Tesseract pass when configured. If no new readable blocks survive, one alternate resolution is tried when the page size permits. OCR uses unrotated crop-relative coordinates on a temporary page and returns display coordinates through the normal block API. The source PDF remains unchanged.
@@ -502,9 +693,11 @@ print(quality["page_routes"], quality["ocr_issues"], quality["ocr_recovery"])
 
 `Page.processing` records the route, layout use and applicable counters, issues and worker outcome. `attempts` counts initial Tesseract and panel reads. `line_retries` counts ONNX re-reads. Saved results retain this metadata. Older exports load with an empty dictionary. The low-level extractor exposes `pageProcessing` separately from the original three-state coverage contract. A truly empty page can still have legacy status `needs_ocr` there. The Python parser marks it `blank`.
 
-The default `flash` tier uses embedded text, drawing geometry, visible raster placements and available local models. For layout detection, place PP-DocLayoutV2 `layout.onnx` and `layout.yml` in the same model directory. The model must return eight values per region including reading order. The `basic` tier requires these two files. Layout detection groups composite illustrations, extracts detected charts as crops, orders matched regions and identifies aligned cells within detected tables. Ambiguous grids can remain as text. Scans, complex maps and unusual typography can need manual review. These modes run locally on PDFs.
+The default is `auto`. Python, the CLI and the HTTP API also accept explicit `basic`, `flash`, `standard` and `advanced` options. Basic uses embedded text, drawing geometry, visible raster placements and configured layout detection. For layout detection, place PP-DocLayoutV2 `layout.onnx` and `layout.yml` in the same model directory. The model must return eight values per region including reading order. With no local model directory, basic can read native PDFs and records `layout=false` on the page. A configured directory must contain both files. Explicit layout page selections and both vision tiers require the layout model. Flash can run without layout files. Layout detection groups composite illustrations, extracts detected charts as crops, orders matched regions and identifies aligned cells within detected tables. Ambiguous grids can remain as text. Scans, complex maps and unusual typography can need manual review. These modes run locally on PDFs.
 
-The default detector, recognizer and vision model run on CPU. Run `realsoft-pdf doctor --config config.json` to see installed providers and model files. Under the local configuration object, set `"onnxProvider": "auto"` to prefer an available local accelerator or request an installed provider by name. The standard ONNX dependency typically offers CPU. Set `"visionDevice": "auto"` for PyTorch device selection or choose cpu, cuda or mps explicitly. A compatible runtime and hardware are required. Model files are external and are never downloaded at runtime. Put a compatible PP-OCR text detector in `models/detection.onnx`, the Arabic PP-OCRv5 recognizer in `models/recognition.onnx`, and its matching dictionary configuration in `models/recognition.yml`. Set the revision to identify your installed files.
+When layout detection is active, Basic and Flash can rebuild weak numeric grids from the PDF's own ruling lines and glyph positions. The pass follows the dominant text direction and uses recurring numeric columns and distinct header paths to decide whether to replace a fragment. It also checks embedded CFF contours for evidence of split Arabic letters on damaged pages. The pass skips forced OCR. It preserves the page status and stores displaced text in the replacement table's `original_text`. Check `page.processing` for `ruled_grids` and `restored_lines` when recovery was applied. Review flags and arithmetic checks still apply during pre-ingestion.
+
+The local detector and recognizer run on CPU by default. Run `realsoft-pdf doctor --config config.json` to see installed providers and model files. Under the local configuration object, set `"onnxProvider": "auto"` to prefer an available local accelerator or request an installed provider by name. Put a compatible PP-OCR text detector in `models/detection.onnx`, the Arabic PP-OCRv5 recognizer in `models/recognition.onnx`, and its matching dictionary configuration in `models/recognition.yml`. Set the revision to identify your installed files.
 
 ```json
 {
@@ -531,6 +724,10 @@ Always verify OCR of maps and small text. The library does not infer missing tab
 
 Native vector analysis works without a layout model. It uses word and drawing positions, printed ticks, curve endpoints and sector angles. It supports annual and fiscal-year charts, grouped and stacked bars, signed line plots, mixed chart types, two value axes and multiple pie charts on rotated pages. Raster-only graphics can require the optional visual model. Some charts have no usable scale, and partial results are possible.
 
+When a detected chart has a complete printed month or quarter axis, `parse()` can also match its numbers by position. The chart keeps the original crop along with the coordinates of each value and period label. Indicator cards expose `visual_facts` with their printed values, labels, years when present and PDF coordinates. A printed percentage is linked to the two comparison years when its magnitude agrees with the printed values at their published precision. Visitor totals keep their printed units and scale. Occupancy figures associate each percentage with its governorate and the printed reporting period. The crops and structured data survive export and reload. Ambiguous chart labels keep the chart in review.
+
+With image analysis enabled, a page marked `needs_ocr` keeps its source image. When the page combines several images or other visible content, the export adds a full-page `source_page` image for review.
+
 The `charts/index.json` file records chart locations, series, source table references and any discrepancies. CSV files contain printed labels or matching table values. A separate `-estimates.csv` records geometric estimates. Missing percentages remain blank in the printed data. Check `requires_review` and `method` before using a series. OCR and model candidates are not authoritative data.
 
 ```python
@@ -551,41 +748,27 @@ realsoft-pdf export yearbook.pdf yearbook --annotated --config config.json --lay
 
 Here the optional model runs on just three physical pages. Native text extraction, vector recognition and table analysis still cover the full book. Omit `--layout-pages` to run configured layout inference throughout.
 
-## Optional local vision
+## Terra visual review
 
-### DePlot experiment for unresolved charts
+Install `realsoft-pdf[terra]` and set `OPENAI_API_KEY` in the environment. Add `"terra": {"enabled": true}` to a PDF configuration used for documents approved for external processing. Auto, Standard and Advanced can then submit selected chart, table and formula crops to [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra). Basic can submit flagged table and chart crops from unresolved OCR pages. A configuration without `terra.enabled` keeps document processing local by default. The optional calls use the OpenAI Responses API with `store: false` and can incur API charges.
 
-`DePlotReader` reads an existing local [Google DePlot](https://huggingface.co/google/deplot) checkpoint. It converts chart images to candidate tables. It does not read ordinary document tables. Install the vision extras and supply a local directory with the safetensors weight, processor configuration and fast tokenizer. The default prompt font is bundled. Use the same local TrueType font across runs when comparing outputs. The reader never sends document images to the model host.
+```json
+{
+  "version": 1,
+  "local": {"modelDirectory": "models", "modelRevision": "arabic-v1"},
+  "terra": {"enabled": true}
+}
+```
 
 ```python
-from realsoft_pdf import DePlotReader, parse
+from pathlib import Path
+from realsoft_pdf import parse
 
-doc = parse("book2025.pdf", tier="flash")
-evidence = doc.pre_ingest()
-held = [f["locator"] for f in evidence.figures
-        if f["role"] == "chart" and f.get("requires_review")]
-reader = DePlotReader("models/deplot")
-reviews = evidence.vision_candidates(reader, locators=held, limit=len(held)) if held else []
+result = parse("book.pdf", tier="standard", config=Path("config.json"))
+print(result.vision_reviews)
 ```
 
-For the complete book benchmark, place the [pinned checkpoint](https://huggingface.co/google/deplot/tree/6e76d62430da16986be3426bae32301fb9115397) in `run/models/deplot`. Use a fresh run directory for a fresh extraction.
-
-```sh
-python -m tools.benchmark_chart_model book2025.pdf run --font path/to/local-font.ttf
-python -m tools.deplot_report run
-```
-
-The runner parses all 386 pages once with the local Flash configuration. It evaluates that same extraction with and without a separate DePlot review of eight chart crops. The optional `--infer-archive` step can precompute model readings. The default pass verifies crop hashes and regenerates changed inputs. Use `--compare-only` to reuse a saved parse and matching predictions without loading the model. It fails on missing or mismatched crops. The model is experimental and does not change the default reader or release policy.
-
-Open `run/report.html` locally to inspect individual pages, chart crops, predictions and question evidence. It embeds excerpts from the source PDF. Keep it with the other local benchmark artifacts.
-
-In `comparison.json`, inspect the full-book checks separately from the 72 diagnostic points in `tools/yearbook_chart_cases.json`. Nine are visible pie labels and 59 come from tables, including known conflicts between a table and its plot. Four airport totals are related calculations that depend on scope. Scores count only unambiguous labels and periods. The 1% and 5% bands describe relative deviations, never admission criteria. Missing or ambiguous readings stay in the denominator. A correct printed value can still contradict another source.
-
-`pages.json` describes every physical page, including unresolved pages, excluded evidence and available facts. Its numeric inventory checks presence of distinct standalone numbers of magnitude 10 or more in the middle 90% of page height per page. It is a diagnostic for missing tokens. The separate coordinate-based benchmark checks the association between a value and its source. Model raw outputs stay under `predictions`. Only use the filtered `retrieval_passages.jsonl` for subsequent retrieval tests.
-
-### Granite Docling
-
-Chart crops use a separate image processor with a 960-pixel long edge and splitting enabled. The reader keeps the existing 512-pixel setting for formulas and tables. This uses the installed checkpoint without changing its weights. The chart review checks categories, column names, source values and geometric tolerances. A successful generation stays a suggestion.
+The review screens categories, column names, source values and geometric tolerances. Table and chart readings remain review candidates. Downloaded archives retain the attempts, so reopening one needs no API access.
 
 For withheld vector charts, inspect `verification.point_audit` for supporting source cells, conflicts and missing labels. It uses nearby extracted tables only. Locations in point comparisons are zero-based, while the original chart source references use one-based rows. Derived SITC shares and sums of airport arrivals and departures are for review only. A plotted value with a conflicting scale remains withheld. For verified conversions, `source_divisor` maps the original table amounts to the plotted scale by division. The displayed evidence retains the original amounts and units.
 
@@ -593,27 +776,15 @@ To repeat the focused comparison, use the original yearbook reference folder, th
 
 ```sh
 python -m tools.compare_chart_tiers book2025.pdf reference verified-tiers chart-validation --extract-only --config config.json
-python -m tools.check_chart_vision verified-tiers/advanced/parsed.zip chart-validation/vision.jsonl --config config.json
+python -m tools.check_chart_vision verified-tiers/advanced/parsed.zip chart-validation/vision.jsonl
 python -m tools.compare_chart_tiers book2025.pdf reference verified-tiers chart-validation --compare-only
 ```
 
-Install the optional runtime with `python -m pip install ".[vision]"` from the source checkout. Place the processor, tokenizer, configuration and safetensors files from [IBM Granite Docling 258M](https://huggingface.co/ibm-granite/granite-docling-258M/tree/cfc93c2fafd4b19bc7ea2f4206d4579d0ab9de6a) in `models/vision`. These are optional local model assets, separate from the base wheel. The model runs with local files only and no custom remote code. An explicit request for the standard tier fails if required assets are unavailable.
-
-```python
-from pathlib import Path
-from realsoft_pdf import VisionReader, parse
-
-reader = VisionReader("models/vision", max_tokens=384, max_seconds=90)
-latex = reader.recognize(Path("formula.png").read_bytes(), "formula")
-result = parse("book.pdf", tier="standard", config=Path("config.json"), vision=reader)
-print([entry.text for entry in result.formulas])
-```
-
-Basic layout detection retains equation crops and native text. The standard tier also attempts local LaTeX recognition, chart-to-table conversion and missing table recovery in detected regions. Visual rows are candidates for review. The chart image is retained even if a generation is incomplete. Formula recognition can be disabled with `--no-formulas`. CPU inference can be slow. English labels and math are the visual model's strengths. Arabic reading order, text repair, OCR and native statistical tables use the base engine.
+Basic layout detection retains equation crops and native text. Terra attempts LaTeX transcription for unread formulas and structured readings for flagged tables and charts. Formula recognition can be disabled with `--no-formulas`. Arabic reading order, text repair, OCR and native statistical tables use the local engine.
 
 ## Documents and local processing
 
-Pass a path, bytes or a binary stream to `parse`. Specify `file_suffix="docx"` for anonymous Office bytes. The stream is read from its current position. PDF and supported raster bytes are detected automatically. Use `parse_many(paths)` to iterate over source and result pairs, including an exception for each failed input. Use the context manager `with DocumentParser(config=path) as parser:` and `parser.parse_batch(paths)` to reuse the layout and vision models. Calls using the PDF runtime are serialized within a process. Use separate processes for parallel document workers.
+Pass a path, bytes or a binary stream to `parse`. Specify `file_suffix="docx"` for anonymous Office bytes. The stream is read from its current position. PDF and supported raster bytes are detected automatically. Use `parse_many(paths)` to iterate over source and result pairs, including an exception for each failed input. Use the context manager `with DocumentParser(config=path) as parser:` and `parser.parse_batch(paths)` to reuse the local layout model. Calls using the PDF runtime are serialized within a process. Use separate processes for parallel document workers.
 
 | Source | Unit of reading | Notes |
 | --- | --- | --- |
@@ -669,7 +840,7 @@ realsoft-pdf convert export download.zip --format latex_zip
 realsoft-pdf read export --page 5 --source report.pdf --image page5.png
 realsoft-pdf scan books.sqlite input-folder
 realsoft-pdf search books.sqlite "المحافظات والولايات"
-realsoft-pdf read books.sqlite --locator "doc:FULL_HASH/tier:flash/page:5/block:1"
+realsoft-pdf read books.sqlite --locator "doc:FULL_HASH/tier:auto/page:5/block:1"
 ```
 
 The local index stores extracted content and image bundles in SQLite. Protect it like the originals. Pass `--force` to reparse after replacing local model assets. Use `--watch 30` to scan the top-level folder every 30 seconds until interrupted. Removing an input does not erase its index entry. `Library("books.sqlite").forget(ref)` removes that entry from the index.
@@ -685,7 +856,7 @@ Send raw bytes with `Content-Type: application/octet-stream`. Use `POST /parse?s
 
 Pass `preserve_styles=True` or `--preserve-styles` for an extra native PDF pass. It marks bold and italic text only when a matching span and its style are unambiguous. Structured data retains individual text runs and cell styles. HTML, EPUB and Word use this metadata. Markdown and plain text stay searchable. HTML and EPUB inputs also retain inline emphasis and links between text anchors in the same book. Links to omitted pages may no longer resolve in a partial export.
 
-Flash with automatic OCR selects layout inference per page and loads the layout model only on first use. A heuristic checks overlap, short runs, rotation, drawing complexity, scans, tables and math signals. Pass `layout_pages="all"` or `--layout-pages all` to request every nonblank page, or an explicit page range to restrict inference. Other tiers and explicit OCR modes use every nonblank page by default and support `layout_pages="auto"` for selective inference.
+With a layout model configured, Basic checks every nonblank page by default. Choose `tier="flash"` or `--tier flash` with automatic OCR to load the model only when a page needs it. Flash uses page geometry, tables, images, rotation and text quality to make this decision. Explicit OCR modes use all nonblank pages by default. Override the default with `layout_pages="auto"` for selective inference, `layout_pages="all"` for full coverage or a page range. The CLI accepts the same values via `--layout-pages`. Existing archives retain the extraction tier they were created with.
 
 The service retains the uploaded bytes with each job for page and block crops. Remove finished jobs to release the source and result. The Python client defaults to loopback. Only point it at a trusted service where sending the document is authorized. An explicit remote address requires HTTPS. The client does not follow redirects.
 
@@ -726,13 +897,10 @@ Gradio honors `--config` and an existing runtime configuration first.
 Otherwise it looks for `config/pdf-parsers.json` in the PDF checkout,
 then reads the sibling `../RealKnowledgeHub-FastAPI/config/pdf-parsers.json`
 when present in this workspace. Model paths resolve relative to the selected
-file. This discovery applies only to Gradio. Both automatic uploads and
-manual extraction use Basic layout analysis on every selected nonblank PDF
-or image page, automatic text reading and preservation of bold and italic
-styles. Long pages stay intact. Install `layout.onnx` and `layout.yml` in
-the configured model directory. The Gradio `extract` event takes the file,
-page range and automatic upload flag. The Python, CLI and HTTP parser
-options remain configurable.
+file. This discovery applies only to Gradio. Both readers choose automatic processing.
+Gradio preserves bold and italic styles and keeps long pages intact. Its
+`extract` queue takes three inputs in order, the file, page range and
+extract-on-upload flag. Remove the former fourth tier argument from callers.
 
 Use `--book book.zip` to offer
 instant access to a trusted saved result. The book is available to any

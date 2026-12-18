@@ -10,12 +10,12 @@ from unittest.mock import Mock
 import pymupdf
 import pytest
 
-from realsoft_pdf import Block, Page, ParseResult, Table, VisionReader, parse
+from realsoft_pdf import Block, Page, ParseResult, Table, parse
 from realsoft_pdf.__main__ import main
 from realsoft_pdf.engine import _page_result
 from realsoft_pdf.layout import Region
 from realsoft_pdf.rtl import _rtl_word
-from realsoft_pdf.vision import _cells, _unpack
+from realsoft_pdf.vision import _cells, _latex
 
 
 def _part(n: int) -> Page:
@@ -86,12 +86,10 @@ def test_equation_native_and_ranges_across_batches(tmp_path: Path) -> None:
 
 
 def test_visual_region_recognition_and_incomplete_output(tmp_path: Path) -> None:
-    assert _unpack("<formula><loc_0>x^{2}</formula>", "formula") == "x^{2}"
-    assert not _unpack("<formula>bad{</formula>", "formula")
-    assert not _unpack("<formula>truncated", "formula")
+    assert _latex("x^{2}") == "x^{2}"
+    assert not _latex("bad{")
+    assert not _latex([["not a formula"]])
     assert not _cells("<fcel>A<nl><fcel>B<fcel>C")
-    with pytest.raises(ValueError, match="model.safetensors"):
-        VisionReader(tmp_path)
     vision = Mock()
     vision.recognize.side_effect = [
         "<fcel>Year<fcel>Value<nl><fcel>2025<fcel>8<nl>",
@@ -110,7 +108,7 @@ def test_visual_region_recognition_and_incomplete_output(tmp_path: Path) -> None
     assert res.formulas[0].text == "a+b"
     assert res.tables[0].requires_review and res.tables[0].cells[-1] == ["2025", "8"]
     assert res.images[0].role == "chart"
-    assert _cells(_unpack("<otsl><fcel>Year<fcel>Value<nl><fcel>2022<fcel>3<nl></otsl>", "chart"))[-1] == ["2022", "3"]
+    assert _cells([["Year", "Value"], ["2022", "3"]])[-1] == ["2022", "3"]
     tmp_path = tmp_path / "book"
     res.save(tmp_path)
     assert (tmp_path / "images" / res.formulas[0].filename).is_file()

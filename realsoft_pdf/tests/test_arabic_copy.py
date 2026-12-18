@@ -102,7 +102,7 @@ def test_local_parse_repairs_arabic_without_changing_source(tmp_path: Path, monk
     source = tmp_path / "arabic.pdf"
     fixture_pdf(source)
     original = source.read_bytes()
-    parsed = realsoft_pdf.parse(source, tier="flash", ocr_mode="txt", image_analysis=False)
+    parsed = realsoft_pdf.parse(source, tier="basic", ocr_mode="txt", image_analysis=False)
     assert "المحافظات والولايات" in parsed.markdown()
     restored = realsoft_pdf.ParseResult.from_json(parsed.to_json())
     (block,) = restored.search("المحافظات والولايات")

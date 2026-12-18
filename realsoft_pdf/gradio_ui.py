@@ -12,49 +12,50 @@ from pathlib import Path
 from threading import Event
 from typing import Any, Iterator
 
-from . import DocumentParser, ParseResult, __version__
+from . import DocumentParser, ParseResult, __version__, defaults
 from .book import ParallelText, layout_items, normalize_for_search
-from .documents import FORMATS
-from .library import INPUTS
+from .formats import INPUTS, RAG_FORMATS, READER_FORMATS, download_extension
 from .pdf import Formula, Image, Table
 from .rag_markdown import SEPARATOR
+from .resources import UI_LANGUAGE, catalog, message, ui
 from .rtl import bidi_html
-from .runtime import config_path, diagnostics
+from .runtime import config_path
+from .usage import summary as usage_summary
 
-_FORMATS = {
-    "zip": "النتيجة الكاملة · ZIP",
-    "html": "كتاب مستقل · HTML",
-    "docx": "Word · DOCX",
-    "epub": "كتاب إلكتروني · EPUB",
-    "markdown": "Markdown",
-    "rag_md": "Markdown تفصيلي للبحث · RAG MD",
-    "rag_md_review": "RAG MD مع ملحق القيم غير المتحقّق منها للمراجعة",
-    "pre_ingestion": "أدلة قبل الإدخال · JSON",
-    "structured_content": "بيانات منظّمة · JSON",
-    "pdf": "PDF معاد التنسيق",
-    "latex_zip": "LaTeX · ZIP",
-}
+_SESSION_LIFETIME_SECONDS = 3600
+_UPLOAD_HEIGHT = 142
+_QUERY_MIN_WIDTH = 80
+_FIND_MIN_WIDTH = 66
+_NAVIGATION_MIN_WIDTH = 72
+_PAGE_MIN_WIDTH = 85
+_SOURCE_LINES = 20
+_MAX_SOURCE_LINES = 35
+
+_FORMATS = {key: ui("format." + key) for key in READER_FORMATS}
 _CSS = Path(__file__).with_suffix(".css").read_text(encoding="utf-8")
-_WAITING = """<div class="viewer-head"><h2 class="panel-title">معاينة المستند</h2><small>بانتظار ملف</small></div>"""
-_EMPTY = """<div class="intro">
-<div class="illustration" aria-hidden="true"><span class="sheet back"></span>
-<span class="sheet"><i></i><i></i><i></i><i></i></span><span class="plot"><i></i><i></i><i></i><i></i></span></div>
-<h2>ابدأ برفع مستند</h2>
-<p>ستظهر الصفحات هنا لتتصفّح النصوص والجداول والرسوم وتبحث في محتواها.</p></div>"""
+_WAITING = f'<div class="viewer-head"><h2 class="panel-title">{ui("ui.document_preview")}</h2><small>{ui("ui.waiting_for_a_file")}</small></div>'
+_EMPTY = f'<div class="intro">\n<div class="illustration" aria-hidden="true"><span class="sheet back"></span>\n<span class="sheet"><i></i><i></i><i></i><i></i></span><span class="plot"><i></i><i></i><i></i><i></i></span></div>\n<h2>{ui("ui.upload_a_document_to_begin")}</h2>\n<p>{ui("ui.preview_hint")}.</p></div>'
 
 
 def _summary(doc: ParseResult, name: str) -> str:
     counts = [
-        (len(doc.pages), "صفحة"),
-        (len(doc.tables), "جدول"),
-        (sum(im.role not in {"chart", "map"} for im in doc.images), "صورة"),
-        (len(doc.charts), "رسم بياني"),
-        (sum(im.role == "map" for im in doc.images), "خريطة"),
+        (len(doc.pages), ui("ui.page")),
+        (len(doc.tables), ui("ui.table")),
+        (sum(im.role not in {"chart", "map"} for im in doc.images), ui("ui.image")),
+        (len(doc.charts), ui("ui.chart")),
+        (sum(im.role == "map" for im in doc.images), ui("ui.map")),
     ]
+    metrics = ""
+    if doc.usage:
+        import json
+
+        payload = escape(json.dumps(doc.usage, ensure_ascii=False, indent=2))
+        overview = escape(usage_summary(doc.usage, UI_LANGUAGE))
+        metrics = f'<details><summary>{overview}</summary><pre dir="ltr">{payload}</pre></details>'
     stats = "".join(f"<span><b>{n}</b>{label}</span>" for n, label in counts if n)
     return (
         f'<div class="viewer-head" id="summary"><strong dir="auto">{escape(name)}</strong>'
-        f'<div class="counts">{stats}</div></div>'
+        f'<div class="counts">{stats}</div></div>{metrics}'
     )
 
 
@@ -62,7 +63,7 @@ def _visual_grid(title: str, rows: list[list[str]]) -> str:
     lines = []
     for heading in rows[0]:
         # The enclosing disclosure already labels the entire series as estimates.
-        label = heading.removesuffix(" (تقديري / estimate)")
+        label = heading.removesuffix(f" ({catalog('ar')['evidence.estimate_bilingual']})")
         parts = "".join(f'<bdi dir="auto">{escape(part)}</bdi>' for part in label.split(" / "))
         lines.append(f'<th scope="col">{parts}</th>')
     lines = ["<thead><tr>" + "".join(lines) + "</tr></thead>"]
@@ -73,14 +74,14 @@ def _visual_grid(title: str, rows: list[list[str]]) -> str:
 
 def _preview(doc: ParseResult, number: str) -> tuple[str, str]:
     page = next(p for p in doc.pages if str(p.page_idx + 1) == number)
-    label = f"صفحة {number} من {doc.total_pages}"
+    label = ui("ui.page_of", number=number, count=doc.total_pages)
     if page.printed_page and page.printed_page != int(number):
-        label += f" · الرقم المطبوع {page.printed_page}"
+        label += f" · {ui('ui.printed_page')} {page.printed_page}"
     parts = [f'<div class="paper" dir="rtl"><div class="meta">{label}</div>']
     if page.status == "needs_ocr":
-        parts.append('<p class="notice">تحتاج الصفحة إلى قراءة بصرية.</p>')
+        parts.append(f'<p class="notice">{ui("ui.this_page_needs_ocr")}.</p>')
     elif page.status == "blank":
-        parts.append("<p>هذه الصفحة فارغة.</p>")
+        parts.append(f"<p>{ui('ui.this_page_is_blank')}.</p>")
     for b in layout_items(page):
         if isinstance(b, ParallelText):
             parts.append(b.html())
@@ -89,21 +90,23 @@ def _preview(doc: ParseResult, number: str) -> tuple[str, str]:
         elif isinstance(b, (Image, Formula)) and b.data:
             mime = "jpeg" if b.data.startswith(b"\xff\xd8") else "png"
             data = base64.b64encode(b.data).decode("ascii")
-            parts.append(f'<figure><img alt="صورة الصفحة" src="data:image/{mime};base64,{data}"></figure>')
+            parts.append(f'<figure><img alt="{ui("ui.page_image")}" src="data:image/{mime};base64,{data}"></figure>')
             if isinstance(b, Image) and b.requires_review:
-                parts.append('<p class="notice">راجع أرقام هذا الرسم مع الصورة الأصلية.</p>')
+                parts.append(f'<p class="notice">{ui("ui.check_this_chart_against_the_source")}.</p>')
             if isinstance(b, Image) and b.visual_rows:
-                parts.append(_visual_grid("عرض البيانات المستخرجة", b.visual_rows))
+                parts.append(_visual_grid(ui("ui.show_extracted_data"), b.visual_rows))
             if isinstance(b, Image) and (estimates := b.estimated_rows):
-                parts.append(_visual_grid("عرض القيم التقديرية من الرسم", estimates))
+                parts.append(_visual_grid(ui("ui.show_chart_estimates"), estimates))
             if b.text:
                 parts.append(
-                    '<details><summary>النص المستخرج</summary><p dir="auto">' + bidi_html(b.text) + "</p></details>"
+                    f'<details><summary>{ui("ui.extracted_text")}</summary><p dir="auto">'
+                    + bidi_html(b.text)
+                    + "</p></details>"
                 )
         else:
             tag = "h3" if b.role in {"doc_title", "paragraph_title"} else "p"
             parts.append(f'<{tag} dir="auto">{b.inline_html()}</{tag}>')
-    parts.append(f'<div class="page-end">نهاية الصفحة {number}</div></div>')
+    parts.append(f'<div class="page-end">{ui("ui.page_end")} {number}</div></div>')
     return "".join(parts), page.markdown()
 
 
@@ -115,20 +118,15 @@ def _matches(doc: ParseResult, query: str) -> list[str]:
 def _export(
     doc: ParseResult, fmt: str, folder: Path, separator: str = SEPARATOR, detailed: bool = True, title: str = ""
 ) -> str:
-    if fmt not in _FORMATS:
-        raise ValueError("Unsupported format")
-    options = {"separator": separator, "detailed": detailed, "title": title} if fmt in {"rag_md", "rag_md_review"} else {}
+    if fmt not in _FORMATS and fmt != "rag_md_review":
+        raise ValueError(message("error.unsupported_format"))
+    options = {}
+    if fmt in RAG_FORMATS:
+        options = {"separator": separator, "detailed": detailed, "source_name": title}
     data = doc.render(fmt, **options)
     if not isinstance(data, (bytes, str)):
         data = json.dumps(data, ensure_ascii=False, indent=2)
-    ext = {
-        "markdown": "md",
-        "rag_md": "rag.md",
-        "rag_md_review": "rag.review.md",
-        "structured_content": "json",
-        "pre_ingestion": "pre_ingestion.json",
-        "latex_zip": "tex.zip",
-    }.get(fmt, fmt)
+    ext = download_extension(fmt)
     target = folder / ("s3dyeh-pdf." + ext)
     target.write_bytes(data.encode() if isinstance(data, str) else data)
     return str(target)
@@ -156,24 +154,23 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
     try:
         import gradio as gr
     except ImportError as exc:
-        raise RuntimeError("Install realsoft-pdf[gradio] to run the workbench") from exc
+        raise RuntimeError(message("error.gradio_dependency")) from exc
     books = book if isinstance(book, list) else [book] if book else []
     if any(not path.is_file() for path in books):
-        raise ValueError("Missing saved book")
+        raise ValueError(message("error.missing_saved_book"))
     config = _gradio_config(config)
-    resources = diagnostics(config)
     parser = DocumentParser(config=config)
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="realsoft-gradio")
 
     @lru_cache(maxsize=1)
     def cached(index: int) -> ParseResult:
         if not 0 <= index < len(books):
-            raise gr.Error("لا يوجد كتاب محفوظ.")
+            raise gr.Error(f"{ui('ui.no_saved_book')}.")
         return ParseResult.from_zip(books[index].read_bytes())
 
     def show(doc: ParseResult, name: str) -> tuple:
         if not doc.pages:
-            raise gr.Error("لم يتم العثور على صفحات.")
+            raise gr.Error(f"{ui('ui.no_pages_found')}.")
         numbers = _matches(doc, "")
         preview, raw = _preview(doc, numbers[0])
         summary = _summary(doc, name)
@@ -199,6 +196,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
     def empty(message: str = "", busy: bool = False) -> dict:
         return {
             **controls(busy, False),
+            title: "",
             state: None,
             choices: [],
             number: gr.Dropdown(choices=[], value=None, interactive=False),
@@ -215,20 +213,25 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         values = dict(zip(targets, show(doc, name), strict=True))
         return {
             **controls(False, True),
+            title: name,
             **values,
             query: gr.update(value="", interactive=True),
             status: "",
             active: None,
         }
 
-    def extract(path: str | None, pages: str, automatic: bool, evt: gr.EventData) -> Iterator[dict]:
+    def extract(
+        path: str | None, pages: str, automatic: bool, evt: gr.EventData
+    ) -> Iterator[dict]:
         if not path:
-            yield empty('<div class="status error">اختر ملفًا أولًا.</div>')
+            yield empty(f'<div class="status error">{ui("ui.choose_a_file_first")}.</div>')
             return
         source = Path(path)
         name = escape(source.name)
         if evt.target is upload and not automatic:
-            yield empty(f'<div class="status">تم رفع <bdi>{name}</bdi> · اضغط على استخراج المحتوى للبدء.</div>')
+            yield empty(
+                f'<div class="status">{ui("ui.uploaded")} <bdi>{name}</bdi> · {ui("ui.select_extract_content_to_begin")}.</div>'
+            )
             return
         stop = Event()
         counts = (0, 0)
@@ -242,20 +245,19 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         def process() -> ParseResult:
             if stop.is_set():
                 raise CancelledError()
-            if source.suffix.lower().lstrip(".") not in FORMATS and not resources["layout_files"]:
-                raise ValueError("يتطلب تحليل التخطيط توفر الملفين layout.onnx وlayout.yml في مجلد النماذج.")
             return parser.parse(
                 source,
                 page_range=pages.strip().replace("،", ","),
-                tier="basic",
-                layout_pages="all",
+                tier=defaults.DEFAULT_TIER,
                 ocr_mode="auto",
                 split_long_pages=False,
                 preserve_styles=True,
                 on_progress=update,
             )
 
-        initial = empty(f'<div class="status">تم رفع <bdi>{name}</bdi> · جارٍ التحضير…</div>', busy=True)
+        initial = empty(
+            f'<div class="status">{ui("ui.uploaded")} <bdi>{name}</bdi> · {ui("ui.preparing")}…</div>', busy=True
+        )
         initial[active] = stop
         yield initial
         start = time.monotonic()
@@ -266,23 +268,25 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                     task.cancel()
                     raise CancelledError()
                 done, total = counts
-                label = "بانتظار انتهاء الطلب السابق" if not task.running() else "جارٍ فتح المستند"
+                label = ui("ui.waiting_for_the_previous_request") if not task.running() else ui("ui.opening_document")
                 if total:
-                    label = f"تمت معالجة {done} من {total} صفحة" if done < total else "جارٍ تجهيز النتيجة"
+                    label = ui("ui.progress", current=done, count=total) if done < total else ui("ui.preparing_result")
                 elapsed = int(time.monotonic() - start)
                 bar = f'value="{done}" max="{total}"' if total else ""
                 yield {
-                    status: f'<div class="status" role="status"><bdi>{name}</bdi> · {label} · {elapsed} ث<progress {bar}></progress></div>'
+                    status: f'<div class="status" role="status"><bdi>{name}</bdi> · {label} · {elapsed} {ui("ui.seconds_short")}<progress {bar}></progress></div>'
                 }
-                stop.wait(0.8)
+                stop.wait(defaults.UI_PROGRESS_SECONDS)
             doc = task.result()
             if stop.is_set():
                 raise CancelledError()
             yield ready(doc, source.name)
         except CancelledError:
-            yield empty('<div class="status">تم إلغاء الطلب. يمكنك إعادة الاستخراج.</div>')
+            yield empty(f'<div class="status">{ui("ui.request_cancelled_you_can_run_extraction")}.</div>')
         except Exception as exc:
-            yield empty(f'<div class="status error" role="alert">تعذّرت قراءة الملف. {escape(str(exc))}</div>')
+            yield empty(
+                f'<div class="status error" role="alert">{ui("ui.could_not_read_file")}. {escape(str(exc))}</div>'
+            )
         finally:
             stop.set()
             task.cancel()
@@ -295,16 +299,16 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         try:
             return ready(cached(index), books[index].stem)
         except Exception as exc:
-            raise gr.Error(f"تعذر فتح النسخة المحفوظة. {exc}") from exc
+            raise gr.Error(f"{ui('ui.could_not_open_saved_copy')}. {exc}") from exc
 
     def search(doc: ParseResult | None, query: str) -> tuple:
         if doc is None:
-            raise gr.Error("افتح مستندًا أولًا.")
+            raise gr.Error(f"{ui('ui.open_a_document_first')}.")
         numbers = _matches(doc, query)
         if not numbers:
             return (
                 gr.Dropdown(choices=[], value=None),
-                '<div class="intro">لا توجد نتائج. امسح العبارة وابحث مجددًا لعرض كل الصفحات.</div>',
+                f'<div class="intro">{ui("ui.no_results_clear_the_search_to")}.</div>',
                 "",
                 [],
             )
@@ -312,7 +316,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
 
     def navigate(doc: ParseResult | None, number: str, choices: list[str], delta: int) -> tuple:
         if not doc or not choices or number not in choices:
-            raise gr.Error("اختر صفحة من نتائج المستند.")
+            raise gr.Error(f"{ui('ui.select_a_page_from_the_results')}.")
         current = choices[max(0, min(len(choices) - 1, choices.index(number) + delta))]
         return current, *_preview(doc, current)
 
@@ -320,80 +324,95 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         doc: ParseResult | None, fmt: str, separator: str = SEPARATOR, detailed: bool = False, title: str = ""
     ) -> str:
         if doc is None:
-            raise gr.Error("افتح مستندًا أولًا.")
+            raise gr.Error(f"{ui('ui.open_a_document_first')}.")
         try:
             folder = Path(tempfile.mkdtemp(prefix="realsoft-", dir=app.GRADIO_CACHE))
             return _export(doc, fmt, folder, separator, detailed, title)
         except Exception as exc:
-            raise gr.Error(f"تعذّر التصدير. {exc}") from exc
+            raise gr.Error(f"{ui('ui.export_failed')}. {exc}") from exc
 
     with gr.Blocks(
-        title="S3dyeh PDF | قارئ المستندات", fill_width=True, analytics_enabled=False, delete_cache=(3600, 86400)
+        title=ui("ui.reader_title"),
+        fill_width=True,
+        analytics_enabled=False,
+        delete_cache=(defaults.UI_CACHE_CLEANUP_SECONDS, defaults.UI_CACHE_RETENTION_SECONDS),
     ) as app:
-        state = gr.State(None, time_to_live=3600)
+        state = gr.State(None, time_to_live=_SESSION_LIFETIME_SECONDS)
         choices = gr.State([])
         active = gr.State(None)
         gr.HTML(
-            f"""<header id="topbar" lang="ar">
+            f"""<header id="topbar" lang="{UI_LANGUAGE}">
             <div id="brand" dir="ltr"><span class="mark" aria-hidden="true"></span>
             <span>S3dyeh <em>PDF</em></span></div>
-            <h1>قارئ المستندات</h1>
-            <span class="local">{"المعالجة على الخادم" if hosted else "المعالجة على جهازك"}</span>
+            <h1>{ui("ui.document_reader")}</h1>
+            <span class="local">{ui("ui.server_processing") if hosted else ui("ui.local_processing")}</span>
             <span class="version" dir="ltr">v{escape(__version__)}</span></header>""",
             elem_id="mast",
         )
         with gr.Row(elem_id="workspace"):
             with gr.Column(elem_id="sidebar", min_width=0):
                 with gr.Column(elem_id="setup", min_width=0):
-                    gr.HTML('<h2 class="panel-title">إعداد المستند</h2>')
+                    gr.HTML(f'<h2 class="panel-title">{ui("ui.document_setup")}</h2>')
                     upload = gr.File(
-                        label="رفع المستند",
+                        label=ui("ui.upload_document"),
                         show_label=False,
-                        height=142,
+                        height=_UPLOAD_HEIGHT,
                         file_types=["." + s for s in sorted(INPUTS)],
                         type="filepath",
                         elem_id="upload",
                     )
-                    auto = gr.Checkbox(label="استخراج تلقائي عند الرفع", value=True, elem_id="auto")
+                    auto = gr.Checkbox(label=ui("ui.extract_on_upload"), value=True, elem_id="auto")
                     pages = gr.Textbox(
-                        label="نطاق الصفحات",
-                        placeholder="1, 3-5, 193",
-                        info="اتركه فارغًا لاستخراج جميع الصفحات.",
+                        label=ui("ui.page_range"),
+                        placeholder=ui("ui.page_range_example"),
+                        info=f"{ui('ui.leave_empty_to_extract_all_pages')}.",
                         elem_id="range",
                     )
-                    run = gr.Button("استخراج المحتوى", variant="primary", elem_id="run")
-                    cancel = gr.Button("إلغاء الاستخراج", visible=False, elem_id="cancel")
+                    run = gr.Button(ui("ui.extract_content"), variant="primary", elem_id="run")
+                    cancel = gr.Button(ui("ui.cancel_extraction"), visible=False, elem_id="cancel")
                     selector = (
                         gr.Dropdown(
-                            [(p.stem, i) for i, p in enumerate(books)], value=0, label="الكتب المحفوظة", elem_id="books"
+                            [(p.stem, i) for i, p in enumerate(books)],
+                            value=0,
+                            label=ui("ui.saved_books"),
+                            elem_id="books",
                         )
                         if len(books) > 1
                         else None
                     )
                     demo = (
                         gr.Button(
-                            "فتح الكتاب المحفوظ" + (" · " + books[0].stem if len(books) == 1 else ""), elem_id="saved"
+                            ui("ui.open_saved_book") + (" · " + books[0].stem if len(books) == 1 else ""),
+                            elem_id="saved",
                         )
                         if books
                         else None
                     )
                 with gr.Column(elem_id="exports", min_width=0):
-                    gr.HTML('<h2 class="panel-title">تصدير النتيجة</h2>')
+                    gr.HTML(f'<h2 class="panel-title">{ui("ui.export_result")}</h2>')
                     fmt = gr.Dropdown(
                         [(label, k) for k, label in _FORMATS.items()],
                         value="zip",
-                        label="صيغة التصدير",
+                        label=ui("ui.export_format"),
                         elem_id="format",
                         filterable=False,
                     )
                     with gr.Column(visible=False, min_width=0, elem_id="rag-options") as rag_options:
-                        separator = gr.Textbox(label="فاصل المقاطع", value=SEPARATOR, max_lines=1,
-                            info="أدخل الفاصل نفسه في نظام الاسترجاع مع تداخل صفر.", elem_id="rag-separator")
-                        # Retain the fifth argument for existing Gradio API clients.
+                        separator = gr.Textbox(
+                            label=ui("ui.chunk_separator"),
+                            value=SEPARATOR,
+                            max_lines=1,
+                            info=f"{ui('ui.delimiter_hint')}.",
+                            elem_id="rag-separator",
+                        )
+                        # Keep the fifth position for existing clients. The UI
+                        # now supplies the basename for publication citations.
                         title = gr.Textbox(value="", visible=False, label="title")
-                        detailed = gr.Checkbox(label="إضافة فهارس المقارنات والسلاسل الزمنية", value=False)
-                    save = gr.Button("تجهيز الملف للتنزيل", interactive=False, elem_id="save")
-                    output = gr.File(label="تنزيل النتيجة", interactive=False, elem_id="download", show_label=False)
+                        detailed = gr.Checkbox(label=ui("ui.comparison_appendix"), value=False)
+                    save = gr.Button(ui("ui.prepare_download"), interactive=False, elem_id="save")
+                    output = gr.File(
+                        label=ui("ui.download_result"), interactive=False, elem_id="download", show_label=False
+                    )
             with gr.Column(elem_id="viewer", min_width=0):
                 summary = gr.HTML(_WAITING, elem_id="doc-info")
                 status = gr.HTML("", elem_id="job-status")
@@ -403,35 +422,35 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                         with gr.Row(elem_id="search-row", scale=2):
                             query = gr.Textbox(
                                 interactive=False,
-                                label="بحث في المستند",
+                                label=ui("ui.search_document"),
                                 show_label=False,
-                                placeholder="ابحث في المستند…",
+                                placeholder=f"{ui('ui.search_placeholder')}…",
                                 scale=5,
                                 container=False,
-                                min_width=80,
+                                min_width=_QUERY_MIN_WIDTH,
                                 elem_id="query",
-                                rtl=True,
+                                rtl=UI_LANGUAGE == "ar",
                             )
-                            find = gr.Button("بحث", min_width=66, scale=0, interactive=False, elem_id="find")
+                            find = gr.Button(ui("ui.search"), min_width=_FIND_MIN_WIDTH, scale=0, interactive=False, elem_id="find")
                         with gr.Row(elem_id="nav-row", scale=1):
-                            prev = gr.Button("السابقة", min_width=72, interactive=False, elem_id="prev")
+                            prev = gr.Button(ui("ui.previous"), min_width=_NAVIGATION_MIN_WIDTH, interactive=False, elem_id="prev")
                             number = gr.Dropdown(
                                 [],
                                 value=None,
-                                label="الصفحة",
+                                label=ui("ui.page_number"),
                                 show_label=False,
                                 container=False,
                                 interactive=False,
                                 scale=1,
-                                min_width=85,
+                                min_width=_PAGE_MIN_WIDTH,
                                 elem_id="page",
                             )
-                            nxt = gr.Button("التالية", min_width=72, interactive=False, elem_id="next")
-                    with gr.Tab("معاينة الصفحة"):
+                            nxt = gr.Button(ui("ui.next"), min_width=_NAVIGATION_MIN_WIDTH, interactive=False, elem_id="next")
+                    with gr.Tab(ui("ui.page_preview")):
                         preview = gr.HTML("", elem_id="reader")
-                    with gr.Tab("النص و Markdown"):
+                    with gr.Tab(f"{ui('ui.text_and')} {ui('ui.markdown')}"):
                         raw = gr.Textbox(
-                            lines=20, max_lines=35, interactive=False, show_label=False, buttons=["copy"], elem_id="raw"
+                            lines=_SOURCE_LINES, max_lines=_MAX_SOURCE_LINES, interactive=False, show_label=False, buttons=["copy"], elem_id="raw"
                         )
         targets = [state, summary, number, preview, raw, query, choices, output]
         outputs = [
@@ -447,6 +466,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
             nxt,
             save,
             active,
+            title,
         ]
         if demo is not None:
             outputs.append(demo)
@@ -491,15 +511,19 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
         )
         save.click(download, [state, fmt, separator, detailed, title], output, api_name="export_file")
         fmt.input(
-            lambda value: (gr.update(visible=value in {"rag_md", "rag_md_review"}), None),
-            [fmt], [rag_options, output], show_progress="hidden"
+            lambda value: (gr.update(visible=value == "rag_md"), None),
+            [fmt],
+            [rag_options, output],
+            show_progress="hidden",
         )
         for control in (separator, detailed):
             control.input(lambda: None, [], output, show_progress="hidden", queue=False)
     return app
 
 
-def launch(port: int | None = 7860, config: Path | None = None, book: Path | list[Path] | None = None) -> None:
+def launch(
+    port: int | None = defaults.UI_PORT, config: Path | None = None, book: Path | list[Path] | None = None
+) -> None:
     app = create_ui(config, book)
     import gradio as gr
 

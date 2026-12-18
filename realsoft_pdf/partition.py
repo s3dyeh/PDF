@@ -3,6 +3,8 @@
 from collections.abc import Sequence
 from itertools import accumulate
 
+from .resources import message
+
 
 def optimal_ranges(sizes: Sequence[int], budget: int, affinity: Sequence[int] = ()) -> list[tuple[int, int]]:
     """Return disjoint half-open ranges covering every unit exactly once.
@@ -12,7 +14,7 @@ def optimal_ranges(sizes: Sequence[int], budget: int, affinity: Sequence[int] = 
     at its left boundary. One indivisible oversize unit may travel alone.
     """
     if len(affinity) not in (0, len(sizes) - 1):
-        raise ValueError("Each internal boundary needs one affinity")
+        raise ValueError(message("error.each_internal_boundary_needs_one_affinity"))
     if not sizes:
         return []
     capacity = max(1, budget)
@@ -35,8 +37,13 @@ def optimal_ranges(sizes: Sequence[int], budget: int, affinity: Sequence[int] = 
         assert best is not None
         costs.append(best[0])
         previous.append(best[1])
+    return recover_ranges(previous)
+
+
+def recover_ranges(previous: Sequence[int]) -> list[tuple[int, int]]:
+    """Trace the minimizing predecessor chain shared by both partition solvers."""
     ranges = []
-    end = len(sizes)
+    end = len(previous) - 1
     while end:
         start = previous[end]
         ranges.append((start, end))

@@ -7,14 +7,17 @@ from collections import defaultdict
 from decimal import Decimal, localcontext
 from typing import Any
 
+from . import defaults
 from .book import search_key
+from .resources import VOCABULARY
 from .statistical_checks import literal_number
+
+_MIN_SOURCE_OVERLAP = 0.6
 
 Record = dict[str, Any]
 _NUM = re.compile(r"(?<!\w)[+−-]?\d+(?:[,٬٫.]\d+)*(?!\w)")
 _MEASURE = re.compile(
-    r"\b(?:tons?|tonnes?|kg|bbl|barrels?|hectares?|area|thousands?|millions?|mn|km|mt|طن|المساحة|مليون|ألف)\b"
-    r"|(?:^|\s|\()000(?:\s|\)|$)",
+    VOCABULARY["unit_pattern"],
     re.I,
 )
 
@@ -96,7 +99,7 @@ def reconcile(table: Record) -> None:
             continue
         r, c = check["target"]
         with localcontext() as ctx:
-            ctx.prec = 100
+            ctx.prec = defaults.DECIMAL_PRECISION
             delta = Decimal(check["observed"]) - Decimal(check["expected"])
             detail = {"delta": str(delta), "classification": "unresolved_conflict"}
             check["reconciliation"] = detail
@@ -125,7 +128,7 @@ def _covered(box: list[float], parent: list[float]) -> bool:
     x, y, right, bottom = box
     w = min(right, parent[2]) - max(x, parent[0])
     h = min(bottom, parent[3]) - max(y, parent[1])
-    return w > 0 and h > 0 and w * h >= 0.6 * (right - x) * (bottom - y)
+    return w > 0 and h > 0 and w * h >= _MIN_SOURCE_OVERLAP * (right - x) * (bottom - y)
 
 
 def quarantine_copies(tables: list[Record], passages: list[Record]) -> int:

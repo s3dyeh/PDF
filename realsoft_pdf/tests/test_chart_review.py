@@ -21,7 +21,9 @@ def _plot(labels: list[str], name: str = "Revenue", million: bool = True) -> Plo
                 points=[[i * 15, 200 - 10 * v] for i, v in enumerate(values)],
             )
         )
-    return Plot(pymupdf.Rect(0, 120, 260, 240), "bar", labels, lines, million_unit_above=million, page_number=1)
+    return Plot(
+        pymupdf.Rect(0, 120, 260, 240), "bar", labels, lines, printed_unit="Mn. R.O" if million else "", page_number=1
+    )
 
 
 def _table(labels: list[str]) -> Table:

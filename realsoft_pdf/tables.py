@@ -10,34 +10,41 @@ from decimal import Decimal
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
+from . import defaults
+from .cell_assignment import assign_cells
+from .digits import numeric_literal
 from .ligatures import restore_arabic_word_ligatures
+from .resources import VOCABULARY, YEAR_PATTERN
+
+_MAX_DETACHED_COLUMNS = 32
+_MAX_DETACHED_LABEL_LENGTH = 80
+_BOTTOM_TEXT_TOLERANCE = 0.8
+_OVERFLOW_SEARCH_WIDTH = 32
+_LONG_CAPTION_LENGTH = 30
+_MIN_SUPERSCRIPT_RISE = 1.5
+_MAX_SUPERSCRIPT_RISE = 7
+_MAX_SUPERSCRIPT_GAP = 18
+_MAX_MONTH_AXIS_GAP = 20
+_MIN_STAMP_GAP = 12
+_STAMP_TOLERANCE_RATIO = 0.4
+_PANEL_ALIGNMENT_TOLERANCE = 12
+_SIDE_HEADING_SEARCH_HEIGHT = 52
 
 if TYPE_CHECKING:
     from pymupdf import Page
 
 Bounds = tuple[float, float, float, float]
-_YEAR = re.compile(r"(?:\(\d{1,2}\))?((?:19|20)\d{2})(?:\(\d{1,2}\))?")
+_YEAR = re.compile(r"(?:\(\d{1,2}\))?(" + YEAR_PATTERN + r")(?:\(\d{1,2}\))?")
 _NUMERIC = re.compile(r"[+\-\u2212]?(?:\d{1,3}(?:[,\u066c]\d{3})+|\d+)(?:[.\u066b]\d+)?[%\u066a]?")
-_NO_VALUE = frozenset({"-", "–", "—", "..", "...", "…"})
-_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
-_FULL_MONTHS = (
-    "january",
-    "february",
-    "march",
-    "april",
-    "may",
-    "june",
-    "july",
-    "august",
-    "september",
-    "october",
-    "november",
-    "december",
-)
-_MONTH_UNIT_TERMS = frozenset({"", "%", "c", "°c", "m", "mm", "m.m", "م", "ْم", "ملم", "knot", "knots", "عقدة"})
+_NO_VALUE = frozenset(VOCABULARY["missing_markers"])
+_MONTHS = tuple(VOCABULARY["months_short"])
+_FULL_MONTHS = tuple(VOCABULARY["months"])
+_MONTH_COUNT = len(_FULL_MONTHS)
+_MONTHS_AND_TOTAL = _MONTH_COUNT + 1
+_MONTH_UNIT_TERMS = frozenset(VOCABULARY["monthly_units"])
 _MONTH_MISSING = re.compile(r"[-–—ـ]+")
-_COUNT_HEADING = frozenset({"no", "number", "عدد"})
-_TABLE_NOTE = re.compile(r"^(?:notes?|footnotes?|source|المصدر|ملاحظ(?:ة|ات)|مالحظ(?:ة|ات))\s*[:\uff1a]", re.I)
+_COUNT_HEADING = frozenset(VOCABULARY["count_labels"])
+_TABLE_NOTE = re.compile(VOCABULARY["table_note_pattern"], re.I)
 _MIN_YEARS = 3
 _MIN_DATA_ROWS = 3
 _MIN_ROW_VALUES = 2
@@ -55,7 +62,7 @@ _MAX_CAPTION_WORDS = 24
 _MAX_MERGED_HEADER_COLUMNS = 40
 _MAX_MERGED_HEADER_LEVELS = 6
 _DEMOGRAPHIC_COLUMNS = ("total", "female", "male")
-_DEMOGRAPHIC_ALIASES = {"الجملة": "total", "إناث": "female", "ذكور": "male"}
+_DEMOGRAPHIC_ALIASES = VOCABULARY["demographic_aliases"]
 
 
 @dataclass(frozen=True)
@@ -78,8 +85,8 @@ class PdfGrid:
             for j, cell in enumerate(row):
                 if not cell:
                     continue
-                bottom = bisect_left(self.row_tops, cell[3] - 0.01)
-                end = bisect_left(starts, cell[2] - 0.01)
+                bottom = bisect_left(self.row_tops, cell[3] - defaults.CELL_EDGE_EPSILON)
+                end = bisect_left(starts, cell[2] - defaults.CELL_EDGE_EPSILON)
                 if bottom <= i or end <= j or (bottom == i + 1 and end == j + 1):
                     continue
                 # Recovered statistical columns may split one wide body cell.
@@ -102,6 +109,67 @@ class StatisticalGrid:
     cover_contiguous_bounds: bool = False
     column_header_paths: list[list[str]] | None = None
     cell_spans: list[list[int]] | None = None
+    coverage_bounds: tuple[Bounds, ...] = ()
+    extraction_method: str = ""
+
+
+def comparison_card(index: int, grid: PdfGrid) -> StatisticalGrid | None:
+    """Recover a framed metric with two explicit year/value pairs and a printed change."""
+    if len(grid.cells) != 2 or any(len(row) != 1 for row in grid.cells):
+        return None
+    title = " ".join(grid.cells[0][0].split())
+    lines = [line.strip() for line in grid.cells[1][0].splitlines() if line.strip()]
+    if not any(char.isalpha() for char in title) or len(lines) not in {4, 5}:
+        return None
+    unit, first, change, *second = lines
+    if not any(char.isalpha() for char in unit) or any(char.isdigit() for char in unit):
+        return None
+    first_pair = _card_pair(first)
+    second_pair = _card_pair(" ".join(second))
+    if first_pair is None or second_pair is None:
+        return None
+    (later, later_value), (earlier, earlier_value) = sorted(
+        (first_pair, second_pair), key=lambda pair: int(pair[0]), reverse=True
+    )
+    if int(later) - int(earlier) != 1:
+        return None
+    change = numeric_literal("".join(change.split()))
+    if change.count("%") != 1 or "%" not in (change[:1], change[-1:]):
+        return None
+    printed = change.strip("%")
+    if not re.fullmatch(r"[+\-]?\d+(?:\.\d+)?", printed):
+        return None
+    if not matches_reported_change(later_value, earlier_value, printed):
+        return None
+    is_arabic = bool(re.search(r"[\u0621-\u064a]", title))
+    year_label, change_label = ("السنة", "مقدار التغير المنشور") if is_arabic else ("Year", "Reported change magnitude")
+    headers = [year_label, f"{title} ({unit})", change_label]
+    cells = [headers, [later, later_value, f"{printed}%"], [earlier, earlier_value, ""]]
+    return StatisticalGrid((index,), grid.bounds, cells, 1)
+
+
+def matches_reported_change(later: str, earlier: str, printed: str) -> bool:
+    """Check a printed change at its own precision without deriving a value for release."""
+    base = Decimal(numeric_literal(earlier).replace(",", ""))
+    if base <= 0:
+        return False
+    rate = Decimal(printed)
+    observed = (Decimal(numeric_literal(later).replace(",", "")) - base) * 100 / base
+    tolerance = Decimal("0.5") * Decimal(10) ** rate.as_tuple().exponent
+    # The sign may be drawn as an arrow. The source still provides the magnitude.
+    return abs(abs(observed) - abs(rate)) <= tolerance
+
+
+def _card_pair(line: str) -> tuple[str, str] | None:
+    tokens = line.split()
+    if len(tokens) != 2:
+        return None
+    year, value = tokens if re.fullmatch(YEAR_PATTERN, tokens[0]) else tokens[::-1]
+    if not re.fullmatch(YEAR_PATTERN, year) or re.fullmatch(YEAR_PATTERN, value):
+        return None
+    if re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", numeric_literal(value)):
+        return year, value
+    return None
 
 
 @dataclass(frozen=True)
@@ -109,6 +177,7 @@ class _PositionedWord:
     x: float
     y: float
     text: str
+    bounds: Bounds | None = None
 
 
 def _display_words(page: Page, origin: tuple[float, float]) -> list[_PositionedWord]:
@@ -122,11 +191,66 @@ def _display_words(page: Page, origin: tuple[float, float]) -> list[_PositionedW
     corrected = restore_arabic_word_ligatures(page, text_page, words)
     positioned = []
     for x0, y0, x1, y1, text, block, line, number in words:
-        center = pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2) * matrix
-        positioned.append(
-            _PositionedWord(center.x + x_origin, center.y + y_origin, corrected.get((block, line, number), text))
-        )
+        box = pymupdf.Rect(x0, y0, x1, y1) * matrix
+        bounds = box.x0 + x_origin, box.y0 + y_origin, box.x1 + x_origin, box.y1 + y_origin
+        positioned.append(_PositionedWord(
+            (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2,
+            corrected.get((block, line, number), text), bounds,
+        ))
     return positioned
+
+
+def restore_native_numbers(
+    grid: PdfGrid, header_rows: int, words: list[_PositionedWord]
+) -> list[list[str]] | None:
+    """Repair omitted glyphs using complete words from the same physical cell."""
+    if (
+        len(grid.cells) - header_rows < 2
+        or len(grid.row_tops) != len(grid.cells)
+        or len(grid.row_cells) != len(grid.cells)
+        or any(len(row) != len(boxes) for row, boxes in zip(grid.cells, grid.row_cells, strict=True))
+    ):
+        return None
+    changes = []
+    confirmed = 0
+    for r, band in enumerate(_row_words(grid, words)):
+        if r < header_rows:
+            continue
+        for c, (raw, box) in enumerate(zip(grid.cells[r], grid.row_cells[r], strict=True)):
+            fragment = numeric_literal("".join(raw.split()))
+            if not box or not re.fullmatch(r"[+\-]?[\d,.]+%?", fragment) or not any(ch.isdecimal() for ch in fragment):
+                continue
+            inside = [word for word in band if _in_cell(word, box)]
+            if len(inside) != 1 or not inside[0].bounds:
+                continue
+            word = inside[0]
+            value = numeric_literal(word.text)
+            if not _NUMERIC.fullmatch(value):
+                continue
+            left, top, right, bottom = word.bounds
+            # The font's line box can extend past a tight horizontal rule.
+            # The word center and most of its height must still be in this row.
+            overlap = min(bottom, box[3]) - max(top, box[1])
+            if not (box[0] <= left and right <= box[2] and bottom > top and overlap >= 0.7 * (bottom - top)):
+                continue
+            if value == fragment:
+                confirmed += 1
+                if raw.strip() != word.text and len(raw.split()) > 1:
+                    changes.append((r, c, word.text))
+                continue
+            # Only restore lost characters. A different sign or an exchanged
+            # digit can indicate a displaced value or conflicting text layers.
+            if fragment.startswith(("+", "-")) != value.startswith(("+", "-")):
+                continue
+            remaining = iter(value)
+            if len(value) > len(fragment) and all(ch in remaining for ch in fragment):
+                changes.append((r, c, word.text))
+    if len(changes) < 2 or not confirmed:
+        return None
+    cells = [row.copy() for row in grid.cells]
+    for row, column, value in changes:
+        cells[row][column] = value
+    return cells
 
 
 def _row_words(grid: PdfGrid, words: list[_PositionedWord]) -> list[list[_PositionedWord]]:
@@ -272,7 +396,7 @@ def align_statistical_bands(units: list[dict], grids: list[PdfGrid], words: list
         width = len(labels["cells"][0])
         edges = sorted({v for row in header.row_cells for box in row if box for v in (box[0], box[2])})
         if (
-            not 5 <= width <= 32
+            not 5 <= width <= _MAX_DETACHED_COLUMNS
             or len(edges) != width + 1
             or len(cells) != len(grid.row_tops)
             or any(len(row) != (3 if detached else width) for row in cells)
@@ -307,7 +431,7 @@ def align_statistical_bands(units: list[dict], grids: list[PdfGrid], words: list
             if not detached and not any(values[1:]) and _is_table_note(band):
                 rows.append(values)
                 continue
-            if not detached and not any(values[1:]) and len(values[0]) > 80:
+            if not detached and not any(values[1:]) and len(values[0]) > _MAX_DETACHED_LABEL_LENGTH:
                 rows.append(values)
                 continue
             middle = [""] * (width - 2)
@@ -502,7 +626,7 @@ def _monthly_year_grid(index: int, grids: list[PdfGrid], words: list[_Positioned
     if any(
         label not in (short, full)
         for label, short, full in zip(labels[: len(_MONTHS)], _MONTHS, _FULL_MONTHS, strict=True)
-    ) or (len(labels) > len(_MONTHS) and labels[-1] not in ("total", "grand total")):
+    ) or (len(labels) > len(_MONTHS) and labels[-1] not in tuple(VOCABULARY["english_totals"])):
         return None
     return StatisticalGrid(
         (index, index + 1),
@@ -683,17 +807,34 @@ def _expand_numeric_cells(
     repaired_months = []
     for r in range(start, len(rows)):
         for c, box in enumerate(grid.row_cells[r]):
-            if not box or box[2] <= edges[c + 1]:
+            if not box:
                 continue
             tokens = grid.cells[r][c].split()
+            if box[2] <= edges[c + 1]:
+                # A vertically merged measure may contain one value per
+                # separately labelled row. Never expand a shared ID or label.
+                end = bisect_left(grid.row_tops, box[3] - defaults.CELL_EDGE_EPSILON)
+                if (
+                    end <= r + 1 or len(tokens) != end - r
+                    or grid.cells[r][c].splitlines() != tokens
+                    or not all(_NUMERIC.fullmatch(t) or t in _NO_VALUE for t in tokens)
+                    or not any(
+                        k != c and all(
+                            grid.row_cells[i][k] and any(ch.isalpha() for ch in rows[i][k])
+                            for i in range(r, end)
+                        )
+                        for k in (0, len(rows[r]) - 1)
+                    )
+                ):
+                    continue
             # A second decimal point can be an overprinted fragment. Only
             # trust the native row for a complete Jan-Dec series followed by
             # a total, with exactly one token per slot and a matching prefix.
             if (
-                r >= 11
+                r >= _MONTH_COUNT - 1
                 and r + 1 < len(rows)
                 and rows[r + 1][0].strip().casefold() == "total"
-                and tuple(row[0].strip().casefold() for row in rows[r - 11 : r + 1]) == _FULL_MONTHS
+                and tuple(row[0].strip().casefold() for row in rows[r - (_MONTH_COUNT - 1) : r + 1]) == _FULL_MONTHS
                 and len(tokens) >= 3
                 and re.fullmatch(r"\d+\.\d+\.\d+", tokens[-1])
             ):
@@ -707,10 +848,10 @@ def _expand_numeric_cells(
                 ):
                     tokens[-1] = native[-1].text
                     repaired_months.append((r, c + len(tokens) - 1))
-            if not tokens or not all(_NUMERIC.fullmatch(t) or t in _NO_VALUE or t in {"_", "ــ"} for t in tokens):
+            if not tokens or not all(_NUMERIC.fullmatch(t) or t in _NO_VALUE or t in frozenset(VOCABULARY["blank_fillers"]) for t in tokens):
                 continue
             right = bisect_left(edges, box[2])
-            bottom = bisect_left(grid.row_tops, box[3] - 0.01)
+            bottom = bisect_left(grid.row_tops, box[3] - defaults.CELL_EDGE_EPSILON)
             if len(tokens) < 2 or bottom <= r:
                 return None
             if (
@@ -740,19 +881,22 @@ def _expand_numeric_cells(
                 continue
             if bottom > r + 1 and (right - c) * (bottom - r) != len(tokens):
                 return None
-            slots = {}
-            for i in range(r, bottom):
-                for word in bands[i]:
-                    if not _in_cell(word, box) or (box[3] - word.y < 0.8 and word.text not in tokens):
-                        continue
-                    j = bisect_right(edges, word.x) - 1
-                    if not c <= j < right or (i, j) in slots or ((i, j) != (r, c) and rows[i][j]):
-                        return None
-                    slots[i, j] = word.text
+            native = [
+                word for band in bands[r:bottom] for word in band
+                if _in_cell(word, box) and (box[3] - word.y >= _BOTTOM_TEXT_TOLERANCE or word.text in tokens)
+            ]
+            assigned = assign_cells(native, edges[c : right + 1], [*grid.row_tops[r:bottom], box[3]])
+            if assigned is None:
+                return None
+            slots = {(r + i, c + j): value for (i, j), value in assigned.items()}
+            if any((i, j) != (r, c) and rows[i][j] for i, j in slots):
+                return None
+            if right == c + 1 and [slots[key] for key in sorted(slots)] != tokens:
+                return None
             # One leading value may be printed in the label margin. Require
             # twelve months, eleven exact slots and only that one extra number.
-            if bottom == r + 1 and right - c == len(tokens) == 12 and (r, c) not in slots and len(slots) == 11:
-                overflow = [v for v in bands[r] if box[0] - 32 <= v.x < box[0] and _NUMERIC.fullmatch(v.text)]
+            if bottom == r + 1 and right - c == len(tokens) == _MONTH_COUNT and (r, c) not in slots and len(slots) == _MONTH_COUNT - 1:
+                overflow = [v for v in bands[r] if box[0] - _OVERFLOW_SEARCH_WIDTH <= v.x < box[0] and _NUMERIC.fullmatch(v.text)]
                 if (
                     len(overflow) == 1
                     and overflow[0].text == tokens[0]
@@ -780,12 +924,12 @@ def _expand_numeric_cells(
             for (i, j), v in slots.items():
                 rows[i][j] = v
     for r, c in repaired_months:
-        raw = [row[c] for row in rows[r - 11 : r + 2]]
+        raw = [row[c] for row in rows[r - (_MONTH_COUNT - 1) : r + 2]]
         if not all(re.fullmatch(r"\d{1,3}(?:,\d{3})*\.\d|\d+\.\d", v) for v in raw):
             return None
         values = [Decimal(v.replace(",", "")) for v in raw]
         # Twelve months and the total are each rounded to tenths.
-        if abs(sum(values[:12]) - values[-1]) > Decimal("0.65"):
+        if abs(sum(values[:_MONTH_COUNT]) - values[-1]) > Decimal("0.65"):
             return None
     return rows
 
@@ -971,7 +1115,7 @@ def _packed_number(value: str) -> bool:
     return bool(
         _NUMERIC.fullmatch(value)
         or value in _NO_VALUE
-        or re.fullmatch(r"(?:\(\d+\)|⁽[⁰¹²³⁴⁵⁶⁷⁸⁹]⁾)?(?:19|20)\d{2}(?:\(\d+\)|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|⁽[⁰¹²³⁴⁵⁶⁷⁸⁹]⁾)?", value)
+        or re.fullmatch(r"(?:\(\d+\)|⁽[⁰¹²³⁴⁵⁶⁷⁸⁹]⁾)?" + YEAR_PATTERN + r"(?:\(\d+\)|[⁰¹²³⁴⁵⁶⁷⁸⁹]+|⁽[⁰¹²³⁴⁵⁶⁷⁸⁹]⁾)?", value)
     )
 
 
@@ -1031,6 +1175,46 @@ def _with_side_labels(index: int, grids: list[PdfGrid], words: list[_PositionedW
     return replace(joined, grid_indices=(index, index + 1, index + 2)) if joined else None
 
 
+def _split_numbered_labels(
+    rows: list[list[str]], spans: list[list[int]], row_edges: dict[int, tuple[float, float]],
+    words: list[_PositionedWord], edges: list[float],
+) -> None:
+    """Require matching numbered labels on both edges and an independent physical row for each."""
+    last = len(edges) - 2
+    for span in spans.copy():
+        r, c, height, width = span
+        opposite = [r, last, height, 1]
+        if c or width != 1 or height < 2 or opposite not in spans or r + height > len(rows):
+            continue
+        indices = range(r, r + height)
+        if any(i not in row_edges or not all(rows[i][1:-1]) for i in indices):
+            continue
+        ys = [row_edges[i][0] for i in indices] + [row_edges[r + height - 1][1]]
+        sides = {}
+        for j in (0, last):
+            parts = [v.strip() for v in rows[r][j].splitlines()]
+            if len(parts) != height or any(rows[i][j] for i in range(r + 1, r + height)):
+                break
+            numbers = [re.fullmatch(r"(\d+)\s*[.)]\s*.*[a-zA-Zء-ي].*", v) for v in parts]
+            codes = [int(m[1]) for m in numbers if m]
+            if not codes or codes != list(range(codes[0], codes[0] + height)):
+                break
+            markers = [
+                w for w in words if edges[j] <= w.x < edges[j + 1] and ys[0] <= w.y < ys[-1]
+                and re.fullmatch(r"[.)]?\d+[.)]?", w.text)
+            ]
+            placed = assign_cells(markers, edges[j : j + 2], ys)
+            if not placed or [int(placed[i, 0].strip(".)")) for i in range(height) if (i, 0) in placed] != codes:
+                break
+            sides[j] = (parts, codes)
+        if len(sides) == 2 and sides[0][1] == sides[last][1]:
+            for j, (parts, _) in sides.items():
+                for i, label in zip(indices, parts, strict=True):
+                    rows[i][j] = label
+            spans.remove(span)
+            spans.remove(opposite)
+
+
 def _detached_values(
     index: int, grids: list[PdfGrid], words: list[_PositionedWord], *, force_strict: bool = False
 ) -> StatisticalGrid | None:
@@ -1080,7 +1264,7 @@ def _detached_values(
             if not box or (not any(line) and not label):
                 continue
             a, b = column(box[0]), column(box[2])
-            h = bisect_left(header.row_tops, box[3] - 0.01) - i
+            h = bisect_left(header.row_tops, box[3] - defaults.CELL_EDGE_EPSILON) - i
             if h < 1 or b <= a:
                 return None
             if a < start < b or a < stop < b:
@@ -1112,7 +1296,7 @@ def _detached_values(
         or len(header.cells) > 3
         or start == 0
         or width < 5
-        or not any(re.search(r"(?:19|20)\d{2}|\byears?\b|السن(?:ة|وات)", v, re.I) for row in rows for v in row)
+        or not any(re.search(VOCABULARY["year_evidence_pattern"], v, re.I) for row in rows for v in row)
     )
     if strict and (
         not _following_grid(header, body)
@@ -1121,7 +1305,7 @@ def _detached_values(
         or len({tuple(p) for p in paths}) != width
         or not all(
             any(ch.isalpha() for label in p for ch in label)
-            or any(re.fullmatch(r"(?:⁽[¹²³⁴⁵⁶⁷⁸⁹]+⁾)?(?:\d{2}/\d{2}|[%٪]|(?:19|20)\d{2})", v.strip()) for v in p)
+            or any(re.fullmatch(r"(?:⁽[¹²³⁴⁵⁶⁷⁸⁹]+⁾)?(?:\d{2}/\d{2}|[%٪]|" + YEAR_PATTERN + r")", v.strip()) for v in p)
             for p in paths[start:stop]
         )
     ):
@@ -1137,7 +1321,7 @@ def _detached_values(
                     len(tail.cells) == 2
                     and re.fullmatch("total", tail.cells[0][0].strip(), re.I)
                     and not any(tail.cells[1][1:])
-                    and len(tail.cells[1][0]) > 30
+                    and len(tail.cells[1][0]) > _LONG_CAPTION_LENGTH
                 )
             )
             and _following_grid(body, tail)
@@ -1146,6 +1330,7 @@ def _detached_values(
             indices.append(index + 2)
             bottom = tail.bounds[3]
     dense_rows = 0
+    row_edges = {}
     for k in indices[1:]:
         grid = grids[k]
         pending = None
@@ -1164,8 +1349,8 @@ def _detached_values(
                 and abs(boxes[0][2] - edges[-1]) <= 2
                 and abs(boxes[0][0] - edges[0]) <= 2
                 and not any(line[1:])
-                and len(line[0]) > 30
-                and re.match(r"^(?:\(\d+\)|⁽[¹²³⁴⁵⁶⁷⁸⁹]+⁾|\*|Note|Source|المصدر|ملاحظ)", line[0].strip(), re.I)
+                and len(line[0]) > _LONG_CAPTION_LENGTH
+                and re.match(VOCABULARY["footnote_start_pattern"], line[0].strip(), re.I)
             ):
                 spans.append([len(rows), 0, 1, width])
                 rows.append([line[0], *([""] * (width - 1))])
@@ -1188,9 +1373,23 @@ def _detached_values(
                 if a >= width or b <= a or (a < start and b > start):
                     return None
                 row[a] = label
-                h = bisect_left(grid.row_tops, box[3] - 0.01) - i
+                h = bisect_left(grid.row_tops, box[3] - defaults.CELL_EDGE_EPSILON) - i
                 if h > 1 or b > a + 1:
                     spans.append([len(rows), a, h, b - a])
+            lower = grid.row_tops[i + 1] if i + 1 < len(grid.row_tops) else grid.bounds[3]
+            row_edges[len(rows)] = grid.row_tops[i], lower
+            # Solve the complete numeric strip before committing a word to
+            # its nearest column. Keep superscripts on the marker-aware path.
+            values = [w for w in band if edges[start] <= w.x < edges[stop]]
+            if len(values) == stop - start and all(_packed_number(w.text) for w in values):
+                solution = assign_cells(values, edges[start : stop + 1], [grid.row_tops[i], lower])
+                if solution and not pending:
+                    row[start:stop] = [solution[0, j] for j in range(stop - start)]
+                    if strict and sorted(row[start:stop]) != sorted(originals):
+                        return None
+                    rows.append(row)
+                    dense_rows += 1
+                    continue
             placed = {}
             markers = {}
             for w in sorted(band, key=lambda v: v.x):
@@ -1212,11 +1411,11 @@ def _detached_values(
                 if row[c]:
                     if (
                         not strict
-                        and re.fullmatch(r"(?:19|20)\d{2}", row[c])
-                        and any(re.search(r"\byears?\b|السنوات", v, re.I) for v in paths[c])
+                        and re.fullmatch(YEAR_PATTERN, row[c])
+                        and any(re.search(VOCABULARY["plural_year_pattern"], v, re.I) for v in paths[c])
                         and re.fullmatch(r"[1-9]", w.text)
                         and 0 < placed[c].x < w.x
-                        and 1.5 <= placed[c].y - w.y <= 7
+                        and _MIN_SUPERSCRIPT_RISE <= placed[c].y - w.y <= _MAX_SUPERSCRIPT_RISE
                     ):
                         row[c] += "⁽" + "⁰¹²³⁴⁵⁶⁷⁸⁹"[int(w.text)] + "⁾"
                         continue
@@ -1224,7 +1423,7 @@ def _detached_values(
                 placed[c] = w
                 row[c] = w.text
             for c, mark in markers.items():
-                if c not in placed or abs(mark.x - placed[c].x) > 18 or abs(mark.y - placed[c].y) > 7:
+                if c not in placed or abs(mark.x - placed[c].x) > _MAX_SUPERSCRIPT_GAP or abs(mark.y - placed[c].y) > _MAX_SUPERSCRIPT_RISE:
                     return None
                 if mark.x > placed[c].x:
                     if not _YEAR.fullmatch(row[c]):
@@ -1251,7 +1450,7 @@ def _detached_values(
                 and start == 1
                 and stop == width - 1
                 and not row[stop - 1]
-                and any(re.search(r"\byear\b|سنة", v, re.I) for v in paths[stop - 1])
+                and any(re.search(VOCABULARY["singular_year_pattern"], v, re.I) for v in paths[stop - 1])
                 and all(row[start : stop - 1])
                 and row[start : stop - 1] == line[1].split()
             ):
@@ -1279,6 +1478,7 @@ def _detached_values(
             dense_rows += 1
     if dense_rows < 2:
         return None
+    _split_numbered_labels(rows, spans, row_edges, words, edges)
     # A missing horizontal rule can join two mirrored classification codes.
     # Both the opposite spans and the printed centers must confirm the split.
     for span in spans.copy():
@@ -1419,7 +1619,7 @@ def _monthly_panel(index: int, grids: list[PdfGrid], words: list[_PositionedWord
     head, body = grids[index : index + 2]
     if not (
         len(head.cells) == 1
-        and 13 <= len(head.cells[0]) <= 15
+        and _MONTHS_AND_TOTAL <= len(head.cells[0]) <= _MONTHS_AND_TOTAL + 2
         and _following_grid(head, body)
         and len(body.cells) >= 3
         and len(body.cells[0]) in (2, 3)
@@ -1430,7 +1630,7 @@ def _monthly_panel(index: int, grids: list[PdfGrid], words: list[_PositionedWord
         return None
     titles = sorted((w for w in words if _in_cell(w, head.bounds)), key=lambda w: w.x)
     months = [w for w in titles if w.text.casefold() in _FULL_MONTHS]
-    if len(months) != 12 or tuple(w.text.casefold() for w in months) not in (_FULL_MONTHS, _FULL_MONTHS[::-1]):
+    if len(months) != _MONTH_COUNT or tuple(w.text.casefold() for w in months) not in (_FULL_MONTHS, _FULL_MONTHS[::-1]):
         return None
     totals = [w for w in titles if w.text.casefold() == "total" and w.x < months[0].x]
     if len(totals) != 1 or not any(w.text.casefold() == "item" for w in titles):
@@ -1442,7 +1642,7 @@ def _monthly_panel(index: int, grids: list[PdfGrid], words: list[_PositionedWord
             return None
         axis = grids[index + 2]
         if (
-            not 0 <= axis.bounds[0] - right <= 20
+            not 0 <= axis.bounds[0] - right <= _MAX_MONTH_AXIS_GAP
             or len(axis.cells) != len(body.cells)
             or axis.row_tops != body.row_tops
             or any(len(r) != 1 for r in axis.cells)
@@ -1453,7 +1653,7 @@ def _monthly_panel(index: int, grids: list[PdfGrid], words: list[_PositionedWord
     labels = [
         w.text
         for w in words
-        if months[-1].x < w.x <= right and head.bounds[1] <= w.y < head.bounds[3] and w.text in ("البيان", "البند")
+        if months[-1].x < w.x <= right and head.bounds[1] <= w.y < head.bounds[3] and w.text in tuple(VOCABULARY["item_labels"])
     ]
     if len(labels) != 1:
         return None
@@ -1465,15 +1665,15 @@ def _monthly_panel(index: int, grids: list[PdfGrid], words: list[_PositionedWord
             return None
         hits = sorted((w for w in band if _in_cell(w, boxes[1])), key=lambda v: v.x)
         if hits:
-            if len(hits) != 13 or [v.text for v in hits] != line[1].split():
+            if len(hits) != _MONTHS_AND_TOTAL or [v.text for v in hits] != line[1].split():
                 return None
             for j, v in enumerate(hits):
-                if not _packed_number(v.text) or min(range(13), key=lambda k: abs(v.x - heads[k].x)) != j:
+                if not _packed_number(v.text) or min(range(_MONTHS_AND_TOTAL), key=lambda k: abs(v.x - heads[k].x)) != j:
                     return None
             count += 1
         elif line[1].strip():
             return None
-        rows.append([line[0], *([v.text for v in hits] or [""] * 13), line[2] if len(line) == 3 else axis.cells[i][0]])
+        rows.append([line[0], *([v.text for v in hits] or [""] * _MONTHS_AND_TOTAL), line[2] if len(line) == 3 else axis.cells[i][0]])
     if count < 2:
         return None
     return StatisticalGrid(tuple(indices), (head.bounds[0], head.bounds[1], right, body.bounds[3]), rows, 1)
@@ -1498,7 +1698,7 @@ def _year_pairs(index: int, grid: PdfGrid, words: list[_PositionedWord]) -> Stat
     if [v for x, v in stamps] != years * 2:
         return None
     gap = min(b[0] - a[0] for a, b in pairwise(stamps))
-    if gap <= 12:
+    if gap <= _MIN_STAMP_GAP:
         return None
     rows = []
     for r, line in enumerate(grid.cells):
@@ -1514,7 +1714,7 @@ def _year_pairs(index: int, grid: PdfGrid, words: list[_PositionedWord]) -> Stat
         if len(raw) != 4 or not all(_NUMERIC.fullmatch(v) for v in raw):
             return None
         hits = sorted((v.x, v.text) for v in bands[r] if stamps[0][0] - gap / 2 < v.x < stamps[-1][0] + gap / 2)
-        if [v for x, v in hits] != raw or any(abs(a[0] - b[0]) > gap * 0.4 for a, b in zip(stamps, hits, strict=True)):
+        if [v for x, v in hits] != raw or any(abs(a[0] - b[0]) > gap * _STAMP_TOLERANCE_RATIO for a, b in zip(stamps, hits, strict=True)):
             return None
         rows.append([line[0], *raw, line[4]])
     spans = [[0, 0, 2, 1], [0, 1, 1, 2], [0, 3, 1, 2], [0, 5, 2, 1]]
@@ -1561,7 +1761,7 @@ def _parallel_header_words(index: int, grid: PdfGrid, words: list[_PositionedWor
         columns[0] = a
     if sorted(v.text for v in a + b) != sorted(grid.cells[0][1].split()):
         return None
-    if len(a) < 2 or len(a) != len(b) or any(abs(x.x - y.x) > 12 for x, y in zip(a, b, strict=True)):
+    if len(a) < 2 or len(a) != len(b) or any(abs(x.x - y.x) > _PANEL_ALIGNMENT_TOLERANCE for x, y in zip(a, b, strict=True)):
         return None
     edges = sorted({x for row in grid.row_cells for box in row if box for x in (box[0], box[2])})
     if len(edges) != len(grid.cells[0]) + 1:
@@ -1600,7 +1800,7 @@ def _unruled_annual_header(
     ):
         return None
     x0, y0, x1, bottom = body.bounds
-    above = [v for v in words if x0 <= v.x < side.bounds[2] and y0 - 52 < v.y < y0]
+    above = [v for v in words if x0 <= v.x < side.bounds[2] and y0 - _SIDE_HEADING_SEARCH_HEIGHT < v.y < y0]
     years = [v for v in above if _YEAR.fullmatch(unicodedata.normalize("NFKC", v.text))]
     edges = _year_columns(years)
     if not edges or edges[0] <= x0 or abs(edges[-1] - x1) > 5 or max(v.y for v in years) - min(v.y for v in years) > 3:
@@ -1704,6 +1904,332 @@ def _complete_panels(
     return result
 
 
+def _nested_statistical_header(index: int, grids: list[PdfGrid], words: list[_PositionedWord]) -> StatisticalGrid | None:
+    """Use a separately ruled heading to split a collapsed numeric table body."""
+    grid = grids[index]
+    if len(grid.cells) < 4 or len(grid.row_tops) != len(grid.cells):
+        return None
+    left, top, right, bottom = grid.bounds
+    headers = [
+        (i, header) for i, header in enumerate(grids)
+        if i != index and 1 <= len(header.cells) <= 3 and header.cells[0]
+        and 5 <= len(header.cells[0]) <= _MAX_MERGED_HEADER_COLUMNS and len(header.cells[0]) > len(grid.cells[0])
+        and abs(header.bounds[0] - left) <= _TABLE_EDGE_TOLERANCE
+        and abs(header.bounds[2] - right) <= _TABLE_EDGE_TOLERANCE
+        and top < header.bounds[1] < header.bounds[3] <= grid.row_tops[1]
+        and sum(bool(_YEAR.fullmatch(word.text)) for word in words if _in_cell(word, header.bounds)) >= 2
+    ]
+    if len(headers) != 1:
+        return None
+    header_index, header = headers[0]
+    width = len(header.cells[0])
+    edges = sorted({x for row in header.row_cells for cell in row if cell for x in (cell[0], cell[2])})
+    if len(edges) != width + 1 or any(len(row) != width for row in header.cells):
+        return None
+    rows = []
+    bands = _row_words(grid, words)
+    for row_index, (old, band) in enumerate(zip(grid.cells[1:], bands[1:], strict=True), 1):
+        if row_index == len(grid.cells) - 1 and _TABLE_NOTE.match(" ".join(old).strip()):
+            bottom = grid.row_tops[row_index]
+            break
+        row = _columns(band, edges[1:-1])
+        before = [numeric_literal(value) for cell in old[1:-1] for value in cell.split()]
+        after = [numeric_literal(value) for value in row[1:-1] if value]
+        if before != after or len(after) < _MIN_ROW_VALUES or any(not _NUMERIC.fullmatch(v) for v in after):
+            return None
+        if not (old[0] or old[-1]):
+            return None
+        rows.append([old[0], *row[1:-1], old[-1]])
+    if len(rows) < _MIN_DATA_ROWS:
+        return None
+    return StatisticalGrid(
+        (index, header_index), (left, header.bounds[1], right, bottom), [*header.cells, *rows], len(header.cells),
+        cell_spans=header.spans(header.cells), coverage_bounds=(header.bounds, (left, grid.row_tops[1], right, bottom)),
+    )
+
+
+def _ruled_value(text: str) -> bool:
+    return bool(_NUMERIC.fullmatch(numeric_literal(text)) or _MONTH_MISSING.fullmatch(text) or text in _NO_VALUE)
+
+
+def _ordered_header(words: list[_PositionedWord]) -> str:
+    lines: list[list[_PositionedWord]] = []
+    for word in sorted(words, key=lambda item: item.y):
+        if not lines or word.y - lines[-1][0].y > 3:
+            lines.append([])
+        lines[-1].append(word)
+    labels = []
+    for line in lines:
+        rtl = sum(bool(re.search(r"[\u0621-\u064a]", word.text)) for word in line) > len(line) / 2
+        labels.append(" ".join(word.text for word in sorted(line, key=lambda item: item.x, reverse=rtl)))
+    return " ".join(labels)
+
+
+def _packed_header_paths(
+    header: PdfGrid, outer: Bounds, body_top: float, centers: list[float], words: list[_PositionedWord],
+) -> tuple[list[list[str]], Bounds] | None:
+    if len(header.cells) != len(header.row_cells) or any(
+        len(row) != len(boxes) for row, boxes in zip(header.cells, header.row_cells, strict=True)
+    ):
+        return None
+    boxes = list(dict.fromkeys(
+        (cell, label.strip()) for row, geometry in zip(header.cells, header.row_cells, strict=True)
+        for label, cell in zip(row, geometry, strict=True)
+        if cell and label.strip() and cell[3] <= body_top + _ROW_EDGE_TOLERANCE
+        and cell[2] - cell[0] < (outer[2] - outer[0]) * 0.93
+    ))
+    if not boxes:
+        return None
+    top = min(cell[1] for cell, _ in boxes)
+    bottom = max(cell[3] for cell, _ in boxes)
+    head = (outer[0], top, outer[2], bottom)
+    if len({match for word in words if _in_cell(word, head) for match in re.findall(YEAR_PATTERN, word.text)}) < 2:
+        return None
+    paths: list[list[str]] = [[] for _ in centers]
+    cuts = [outer[0], *((a + b) / 2 for a, b in pairwise(centers)), outer[2]]
+    for rect, label in sorted(boxes, key=lambda item: item[0][1]):
+        left, start, right, end = rect
+        slots = [i for i, x in enumerate(centers) if left <= x < right]
+        if not slots:
+            continue
+        children = [
+            box for box, _ in boxes if start < box[1] < end and left <= box[0] and box[2] <= right
+            and box[2] - box[0] < right - left - _ROW_EDGE_TOLERANCE
+        ] if len(slots) > 1 else []
+        if children:
+            split = min(box[1] for box in children)
+            label = _ordered_header([word for word in words if _in_cell(word, (left, start, right, split))])
+        years = label.split()
+        if years and len(set(years)) == 1 and re.fullmatch(YEAR_PATTERN, years[0]):
+            label = years[0]
+        for col in slots:
+            if label and label not in paths[col]:
+                paths[col].append(label)
+            if children and not any(box[0] <= centers[col] < box[2] for box in children):
+                leaf = (max(left, cuts[col]), split, min(right, cuts[col + 1]), end)
+                label_in_column = _ordered_header([word for word in words if _in_cell(word, leaf)])
+                if not label_in_column:
+                    return None
+                paths[col].append(label_in_column)
+    # A detached header can omit the left or right row-label cell.
+    for col in (0, len(paths) - 1):
+        if not paths[col]:
+            leaf = (cuts[col], top, cuts[col + 1], bottom)
+            label = _ordered_header([word for word in words if _in_cell(word, leaf)])
+            if label and all(c.isalpha() or c.isspace() for c in label):
+                paths[col].append(label)
+    if not all(paths) or len({tuple(s.casefold() for s in path) for path in paths}) != len(paths):
+        return None
+    return paths, head
+
+
+def _packed_statistical_rows(index: int, grids: list[PdfGrid], words: list[_PositionedWord]) -> StatisticalGrid | None:
+    """Recover measured columns when the physical body cells span several printed numbers."""
+    grid = grids[index]
+    if (
+        len(grid.cells) < 7 or len(grid.cells) != len(grid.row_tops) or len(grid.row_cells) != len(grid.cells)
+        or any(len(row) != len(boxes) for row, boxes in zip(grid.cells, grid.row_cells, strict=True))
+    ):
+        return None
+    bands = _row_words(grid, words)
+    for first in range(1, min(8, len(bands) - 3)):
+        row = grid.cells[first]
+        cell_boxes = grid.row_cells[first]
+        occupied = [(box, value) for box, value in zip(cell_boxes, row) if box and value.strip()]
+        if len(occupied) < 3:
+            continue
+        (left, label_left), (right, label_right) = occupied[0], occupied[-1]
+        if not any(c.isalpha() for c in label_left) or not any(c.isalpha() for c in label_right):
+            continue
+        raw = [word for box, value in occupied[1:-1] for word in value.split()]
+        if len(raw) < 4 or len(raw) <= len(occupied) - 2 or not all(map(_ruled_value, raw)):
+            continue
+        lanes = left[2], right[0]
+        anchors = sorted(w.x for w in bands[first] if lanes[0] <= w.x < lanes[1] and _ruled_value(w.text))
+        if len(anchors) != len(raw) or min(b - a for a, b in pairwise(anchors)) < 8:
+            continue
+        centers = [(left[0] + left[2]) / 2, *anchors, (right[0] + right[2]) / 2]
+        top = grid.row_tops[first]
+        match = _packed_header_paths(grid, grid.bounds, top, centers, words)
+        indices = (index,)
+        if not match:
+            nested = [
+                (i, h) for i, h in enumerate(grids) if i != index and grid.bounds[1] < h.bounds[1] < h.bounds[3] <= top
+                and h.bounds[0] <= anchors[0] and anchors[-1] < h.bounds[2]
+                and grid.bounds[0] - 1 <= h.bounds[0] and h.bounds[2] <= grid.bounds[2] + 1
+            ]
+            if len(nested) != 1:
+                continue
+            head_index, head_grid = nested[0]
+            match = _packed_header_paths(head_grid, grid.bounds, top, centers, words)
+            indices = (index, head_index)
+        if not match:
+            continue
+        paths, header = match
+        body = []
+        bottom = grid.bounds[3]
+        tolerance = min(b - a for a, b in pairwise(anchors)) * 0.28
+        for r in range(first, len(bands)):
+            band = bands[r]
+            current = grid.cells[r]
+            note = " ".join(current).strip()
+            if (_TABLE_NOTE.match(note) or re.match(r"\(\d{1,2}\)\s*[A-Za-z\u0621-\u064a]", note)) and not any(current[1:]):
+                bottom = grid.row_tops[r]
+                break
+            if r == len(bands) - 1:
+                # A nested footer can share the last apparent ruled band.
+                # Keep its text outside the table when its baseline is separate.
+                footers = [
+                    w.y for w in band if w.text.casefold().strip("():-* ")
+                    in {"source", "provisional", "المصدر", "مبدئي", "مبدئى"}
+                ]
+                if footers and min(footers) - grid.row_tops[r] > 12:
+                    bottom = min(footers) - 3
+                    band = [w for w in band if w.y < bottom]
+            values = sorted((w for w in band if lanes[0] <= w.x < lanes[1]), key=lambda w: w.x)
+            tokens = [
+                token for box, value in zip(grid.row_cells[r], current, strict=True)
+                if box and box[0] >= lanes[0] - 1 and box[2] <= lanes[1] + 1
+                for token in value.split()
+            ]
+            if len(values) != len(anchors) or not all(_ruled_value(w.text) for w in values) or not all(map(_ruled_value, tokens)) or any(
+                abs(w.x - x) > tolerance for w, x in zip(values, anchors, strict=True)
+            ):
+                return None
+            # The native reader can retain a styled dash that the table reader
+            # drops. The ordered sequence of actual numbers must still agree.
+            native_numbers = [numeric_literal(w.text) for w in values if _NUMERIC.fullmatch(numeric_literal(w.text))]
+            table_numbers = [numeric_literal(v) for v in tokens if _NUMERIC.fullmatch(numeric_literal(v))]
+            if native_numbers != table_numbers or len(tokens) > len(values):
+                return None
+            row_bottom = grid.row_tops[r + 1] if r + 1 < len(grid.row_tops) else bottom
+            left_labels, right_labels = [], []
+            for box, value in zip(grid.row_cells[r], current, strict=True):
+                if box and value.strip() and box[3] <= row_bottom + 1:
+                    if box[2] <= lanes[0] + 1:
+                        left_labels.append(value)
+                    elif box[0] >= lanes[1] - 1:
+                        right_labels.append(value)
+            labels = [
+                " ".join(left_labels) or _ordered_header([w for w in band if w.x < lanes[0]]),
+                " ".join(right_labels) or _ordered_header([w for w in band if w.x >= lanes[1]]),
+            ]
+            if not all(any(c.isalpha() for c in label) for label in labels):
+                return None
+            body.append([labels[0], *(w.text for w in values), labels[1]])
+        else:
+            r = len(bands)
+        if len(body) < 4 or (r < len(bands) and bottom != grid.row_tops[r]):
+            continue
+        bounds = (grid.bounds[0], header[1], grid.bounds[2], bottom)
+        return StatisticalGrid(
+            indices, bounds, [["\n".join(path) for path in paths], *body], 1,
+            column_header_paths=paths, coverage_bounds=(header, (bounds[0], top, bounds[2], bottom)),
+            extraction_method="realsoft-verified-row-bands",
+        )
+    return None
+
+
+def _paired_measure_rows(index: int, grid: PdfGrid, words: list[_PositionedWord]) -> StatisticalGrid | None:
+    """Recover sparse layout grids with a printed share-and-amount column for each group."""
+    if (
+        len(grid.cells) < 9 or len(grid.cells) != len(grid.row_cells) or len(grid.cells) != len(grid.row_tops)
+        or any(len(row) != len(grid.cells[0]) for row in (*grid.cells, *grid.row_cells))
+    ):
+        return None
+    bands = _row_words(grid, words)
+    for start in range(2, min(10, len(grid.cells) - 5)):
+        populated = [i for i, v in enumerate(grid.cells[start]) if v.strip()]
+        if len(populated) not in {5, 7, 9}:
+            continue
+        numeric, label = populated[:-1], populated[-1]
+        if not all(_NUMERIC.fullmatch(numeric_literal(grid.cells[start][c])) for c in numeric):
+            continue
+        measure_row = grid.cells[start - 1]
+        if any(numeric_literal(measure_row[a].strip()) != "%" or measure_row[b].strip() for a, b in zip(numeric[::2], numeric[1::2], strict=True)):
+            continue
+        paths = []
+        group_row = grid.cells[start - 2]
+        for a, b in zip(numeric[::2], numeric[1::2], strict=True):
+            cell = grid.row_cells[start - 2][a]
+            second = grid.row_cells[start][b]
+            group = group_row[a].strip()
+            if not cell or not second or not group or not cell[0] <= (second[0] + second[2]) / 2 < cell[2]:
+                break
+            amount = "القيمة" if re.search(r"[\u0621-\u064a]", group) else "Amount"
+            paths.extend(([group, "%"], [group, amount]))
+        if len(paths) != len(numeric) or len({tuple(path) for path in paths}) != len(paths):
+            continue
+        row_label = [v.strip() for v in (group_row[label], measure_row[label]) if v.strip()]
+        if not row_label:
+            continue
+        paths.append(row_label)
+        body = []
+        end = None
+        excluded = set(range(len(group_row))) - set(populated)
+        for r in range(start, len(grid.cells)):
+            row = [grid.cells[r][c].strip() for c in populated]
+            if any(tokens and all(map(_ruled_value, tokens)) for i in excluded if (tokens := grid.cells[r][i].split())):
+                return None
+            if not any(row) and end is not None:
+                continue
+            if end is not None or not any(c.isalpha() for c in row[-1]) or not all(_NUMERIC.fullmatch(numeric_literal(v)) for v in row[:-1]):
+                return None
+            for col, value in zip(numeric, row[:-1], strict=True):
+                box = grid.row_cells[r][col]
+                hits = [numeric_literal(w.text) for w in bands[r] if box and _in_cell(w, box)]
+                if hits != [numeric_literal(value)]:
+                    return None
+            body.append(row)
+            if row[-1].casefold() in VOCABULARY["totals"]:
+                end = r
+        if end is None or len(body) < 5 or not _measure_totals_match(body):
+            continue
+        left = grid.row_cells[start][numeric[0]]
+        right = grid.row_cells[start][label]
+        if not left or not right:
+            continue
+        top = grid.row_tops[start - 2]
+        bottom = grid.row_tops[end + 1] if end + 1 < len(grid.row_tops) else grid.bounds[3]
+        bounds = (left[0], top, right[2], bottom)
+        return StatisticalGrid(
+            (index,), bounds, [["\n".join(path) for path in paths], *body], 1,
+            column_header_paths=paths, coverage_bounds=(bounds,), extraction_method="realsoft-paired-measures",
+        )
+    return None
+
+
+def _measure_totals_match(rows: list[list[str]]) -> bool:
+    for col, texts in enumerate(zip(*(row[:-1] for row in rows), strict=True)):
+        values = [Decimal(numeric_literal(text).replace(",", "").rstrip("%")) for text in texts]
+        if col % 2 == 0 and values[-1] != 100:
+            return False
+        tolerance = sum(Decimal("0.5") * Decimal(10) ** v.as_tuple().exponent for v in values)
+        if abs(sum(values[:-1]) - values[-1]) > tolerance:
+            return False
+    return True
+
+
+def recover_unresolved_statistical_grid(
+    index: int, grids: list[PdfGrid], words: list[_PositionedWord], cells: list[list[str]], header_rows: int,
+) -> StatisticalGrid | None:
+    """Try a source-verified repair for packed values or empty layout columns."""
+    body = cells[header_rows:]
+    if not body or any(len(row) != len(cells[0]) for row in cells):
+        return None
+    packed = any(
+        len(parts) > 1 and all(map(_ruled_value, parts))
+        for row in cells for cell in row if (parts := cell.split())
+    )
+    empty_columns = sum(not any(value.strip() for value in column) for column in zip(*body, strict=True))
+    if not packed and empty_columns < 2:
+        return None
+    result = _packed_statistical_rows(index, grids, words) or _paired_measure_rows(index, grids[index], words)
+    if result and (packed or len(result.cells[0]) < len(cells[0])):
+        return result
+    return None
+
+
 def repair_statistical_grids(
     page: Page,
     origin: tuple[float, float],
@@ -1719,7 +2245,8 @@ def repair_statistical_grids(
         if index in consumed or not grid.row_tops:
             continue
         grouped = (
-            _parallel_header_words(index, grid, words)
+            _nested_statistical_header(index, grids, words)
+            or _parallel_header_words(index, grid, words)
             or _year_pairs(index, grid, words)
             or _monthly_panel(index, grids, words)
             or _with_side_labels(index, grids, words)

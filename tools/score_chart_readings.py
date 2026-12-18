@@ -70,8 +70,8 @@ def score(case: Record, chart: Record, rows: list[list[str]]) -> dict:
             key = (name, category)
             expected = Decimal(value)
             native_value, method = native.get(key, ("", None))
-            check = dict(legend=name, category=category, reference=value, kind=case["kind"], flash_method=method)
-            for target, raw in (("flash", native_value), ("deplot", predicted.get(key, ""))):
+            check = dict(legend=name, category=category, reference=value, kind=case["kind"], basic_method=method)
+            for target, raw in (("basic", native_value), ("deplot", predicted.get(key, ""))):
                 v = literal_number(raw)
                 check[target] = dict(
                     value=raw,
@@ -89,12 +89,12 @@ def counts(cases: list[Record]) -> dict:
     points = [p for case in cases for p in case["points"]]
     counts = {}
     groups = {k: [p for p in points if p["kind"] == k] for k in ("printed", "table", "related_total")}
-    # Isolate chart-only comparisons from Flash's direct reuse of source cells.
-    groups["geometry"] = [p for p in groups["table"] if p["flash_method"] == "estimate"]
-    groups["paired_geometry"] = [p for p in groups["geometry"] if p["flash"]["available"] and p["deplot"]["available"]]
+    # Isolate chart-only comparisons from Basic's direct reuse of source cells.
+    groups["geometry"] = [p for p in groups["table"] if p["basic_method"] == "estimate"]
+    groups["paired_geometry"] = [p for p in groups["geometry"] if p["basic"]["available"] and p["deplot"]["available"]]
     for kind, subset in groups.items():
-        counts[kind] = {"reference_points": len(subset), "native_methods": Counter(p["flash_method"] for p in subset)}
-        for target in ("flash", "deplot"):
+        counts[kind] = {"reference_points": len(subset), "native_methods": Counter(p["basic_method"] for p in subset)}
+        for target in ("basic", "deplot"):
             counts[kind][target] = dict(
                 available=sum(p[target]["available"] for p in subset),
                 exact=sum(p[target]["matched"] for p in subset),

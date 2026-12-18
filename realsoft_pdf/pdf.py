@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 from base64 import b64encode
@@ -15,13 +16,28 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Protocol
 
 import pymupdf
 
+from . import defaults
 from .arabic_copy import repair_arabic_pdf
 from .book import ParallelText, TableGroup, book_html, layout_items, normalize_for_search, table_groups
+from .digits import number_text
 from .extract import MAX_RENDERED_PAGE_BYTES, MAX_RENDERED_PAGE_EDGE, render_pdf_pages
 from .layout import Region
 from .pipeline import PDF_PARSE_TIMEOUT_SECONDS, extract_pdf_document
+from .resources import YEAR_PATTERN, catalog, message, ui
 from .rtl import bidi_html
 from .runtime import use_pdf_runtime
+
+_ANNOTATION_BORDER = 0.8
+_DEFAULT_ANNOTATION_COLOR = (0.07, 0.36, 0.7)
+_ANNOTATION_COLORS = {
+    "image": (0.83, 0.29, 0.09),
+    "table": (0.0, 0.43, 0.28),
+    "equation": (0.45, 0.15, 0.66),
+}
+_MIN_NORMALIZATION_EDGE = 0.001
+_COORDINATE_PRECISION = 6
+_MIN_FIGURE_OVERLAP = 0.65
+_FULL_FIGURE_COVERAGE = 0.85
 
 if TYPE_CHECKING:
     from .pre_ingestion import PreIngestionDocument
@@ -30,6 +46,7 @@ __all__ = [
     "MAX_RENDERED_PAGE_BYTES",
     "PDF_PARSE_TIMEOUT_SECONDS",
     "Block",
+    "QRCode",
     "Table",
     "Image",
     "Page",
@@ -94,7 +111,7 @@ class Block:
         return anchors + "".join(r.html(epub=epub) for r in self.runs or (TextRun(self.text),))
 
     def markdown(self) -> str:
-        return self.text
+        return number_text(self.text)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,12 +127,48 @@ class Block:
         }
 
 
+@dataclass(frozen=True)
+class QRCode(Block):
+    """A decoded QR value. Binary payloads are represented losslessly as Base64."""
+
+    kind: ClassVar[str] = "qr_code"
+    encoding: str = field(default="text", kw_only=True)
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    def payload(self) -> dict[str, str]:
+        data = {"value": self.value, "encoding": self.encoding}
+        if self.original_text is not None:
+            data["original_text"] = self.original_text
+        return data
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), **self.payload()}
+
+    @staticmethod
+    def literal(value: str) -> str:
+        # A payload is untrusted data, never executable Markdown or a remote image.
+        if any(not ch.isprintable() for ch in value):
+            value = json.dumps(value, ensure_ascii=False)
+        fence = "`" * (1 + max((len(m) for m in re.findall(r"`+", value)), default=0))
+        pad = " " if value.startswith(("`", " ")) or value.endswith(("`", " ")) else ""
+        return f"{fence}{pad}{value}{pad}{fence}"
+
+    def markdown(self) -> str:
+        label = ui("ui.qr_code")
+        if self.encoding != "text":
+            label += f" ({self.encoding})"
+        return f"**{label}** · {self.literal(self.value)}"
+
+
 def _md_grid(rows: list[list[str]]) -> str:
     width = max(map(len, rows))
 
     def row(values: list[str]) -> str:
         fields = [
-            escape(str(s), quote=False).replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>") for s in values
+            escape(number_text(str(s)), quote=False).replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>") for s in values
         ]
         return "| " + " | ".join(fields + [""] * (width - len(fields))) + " |"
 
@@ -132,6 +185,8 @@ class Table(Block):
     preview: bytes = field(default=b"", repr=False, compare=False)
     cell_styles: dict[str, str] = field(default_factory=dict, kw_only=True)
     cell_spans: list[list[int]] = field(default_factory=list, kw_only=True)
+    value_boxes: dict[str, list[float]] = field(default_factory=dict, kw_only=True)
+    number_notes: dict[str, str] = field(default_factory=dict, kw_only=True)
     requires_review: bool = field(default=False, kw_only=True)
 
     @property
@@ -165,7 +220,12 @@ class Table(Block):
 
     def markdown(self) -> str:
         if not self.cells:
-            return self.text
+            return number_text(self.text)
+        from .statistical_checks import literal_number
+
+        if any(r >= self.header_row_count and h > 1 and w == 1 and r < len(self.cells) and 0 < c < len(self.cells[r]) - 1
+               and literal_number(self.cells[r][c]) is not None for r,c,h,w in self.cell_spans):
+            return self.html()
         width = max(map(len, self.cells))
         headers = self.cells[: self.header_row_count]
         labels = [
@@ -183,6 +243,8 @@ class Table(Block):
             "headerRowCount": self.header_row_count,
             "columnHeaderPaths": self.column_header_paths,
             "cellSpans": self.cell_spans,
+            **({"valueBoxes": self.value_boxes} if self.value_boxes else {}),
+            **({"numberNotes": self.number_notes} if self.number_notes else {}),
             **({"cellStyles": self.cell_styles} if self.cell_styles else {}),
             "requires_review": self.requires_review,
             "path": "tables/" + self.filename,
@@ -199,9 +261,12 @@ class Image(Block):
     visual_rows: list[list[str]] = field(default_factory=list, kw_only=True)
     source_tables: list[str] = field(default_factory=list, kw_only=True)
     chart_data: dict = field(default_factory=dict, kw_only=True)
+    visual_facts: list[dict] = field(default_factory=list, kw_only=True)
 
     @property
     def requires_review(self) -> bool:
+        if self.role == "source_page":
+            return True
         if self.role == "map":
             return self.chart_data.get("method") != "legend_and_table"
         if self.role != "chart":
@@ -215,8 +280,8 @@ class Image(Block):
             return []
         return [
             [
-                "الفئة / Category" if self.chart_data["kind"] == "pie" else "السنة / Year",
-                *[s["label"] + " (تقديري / estimate)" for s in lines],
+                f'{catalog("ar")["evidence.category_bilingual"]}' if self.chart_data["kind"] == "pie" else f'{catalog("ar")["evidence.year_bilingual"]}',
+                *[s["label"] + f' ({catalog("ar")["evidence.estimate_bilingual"]})' for s in lines],
             ],
             *[
                 [label, *[str(s["estimates"][i]) for s in lines]]
@@ -236,6 +301,10 @@ class Image(Block):
                 source_tables=self.source_tables,
                 requires_review=self.requires_review,
             )
+        if self.visual_facts:
+            data.update(visual_facts=self.visual_facts, visual_rows=self.visual_rows)
+        if self.role == "source_page":
+            data["requires_review"] = True
         return data
 
 
@@ -250,7 +319,7 @@ class Formula(Block):
 
     def markdown(self) -> str:
         if self.text:
-            return "$$\n" + self.text + "\n$$"
+            return "$$\n" + number_text(self.text) + "\n$$"
         return f"![Equation](images/{self.filename})" if self.data else ""
 
 
@@ -265,6 +334,10 @@ class Page:
     printed_page: int | None = None
     outline: tuple[str, ...] = ()
     processing: dict[str, Any] = field(default_factory=dict, kw_only=True)
+
+    @property
+    def qr_codes(self) -> list[QRCode]:
+        return [b for b in self.blocks if isinstance(b, QRCode)]
 
     @property
     def tables(self) -> list[Table]:
@@ -284,12 +357,12 @@ class Page:
         assets: dict[str, str] | None = None,
     ) -> str:
         number = self.page_idx + 1
-        parts = [] if self.blocks or not self.text else [self.text]
+        parts = [] if self.blocks or not self.text else [number_text(self.text)]
         if page_breaks:
             printed = (
-                f" · الرقم المطبوع {self.printed_page}" if self.printed_page and self.printed_page != number else ""
+                f" · {ui('ui.printed_page')} {self.printed_page}" if self.printed_page and self.printed_page != number else ""
             )
-            parts.insert(0, f"## بداية الصفحة {number}{printed}")
+            parts.insert(0, f"## {ui('ui.page_start')} {number}{printed}")
         if add_markers:
             parts.insert(0, f"<!-- page {number} -->")
         for block in layout_items(self, include_margins=add_markers):
@@ -300,16 +373,20 @@ class Page:
                     parts.append(joined[block.locator])
             elif isinstance(block, Image) or (isinstance(block, Formula) and not block.text and block.data):
                 chart = block.role in {"chart", "map"} and isinstance(block, Image)
-                label = "رسم بياني" if chart else ("صورة" if isinstance(block, Image) else "معادلة")
+                label = ui("ui.chart") if chart else (ui("ui.image") if isinstance(block, Image) else ui("ui.formula"))
                 if block.role == "map":
-                    label = "خريطة"
+                    label = ui("ui.map")
+                if block.role == "infographic":
+                    label = ui("ui.infographic")
+                if block.role == "source_page":
+                    label = ui("ui.source_page_review")
                 if chart:
-                    lines = block.text.strip().splitlines()
-                    title = escape(lines[0], quote=False) if lines else label
-                    if len(lines) > 2 and re.fullmatch(r"(?:19|20)\d{2}", lines[2].strip()):
+                    lines = number_text(block.text).strip().splitlines()
+                    title = escape(block.chart_data.get("title") or (lines[0] if lines else label), quote=False)
+                    if len(lines) > 2 and re.fullmatch(YEAR_PATTERN, lines[2].strip()):
                         title += " · " + lines[2].strip()
                     parts.append("### " + title)
-                alt = f"{label} · صفحة {number}"
+                alt = f"{label} · {ui('ui.page')} {number}"
                 if assets is not None and block.data:
                     ref = f"figure-{len(assets) + 1}"
                     mime = "jpeg" if block.data.startswith(b"\xff\xd8") else "png"
@@ -319,20 +396,21 @@ class Page:
                     parts.append(f"![{alt}]({_source('images/' + block.filename, asset_base_url)})")
                 if chart:
                     if block.requires_review:
-                        parts.append("> يحتاج هذا الرسم إلى مراجعة القيم مع الأصل.")
-                    if block.visual_rows:
-                        parts.append(_md_grid(block.visual_rows))
+                        parts.append(f'> {ui("ui.check_the_chart_values_against_the")}.')
+                if isinstance(block, Image) and block.visual_rows:
+                    parts.append(_md_grid(block.visual_rows))
+                if chart:
                     if block.estimated_rows:
-                        parts.append("**تقديرات من شكل الرسم، وقد تختلف عن القيم الفعلية**")
+                        parts.append(f'**{ui("ui.estimates_from_the_chart_may_differ")}**')
                         parts.append(_md_grid(block.estimated_rows))
             elif block.role in {"doc_title", "paragraph_title"}:
-                parts.append(("# " if block.role == "doc_title" else "### ") + block.text)
+                parts.append(("# " if block.role == "doc_title" else "### ") + number_text(block.text))
             elif block.role == "caption":
-                parts.append("**" + escape(block.text, quote=False).replace("\n", "<br>") + "**")
+                parts.append("**" + escape(number_text(block.text), quote=False).replace("\n", "<br>") + "**")
             else:
                 parts.append(block.markdown())
         if page_breaks:
-            parts.append(f"**نهاية الصفحة {number}**")
+            parts.append(f"**{ui('ui.page_end')} {number}**")
         if add_markers:
             parts.append(f"<!-- end page {number} -->")
         return "\n\n".join(parts)
@@ -360,13 +438,19 @@ class DataWriter(Protocol):
 class ParseResult:
     pages: list[Page]
     total_pages: int = 0
-    tier: str = "flash"
+    tier: str = defaults.DEFAULT_TIER
     parse_mode: str = "auto"
     file_suffix: str = "pdf"
     document_id: str = ""
     page_sources: tuple[tuple[int, float, float], ...] = ()
     vision_reviews: tuple[dict[str, Any], ...] = ()
     source_title: str = ""
+    usage: dict[str, Any] = field(default_factory=dict, compare=False, kw_only=True)
+
+    @property
+    def exported_usage(self) -> dict[str, Any]:
+        """Keep volatile wall-clock timing out of reproducible evidence and archives."""
+        return {key: value for key, value in self.usage.items() if key != "elapsed_ms"}
 
     @classmethod
     def load(cls, directory: str | Path) -> ParseResult:
@@ -376,7 +460,7 @@ class ParseResult:
         def read(path: str) -> bytes:
             file = (root / path).resolve()
             if not file.is_relative_to(root):
-                raise ValueError("Asset outside the export")
+                raise ValueError(message("error.asset_outside_the_export"))
             return file.read_bytes()
 
         data = json.loads(read("structured_content.json"))
@@ -392,12 +476,12 @@ class ParseResult:
         """Restore the intermediate form and explicitly supplied relative image assets."""
         records = data.get("extensions", {}).get("realsoft_pdf", {}).get("blocks")
         if not isinstance(records, list):
-            raise ValueError("Missing source blocks in intermediate data")
+            raise ValueError(message("error.missing_source_blocks_in_intermediate_data"))
         media = assets or {}
 
         def read(name: str) -> bytes:
             if name not in media:
-                raise ValueError("Missing image asset: " + name)
+                raise ValueError(message("error.missing_image_asset") + name)
             return media[name]
 
         return cls._restore(data, records, read, media.__contains__)
@@ -408,8 +492,8 @@ class ParseResult:
         from zipfile import ZipFile
 
         with ZipFile(BytesIO(payload)) as z:
-            if len(z.filelist) > 20000 or sum(i.file_size for i in z.filelist) > 1024**3:
-                raise ValueError("Export too large")
+            if len(z.filelist) > defaults.MAX_ARCHIVE_ENTRIES or sum(i.file_size for i in z.filelist) > defaults.MAX_ARCHIVE_BYTES:
+                raise ValueError(message("error.export_too_large"))
             return cls._restore(
                 json.loads(z.read("structured_content.json")),
                 json.loads(z.read("blocks.json")),
@@ -438,7 +522,7 @@ class ParseResult:
             path = b.get("path") or ""
             filename = Path(path).name
             if path and path != ("tables/" if kind == "table" else "images/") + filename:
-                raise ValueError("Invalid asset path")
+                raise ValueError(message("error.invalid_asset_path"))
             if kind == "table":
                 preview = "images/" + Path(filename).stem + ".png"
                 block = Table(
@@ -447,6 +531,8 @@ class ParseResult:
                     header_row_count=b["headerRowCount"],
                     column_header_paths=b["columnHeaderPaths"],
                     cell_spans=b["cellSpans"],
+                    value_boxes=b.get("valueBoxes", {}),
+                    number_notes=b.get("numberNotes", {}),
                     cell_styles=b.get("cellStyles", {}),
                     requires_review=b.get("requires_review", False),
                     filename=filename,
@@ -462,7 +548,10 @@ class ParseResult:
                     visual_rows=b.get("visual_rows", []),
                     source_tables=b.get("source_tables", []),
                     chart_data=b.get("chart_data", {}),
+                    visual_facts=b.get("visual_facts", []),
                 )
+            elif kind == QRCode.kind:
+                block = QRCode(**info, encoding=b.get("encoding", "text"))
             elif kind == "equation":
                 block = Formula(**info, filename=filename, data=read(path) if path else b"")
             else:
@@ -473,7 +562,7 @@ class ParseResult:
             n = row["page"]
             blocks = groups[n]
             if row["locators"] != [b.locator for b in blocks]:
-                raise ValueError("Mismatched page locators")
+                raise ValueError(message("error.mismatched_page_locators"))
             pages.append(
                 Page(
                     n - 1,
@@ -497,7 +586,12 @@ class ParseResult:
             tuple(tuple(v) for v in ext.get("page_sources", [])),
             tuple(ext.get("vision_reviews", [])),
             ext.get("source_title", ""),
+            usage=ext.get("usage", {}),
         )
+
+    @property
+    def qr_codes(self) -> list[QRCode]:
+        return [code for page in self.pages for code in page.qr_codes]
 
     @property
     def formulas(self) -> list[Formula]:
@@ -517,8 +611,8 @@ class ParseResult:
         self,
         *,
         languages: tuple[str, ...] | list[str] = ("ar", "en"),
-        max_passage_chars: int = 1500,
-        max_chunk_tokens: int = 256,
+        max_passage_chars: int = defaults.PASSAGE_CHARACTERS,
+        max_chunk_tokens: int = defaults.EVIDENCE_TOKENS,
         extract_passages: bool = True,
         extract_sentences: bool = True,
         extract_table_facts: bool = True,
@@ -531,11 +625,11 @@ class ParseResult:
         from .pre_ingestion import prepare
 
         if not extract_passages:
-            raise ValueError("Source passages are required for pre-ingestion")
+            raise ValueError(message("error.source_passages_are_required_for_pre"))
         if extract_triples is None:
             extract_triples = generate is not None
         if extract_triples and (not extract_sentences or not callable(generate)):
-            raise ValueError("Triple extraction requires sentences and a generate callback")
+            raise ValueError(message("error.triple_extraction_requires_sentences_and_a"))
         return prepare(
             self,
             languages,
@@ -556,13 +650,19 @@ class ParseResult:
         query: str = "",
         context: int = 0,
         offset: int = 0,
-        limit: int = 12000,
+        limit: int = defaults.READ_CHARACTERS,
     ) -> dict[str, Any]:
         from .access import window
 
         return window(self, page, locator, query, context, offset, limit)
 
-    def crop(self, source: str | Path, locator: str, *, dpi: int = 144) -> bytes:
+    def verify_source(self, source: str | Path) -> None:
+        """Check the local input against the digest captured at parse time."""
+        with Path(source).open("rb") as stream:
+            if self.document_id and hashlib.file_digest(stream, "sha256").hexdigest() != self.document_id:
+                raise ValueError(message("error.source_differs_from_the_parsed_file"))
+
+    def crop(self, source: str | Path, locator: str, *, dpi: int = defaults.CROP_DPI) -> bytes:
         from .access import crop
 
         return crop(self, Path(source), locator, dpi)
@@ -578,10 +678,10 @@ class ParseResult:
             raise FileExistsError(target)
         with pymupdf.open(source) as src, pymupdf.open() as out:
             if not src.is_pdf or src.needs_pass or self.total_pages != len(src):
-                raise ValueError("Expected the original readable PDF")
+                raise ValueError(message("error.expected_the_original_readable_pdf"))
             for data in self.pages:
                 if not 0 <= data.page_idx < len(src):
-                    raise ValueError("Invalid physical page")
+                    raise ValueError(message("error.invalid_physical_page"))
                 out.insert_pdf(
                     src,
                     from_page=data.page_idx,
@@ -599,14 +699,10 @@ class ParseResult:
                     if visible.is_empty:
                         continue
                     bounds = visible * page.derotation_matrix
-                    color = {
-                        "image": (0.83, 0.29, 0.09),
-                        "table": (0.0, 0.43, 0.28),
-                        "equation": (0.45, 0.15, 0.66),
-                    }.get(b.kind, (0.07, 0.36, 0.7))
+                    color = _ANNOTATION_COLORS.get(b.kind, _DEFAULT_ANNOTATION_COLOR)
                     note = page.add_rect_annot(bounds)
                     note.set_colors(stroke=color)
-                    note.set_border(width=0.8)
+                    note.set_border(width=_ANNOTATION_BORDER)
                     note.set_info(title=b.role or b.kind, content=f"{index}  {b.locator}")
                     note.update()
                     pt = pymupdf.Point(visible.x0, max(8, visible.y0 - 1)) * page.derotation_matrix
@@ -717,6 +813,7 @@ class ParseResult:
                     **({"source_title": self.source_title} if self.source_title else {}),
                     "page_sources": [list(v) for v in self.page_sources],
                     "vision_reviews": list(self.vision_reviews),
+                    "usage": self.exported_usage,
                     "total_pages": self.total_pages,
                     "parse_mode": self.parse_mode,
                     "coverage": [
@@ -770,7 +867,7 @@ class ParseResult:
             root = Path(directory)
             root.mkdir(parents=True, exist_ok=True)
             if any(root.iterdir()):
-                raise FileExistsError(f"Choose an empty export directory: {root}")
+                raise FileExistsError(message("error.choose_an_empty_export_directory_path", path=root))
 
             def write(path: str, data: bytes) -> None:
                 target = root / path
@@ -808,7 +905,7 @@ class ParseResult:
                 or any(c in block.filename for c in "/\\:")
                 or block.filename in {".", ".."}
             ):
-                raise ValueError("Invalid asset name")
+                raise ValueError(message("error.invalid_asset_name"))
         for image in [*self.images, *formulas]:
             write("images/" + image.filename, image.data)
             if isinstance(image, Image) and image.estimated_rows:
@@ -860,7 +957,7 @@ def _serialize_page(page: Page, structured: bool, base: str) -> list[dict]:
 def _serialize_block(block: Block, page: Page, index: int, structured: bool, base: str) -> dict[str, Any]:
     bounds = block.bbox or (0, 0, page.width, page.height)
     size = (page.width, page.height) * 2
-    bbox = [round(max(0.0, min(1.0, value / max(limit, 0.001))), 6) for value, limit in zip(bounds, size, strict=True)]
+    bbox = [round(max(0.0, min(1.0, value / max(limit, _MIN_NORMALIZATION_EDGE))), _COORDINATE_PRECISION) for value, limit in zip(bounds, size, strict=True)]
     role = block.role or block.kind
     item = {"type": role, "bbox": bbox}
     if structured:
@@ -878,6 +975,8 @@ def _serialize_block(block: Block, page: Page, index: int, structured: bool, bas
         if block.data:
             item["image_source" if structured else "image_path"] = _source("images/" + block.filename, base)
         return item
+    if isinstance(block, QRCode):
+        item.update(block.payload())
     if not isinstance(block, (Image, Table)):
         item["content"] = block.text if structured else [{"type": "text", "content": block.text}]
         return item
@@ -897,6 +996,10 @@ def _serialize_block(block: Block, page: Page, index: int, structured: bool, bas
                 source_tables=block.source_tables,
                 csv_source=_source("charts/" + Path(block.filename).stem + ".csv", base),
             )
+        if isinstance(block, Image) and block.visual_facts:
+            item["visual_facts"] = block.visual_facts
+        if isinstance(block, Image) and role == "source_page":
+            item["requires_review"] = True
         if isinstance(block, Table):
             item.update(
                 cells=block.cells,
@@ -920,8 +1023,8 @@ def _serialize_block(block: Block, page: Page, index: int, structured: bool, bas
     return item
 
 
-def _crop(page: pymupdf.Page, box: pymupdf.Rect, angle: int = 0) -> pymupdf.Pixmap:
-    scale = min(2.0, MAX_RENDERED_PAGE_EDGE / max(box.width, box.height))
+def _crop(page: pymupdf.Page, box: pymupdf.Rect, angle: int = 0, *, zoom: float = 2.0) -> pymupdf.Pixmap:
+    scale = min(zoom, MAX_RENDERED_PAGE_EDGE / max(box.width, box.height))
     return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale).prerotate(angle), clip=box, alpha=False)
 
 
@@ -951,12 +1054,12 @@ def _compose_figures(page: pymupdf.Page, images: list[Image], regions: list[Regi
         members = []
         for image in remaining:
             rect = pymupdf.Rect(image.bbox)
-            if (rect & box).get_area() > 0.65 * min(rect.get_area(), box.get_area()):
+            if (rect & box).get_area() > _MIN_FIGURE_OVERLAP * min(rect.get_area(), box.get_area()):
                 members.append(image)
         if (
             len(members) == 1
             and region.label != "chart"
-            and pymupdf.Rect(members[0].bbox).get_area() >= 0.85 * box.get_area()
+            and pymupdf.Rect(members[0].bbox).get_area() >= _FULL_FIGURE_COVERAGE * box.get_area()
         ):
             continue
         for image in members:

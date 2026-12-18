@@ -16,7 +16,17 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 import pymupdf
 
 from .arabic_copy import _repair, _unicode_map
+from .formats import RAG_FORMATS, normalize_format
 from .pdf import Block, Formula, Image, Page, ParseResult, Table
+from .resources import message, ui
+
+_REFLOW_HORIZONTAL_MARGIN = 36
+_REFLOW_VERTICAL_MARGIN = 42
+_MAX_REFLOW_PAGES_PER_SOURCE = 1000
+_REGULAR_FONT_WEIGHT = 400
+_BOLD_FONT_WEIGHT = 700
+_OBFUSCATED_FONT_BYTES = 32
+_ALT_TEXT_LIMIT = 500
 
 
 def _blocks(page: Page) -> Iterator[Block]:
@@ -86,18 +96,16 @@ def _copy_map(pdf: pymupdf.Document) -> None:
 
 def _pdf(result: ParseResult, layout: str = "auto", source: str | Path | None = None) -> bytes:
     if layout not in {"auto", "original", "reflow"}:
-        raise ValueError("Invalid PDF layout")
+        raise ValueError(message("error.invalid_pdf_layout"))
     if layout == "original" or (
         layout == "auto" and source and result.file_suffix == "pdf" and not result.page_sources
     ):
         if source is None or result.file_suffix != "pdf" or result.page_sources:
-            raise ValueError("Original layout needs an unsplit PDF and its source")
-        with Path(source).open("rb") as stream:
-            if result.document_id and hashlib.file_digest(stream, "sha256").hexdigest() != result.document_id:
-                raise ValueError("Source differs from the parsed file")
+            raise ValueError(message("error.original_layout_needs_an_unsplit_pdf"))
+        result.verify_source(source)
         with pymupdf.open(source) as pdf:
             if not pdf.is_pdf or pdf.needs_pass or len(pdf) != result.total_pages:
-                raise ValueError("Invalid original PDF")
+                raise ValueError(message("error.invalid_original_pdf"))
             if [p.page_idx for p in result.pages] != list(range(len(pdf))):
                 pdf.select([p.page_idx for p in result.pages])
             _repair(pdf, 1, None, for_reader=True)
@@ -105,7 +113,7 @@ def _pdf(result: ParseResult, layout: str = "auto", source: str | Path | None = 
     buf = io.BytesIO()
     writer = pymupdf.DocumentWriter(buf)
     bounds = pymupdf.paper_rect("a4")
-    frame = bounds + (36, 42, -36, -42)
+    frame = bounds + (_REFLOW_HORIZONTAL_MARGIN, _REFLOW_VERTICAL_MARGIN, -_REFLOW_HORIZONTAL_MARGIN, -_REFLOW_VERTICAL_MARGIN)
     css = "body{font-size:12pt;line-height:1.5}p{margin:0 0 10pt}img{max-width:500pt;max-height:720pt}table{border-collapse:collapse;width:100%;font-size:9pt}td{border:0.5pt solid #789;padding:3pt}"
     for page in result.pages:
         assets: dict[str, bytes] = {}
@@ -116,17 +124,17 @@ def _pdf(result: ParseResult, layout: str = "auto", source: str | Path | None = 
         story = pymupdf.Story(
             html='<body dir="rtl">' + (content or "<p> </p>") + "</body>", user_css=css, archive=archive
         )
-        for _ in range(1000):
+        for _ in range(_MAX_REFLOW_PAGES_PER_SOURCE):
             more, area = story.place(frame)
             if more and area[3] <= frame.y0:
-                raise ValueError("Content exceeds the reflow page size")
+                raise ValueError(message("error.content_exceeds_the_reflow_page_size"))
             device = writer.begin_page(bounds)
             story.draw(device)
             writer.end_page()
             if not more:
                 break
         else:
-            raise ValueError("Reflow exceeds the per-page safety limit")
+            raise ValueError(message("error.reflow_exceeds_the_per_page_safety"))
     writer.close()
     with pymupdf.open(stream=buf.getvalue(), filetype="pdf") as pdf:
         _copy_map(pdf)
@@ -144,7 +152,7 @@ def _font_data(name: str) -> bytes:
 
 def _font_css(embedded: bool) -> str:
     rules = []
-    for name, weight in zip(_FONT_FILES, (400, 700), strict=True):
+    for name, weight in zip(_FONT_FILES, (_REGULAR_FONT_WEIGHT, _BOLD_FONT_WEIGHT), strict=True):
         url = ("data:font/ttf;base64," + base64.b64encode(_font_data(name)).decode()) if embedded else "fonts/" + name
         rules.append(
             f'@font-face{{font-family:Amiri;src:url("{url}") format("truetype");font-weight:{weight};font-style:normal}}'
@@ -170,8 +178,8 @@ def _word_fonts(doc: Any) -> None:
     for name, weight in zip(_FONT_FILES, ("Regular", "Bold"), strict=True):
         guid = uuid4()
         raw = bytearray(_font_data(name))
-        for i in range(32):
-            raw[i] ^= guid.bytes[15 - i % 16]
+        for i in range(_OBFUSCATED_FONT_BYTES):
+            raw[i] ^= guid.bytes[-1 - i % len(guid.bytes)]
         resource = Part(
             PackURI("/word/fonts/" + name.replace(".ttf", ".odttf")),
             "application/vnd.openxmlformats-officedocument.obfuscatedFont",
@@ -241,7 +249,7 @@ def _word(result: ParseResult) -> bytes:
                 scale = min(1, Inches(6) / image.width, Inches(8) / image.height)
                 image.width = int(image.width * scale)
                 image.height = int(image.height * scale)
-                image._inline.docPr.set("descr", b.text[:500] or b.kind)
+                image._inline.docPr.set("descr", b.text[:_ALT_TEXT_LIMIT] or b.kind)
             else:
                 p = doc.add_paragraph(
                     style={"doc_title": "Title", "paragraph_title": "Heading 1", "caption": "Caption"}.get(b.role)
@@ -273,7 +281,7 @@ def _epub(result: ParseResult) -> bytes:
         for i, name in enumerate(_FONT_FILES):
             z.writestr("fonts/" + name, _font_data(name))
             manifest.append(f'<item id="font{i}" href="fonts/{name}" media-type="font/ttf"/>')
-        z.writestr("license.xhtml", xhtml("رخصة الخط", "<pre>" + escape(_font_data("OFL.txt").decode()) + "</pre>"))
+        z.writestr("license.xhtml", xhtml(ui("ui.font_license"), "<pre>" + escape(_font_data("OFL.txt").decode()) + "</pre>"))
         manifest.append('<item id="license" href="license.xhtml" media-type="application/xhtml+xml"/>')
         z.writestr(
             "META-INF/container.xml",
@@ -281,7 +289,7 @@ def _epub(result: ParseResult) -> bytes:
         )
         for page in result.pages:
             key = f"p{page.page_idx + 1}"
-            title = f"صفحة {page.page_idx + 1}"
+            title = f"{ui('ui.page')} {page.page_idx + 1}"
             manifest.append(f'<item id="{key}" href="{key}.xhtml" media-type="application/xhtml+xml"/>')
             spine.append(f'<itemref idref="{key}"/>')
             nav.append(f'<li><a href="{key}.xhtml">{title}</a></li>')
@@ -289,12 +297,12 @@ def _epub(result: ParseResult) -> bytes:
         for i, (name, data) in enumerate(assets.items()):
             manifest.append(f'<item id="img{i}" href="{name}" media-type="image/png"/>')
             z.writestr(name, data)
-        z.writestr("nav.xhtml", xhtml("الفهرس", '<nav epub:type="toc"><ol>' + "".join(nav) + "</ol></nav>"))
+        z.writestr("nav.xhtml", xhtml(ui("ui.contents"), '<nav epub:type="toc"><ol>' + "".join(nav) + "</ol></nav>"))
         uid = result.document_id or hashlib.sha256(result.markdown().encode()).hexdigest()
         z.writestr(
             "content.opf",
             f"""<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id" xml:lang="ar">
-<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:sha256:{uid}</dc:identifier><dc:title>الكتاب المستخرج</dc:title><dc:language>ar</dc:language><meta property="dcterms:modified">{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}</meta></metadata>
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:sha256:{uid}</dc:identifier><dc:title>{ui('ui.extracted_book')}</dc:title><dc:language>ar</dc:language><meta property="dcterms:modified">{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}</meta></metadata>
 <manifest>{"".join(manifest)}</manifest><spine page-progression-direction="rtl">{"".join(spine)}</spine></package>""",
         )
     return out.getvalue()
@@ -378,7 +386,7 @@ def _html(result: ParseResult) -> str:
 
 def render(result: ParseResult, target: str, **options: Any) -> Any:
     """Render a single format. Use zip for a complete portable bundle."""
-    key = target.lower().replace("-", "_")
+    key = normalize_format(target)
     if key in {"md", "markdown"}:
         options.setdefault("embed_images", True)
         return result.markdown(**options)
@@ -386,11 +394,14 @@ def render(result: ParseResult, target: str, **options: Any) -> Any:
         return result.to_dict()
     if key == "structured_content":
         return result.structured_content(**options)
+    if key == "pre_ingestion_clean":
+        return result.pre_ingest(**options).retrieval_dict()
     if key == "pre_ingestion":
         return result.pre_ingest(**options).to_dict()
-    if key in {"rag_md", "rag_markdown", "rag_md_review"}:
+    if key in RAG_FORMATS:
         settings = {
-            k: options.pop(k) for k in ("title", "separator", "detailed", "include_review", "chunking") if k in options
+            k: options.pop(k)
+            for k in ("title", "source_name", "separator", "detailed", "include_review", "chunking") if k in options
         }
         if key == "rag_md_review":
             settings["include_review"] = True
@@ -414,4 +425,4 @@ def render(result: ParseResult, target: str, **options: Any) -> Any:
 
         with _pdf_lock:
             return _pdf(result, **options)
-    raise ValueError(f"Unknown render target: {target}")
+    raise ValueError(message("error.unknown_render_target_target", target=target))

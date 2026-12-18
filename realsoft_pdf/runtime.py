@@ -3,14 +3,31 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .resources import message
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    import onnxruntime as ort
+
+CPU_PROVIDER = "CPUExecutionProvider"
+DIRECTML_PROVIDER = "DmlExecutionProvider"
+LAYOUT_MODEL = "layout.onnx"
+LAYOUT_CONFIG = "layout.yml"
+LAYOUT_FILES = (LAYOUT_MODEL, LAYOUT_CONFIG)
+DETECTION_MODEL = "detection.onnx"
+RECOGNITION_MODEL = "recognition.onnx"
+RECOGNITION_CONFIG = "recognition.yml"
+OCR_FILES = (DETECTION_MODEL, RECOGNITION_MODEL, RECOGNITION_CONFIG)
+_INFERENCE_THREADS = 2
+_ONNX_ERROR_LEVEL = 3
 
 DEFAULT_CONFIG_PATH: Path | None = None
 _CONFIG_OVERRIDE: ContextVar[Path | None] = ContextVar("pdf_parser_config", default=None)
@@ -22,8 +39,8 @@ class PdfRuntime:
     local_model_revision: str | None = None
     tessdata_dir: str | None = None
     ocr_revision: str | None = None
-    onnx_provider: str = "CPUExecutionProvider"
-    vision_device: str = "cpu"
+    onnx_provider: str = CPU_PROVIDER
+    terra_enabled: bool = False
 
 
 def config_path() -> Path | None:
@@ -43,7 +60,7 @@ def use_pdf_runtime(path: Path | None) -> Iterator[None]:
 def _section(data: dict, key: str) -> dict:
     value = data.get(key, {})
     if not isinstance(value, dict):
-        raise ValueError(f"PDF parser config {key} must be an object")
+        raise ValueError(message("error.pdf_parser_config_key_must_be", key=key))
     return value
 
 
@@ -51,7 +68,7 @@ def _string(value: object) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("PDF parser config values must be nonempty strings")
+        raise ValueError(message("error.pdf_parser_config_values_must_be"))
     return value.strip()
 
 
@@ -60,7 +77,7 @@ def _path(value: object, root: Path) -> str | None:
     if text is None:
         return None
     if "://" in text:
-        raise ValueError("PDF parser assets must use local filesystem paths")
+        raise ValueError(message("error.pdf_parser_assets_must_use_local"))
     path = Path(text)
     return str((path if path.is_absolute() else root / path).resolve())
 
@@ -71,19 +88,22 @@ def load_pdf_runtime() -> PdfRuntime:
         return PdfRuntime()
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
-        raise ValueError("Unsupported PDF parser configuration version")
+        raise ValueError(message("error.unsupported_pdf_parser_configuration_version"))
     root = path.resolve().parent
     ocr = _section(data, "ocr")
     local = _section(data, "local")
+    terra = _section(data, "terra").get("enabled", False)
+    if type(terra) is not bool:
+        raise ValueError(message("error.terra_enabled_boolean"))
     if "packageDirectories" in local:
-        raise ValueError("PDF runtime uses the bundled S3dyeh PDF engine. Remove packageDirectories.")
+        raise ValueError(message("error.pdf_runtime_uses_the_bundled_s3dyeh"))
     return PdfRuntime(
         local_model_dir=_path(local.get("modelDirectory"), root),
         local_model_revision=_string(local.get("modelRevision")),
         tessdata_dir=_path(ocr.get("tessdataDirectory"), root),
         ocr_revision=_string(ocr.get("revision")),
-        onnx_provider=_string(local.get("onnxProvider")) or "CPUExecutionProvider",
-        vision_device=_string(local.get("visionDevice")) or "cpu",
+        onnx_provider=_string(local.get("onnxProvider")) or CPU_PROVIDER,
+        terra_enabled=terra,
     )
 
 
@@ -91,22 +111,35 @@ def onnx_providers() -> list[str]:
     import onnxruntime as ort
 
     requested = load_pdf_runtime().onnx_provider
-    cpu = "CPUExecutionProvider"
-    if requested == cpu:
-        return [cpu]
+    if requested == CPU_PROVIDER:
+        return [CPU_PROVIDER]
     supported = [
         "CUDAExecutionProvider",
-        "DmlExecutionProvider",
+        DIRECTML_PROVIDER,
         "CoreMLExecutionProvider",
         "ROCMExecutionProvider",
         "OpenVINOExecutionProvider",
     ]
     available = [p for p in supported if p in ort.get_available_providers()]
     if requested == "auto":
-        return available[:1] + [cpu]
+        return available[:1] + [CPU_PROVIDER]
     if requested not in available:
-        raise ValueError("Unavailable local ONNX provider: " + requested)
-    return [requested, cpu]
+        raise ValueError(message("error.unavailable_local_onnx_provider") + requested)
+    return [requested, CPU_PROVIDER]
+
+
+def inference_sessions(directory: Path, *models: str) -> tuple[ort.InferenceSession, ...]:
+    """Load a group of models with the same provider, limits and execution policy."""
+    import onnxruntime as ort
+
+    providers = onnx_providers()
+    options = ort.SessionOptions()
+    if providers[0] == DIRECTML_PROVIDER:
+        options.enable_mem_pattern = False
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    options.intra_op_num_threads = _INFERENCE_THREADS
+    options.log_severity_level = _ONNX_ERROR_LEVEL
+    return tuple(ort.InferenceSession(str(directory / model), options, providers=providers) for model in models)
 
 
 def diagnostics(config: Path | None = None) -> dict:
@@ -127,12 +160,12 @@ def diagnostics(config: Path | None = None) -> dict:
             "version": __version__,
             "onnx_available": ort.get_available_providers(),
             "onnx_selected": onnx_providers(),
-            "vision_device": rt.vision_device,
-            "layout_files": present("layout.onnx", "layout.yml"),
-            "ocr_files": present("detection.onnx", "recognition.onnx", "recognition.yml"),
-            "vision_files": present("vision/model.safetensors", "vision/config.json"),
+            "layout_files": present(*LAYOUT_FILES),
+            "ocr_files": present(*OCR_FILES),
+            "terra_enabled": rt.terra_enabled,
+            "terra_key_available": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
             "installed": {
                 name: find_spec(name) is not None
-                for name in ("torch", "transformers", "xlrd", "olefile", "striprtf", "fastapi", "uvicorn")
+                for name in ("httpx", "xlrd", "olefile", "striprtf", "fastapi", "uvicorn")
             },
         }

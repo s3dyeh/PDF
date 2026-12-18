@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import pymupdf
 import pytest
 
-from realsoft_pdf import Block, Page, ParseResult, Table
+from realsoft_pdf import Block, Page, ParseResult, Table, parse
 from realsoft_pdf.extract import _text_frame
 from realsoft_pdf.tables import (
     _FULL_MONTHS,
@@ -11,12 +14,54 @@ from realsoft_pdf.tables import (
     _expand_numeric_cells,
     _PositionedWord,
     _unruled_annual_header,
+    comparison_card,
 )
 
 
 def _extract(columns: list[str], rows: list[list[str]]) -> dict:
     t = Table(1, "table", None, "", [columns, *rows], 1, [], "data.csv")
     return ParseResult([Page(0, "", "extracted", [t])]).pre_ingest().tables[0]
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "year_header"),
+    [
+        ("عدد الرحلات الداخلية", "رحلة\n7,038 2026\n% 8.1\n6,509 2025", "السنة"),
+        ("Number of internal flights", "Flights\n2026 7,038\n8.1%\n6,509\n2025", "Year"),
+    ],
+)
+def test_comparison_card_recovers_year_values_and_printed_change(title: str, body: str, year_header: str) -> None:
+    grid = PdfGrid((0, 0, 200, 100), (0, 20), [[title], [body]])
+    result = comparison_card(1, grid)
+    assert result is not None
+    assert result.bounds == grid.bounds
+    assert result.cells[0][0] == year_header
+    assert result.cells[1:] == [["2026", "7,038", "8.1%"], ["2025", "6,509", ""]]
+    assert not _extract(result.cells[0], result.cells[1:])["requires_review"]
+
+
+def test_comparison_card_rejects_conflicting_or_ambiguous_year_values() -> None:
+    for body in ("Flights\n2026 7,038\n9.0%\n2025 6,509", "Flights\n2026 7,038\n8.1%\n2025 2024"):
+        assert comparison_card(1, PdfGrid((0, 0, 200, 100), (0, 20), [["Flights"], [body]])) is None
+
+
+def test_comparison_cards_keep_the_shared_period_in_facts(tmp_path: Path) -> None:
+    path = tmp_path / "comparison-cards.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=500, height=400)
+        page.insert_text((145, 45), "Flight activity (Arrivals)")
+        page.insert_text((150, 75), "Through October (2025-2026)")
+        for x, title in ((40, "Internal flights"), (280, "International flights")):
+            page.draw_rect(pymupdf.Rect(x, 110, x + 180, 240))
+            page.draw_line((x, 140), (x + 180, 140))
+            page.insert_text((x + 10, 130), title)
+            page.insert_text((x + 10, 162), "Flights\n2026 7,038\n8.1%\n2025 6,509")
+        pdf.save(path)
+    result = parse(path, ocr_mode="txt", image_analysis=False)
+    facts = result.pre_ingest().table_facts
+    counts = [fact for fact in facts if fact.get("numeric_value") == "7038"]
+    assert len(counts) == 2
+    assert all(fact["year"] == 2026 and "Through October" in fact["embedding_text"] for fact in counts)
 
 
 def test_parallel_translations_require_exclusive_scripts() -> None:

@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from decimal import Decimal
+from itertools import combinations
 from typing import TYPE_CHECKING, Any
 
+from . import defaults
 from .evidence_chunks import _count
 from .partition import optimal_ranges
+from .rag_fields import _join, _plain, _units, _value
 from .statistical_checks import _role
 from .statistical_checks import year as printed_year
 
@@ -20,8 +23,6 @@ Record = dict[str, Any]
 
 def _panel_references(md: _Markdown) -> tuple[dict, dict]:
     """Index alternative spellings from released tables, never their amounts."""
-    from .rag_markdown import _plain
-
     # A code alone is not a key across tables. Require the very same
     # description and code, and cite the alternate label independently.
     references = defaultdict(dict)
@@ -54,8 +55,6 @@ def _panel_references(md: _Markdown) -> tuple[dict, dict]:
 
 
 def _column_variants(names: list[str], index: dict, is_total: bool) -> list[str]:
-    from .rag_markdown import _plain
-
     variants = []
     for name in names:
         if _role(name) == "total":
@@ -79,8 +78,6 @@ def period_panels(md: _Markdown) -> tuple[list[str], list[str]]:
     Keep the same label columns, measurement columns and scale. A missing
     column changes the grouping key. Never backfill or merge across tables.
     """
-    from .rag_markdown import _join, _plain, _units, _value
-
     references, columns_by_name = _panel_references(md)
     totals, details = [], []
     for tid, table in md.tables.items():
@@ -124,11 +121,7 @@ def period_panels(md: _Markdown) -> tuple[list[str], list[str]]:
             if not all(names) or len(set(names)) != len(names) or any("|" in s for s in names):
                 continue
             is_total = any(_role(val) == "total" for _, val in keys)
-            label = (
-                md.tr("إجمالي كل عمود · ", "") + "Column totals"
-                if is_total
-                else md.tr("قيمة كل بند حسب العام", "Values by year")
-            )
+            label = md.tr("rag.column_totals") if is_total else md.tr("rag.values_by_year")
             title = _join([label, *[_join([_plain(" ".join(paths[c])), _plain(val)], " = ") for c, val in keys]])
             links = {}
             for _, code in keys:
@@ -136,23 +129,19 @@ def period_panels(md: _Markdown) -> tuple[list[str], list[str]]:
                     for _, name in keys:
                         links.update(references.get((code, name.casefold()), {}))
             if links:
-                title += (
-                    " · "
-                    + md.tr("تطابق الرمز والوصف", "Matching code and label")
-                    + " · "
-                    + _join([*links, *links.values()])
-                )
+                title += " · " + md.tr("rag.matching_code_and_label") + " · " + _join([*links, *links.values()])
             variants = _column_variants(names, columns_by_name, is_total)
             if variants:
-                source_hint = md.tr("أسماء مرتبطة", "Related labels") + " · " + _join(variants)
+                source_hint = md.tr("rag.related_labels") + " · " + _join(variants)
             else:
                 source_hint = ""
             source = _join([md.captions.get(tid, ""), unit, md.profiles[tid]["ref"], f"PDF {table['source_page']}"])
             header = " | ".join(
-                [md.tr("البند", "Item"), *(f"{date} ({md.tr('صف', 'row')} {row})" for _, date, row, _ in rows)]
+                [md.tr("rag.item"), *(f"{date} ({md.tr('rag.row')} {row})" for _, date, row, _ in rows)]
             )
             lines = [header, " | ".join(["---"] * (len(rows) + 1))]
             for col, name in zip(columns, names):
+                name = md.column_label(tid, col, name, is_total)
                 lines.append(" | ".join([name, *(_value(row[col]) for _, _, _, row in rows)]))
             block = f"### {title}\n\n{source}\n\n" + "\n".join(lines)
             if source_hint and _count(block) + _count(source_hint) <= md.budget:
@@ -179,8 +168,6 @@ def annual_grids(md: _Markdown) -> list[str]:
     Never combine separate tables, omit an axis or substitute a missing cell.
     A printed code allows a smaller grid when long labels would split it.
     """
-    from .rag_markdown import _join, _plain, _units, _value
-
     panels = defaultdict(lambda: defaultdict(dict))
     for (metric, axis, level, fixed), items in md.groups.items():
         if level != 0 or md.dims[axis]["origin"] != "column:0" or len(fixed) != 1:
@@ -214,7 +201,7 @@ def annual_grids(md: _Markdown) -> list[str]:
         if any("|" in name for name in [label, *names]):
             continue
         columns_text = " | ".join([label, *names])
-        heading = "### " + _join([year, caption, md.tr("قيم المجموعة · ", "") + "Group comparison", *names])
+        heading = "### " + _join([year, caption, md.tr("rag.group_comparison"), *names])
         codes = {mid: printed_code(md.members[mid]) for mid in rows}
         can_shorten = all(codes.values()) and len(set(codes.values())) == len(rows)
         formats = [False, True] if can_shorten else [False]
@@ -224,7 +211,7 @@ def annual_grids(md: _Markdown) -> list[str]:
                 name = codes[mid] if compact else md.member(mid).replace("|", r"\|")
                 values = [_value(row[k]) for k in columns]
                 lines.append(" | ".join([name, *values, str(row[columns[0]]["row"] + 1)]))
-            header = f"{heading}\n\n{source}\n\n{columns_text} | {md.tr('صف', 'Row')}\n" + " | ".join(
+            header = f"{heading}\n\n{source}\n\n{columns_text} | {md.tr('rag.row_title')}\n" + " | ".join(
                 ["---"] * (len(columns) + 2)
             )
             block = header + "\n" + "\n".join(lines)
@@ -237,9 +224,7 @@ def annual_grids(md: _Markdown) -> list[str]:
             (prev := md.previous.get(f["id"])) and prev["table_id"] == tid and _units(prev) == unit for f in cells
         ):
             continue
-        heading = "### " + _join(
-            [f"{int(year) - 1} → {year}", caption, md.tr("قارن قيم المجموعة · ", "") + "Compare group values"]
-        )
+        heading = "### " + _join([f"{int(year) - 1} → {year}", caption, md.tr("rag.compare_group_values")])
         for compact in formats:
             lines = []
             for mid, row in rows.items():
@@ -254,10 +239,61 @@ def annual_grids(md: _Markdown) -> list[str]:
     return result
 
 
+def _observed_equations(
+    series: dict, names: dict[str, str], targets: tuple[str, ...]
+) -> tuple[str, str, str, str, Decimal] | None:
+    """Find a unique pair explaining both a sum and a difference over time.
+
+    Require independent variation, aligned units (checked by series_grid),
+    several periods and a joint exact match. Report observed identities only.
+    """
+    if (
+        len(series) < defaults.MIN_IDENTITY_PERIODS
+        or len(names) < defaults.IDENTITY_SERIES
+        or len(set(names.values())) != len(names)
+    ):
+        return None
+    values = {m: tuple(Decimal(series[y][m][0]["numeric_value"]) for y in sorted(series)) for m in names}
+    # Index candidate series by their first value. Derive the two operands
+    # from the sum and difference instead of enumerating quadruples.
+    precision = min(v.as_tuple().exponent for seq in values.values() for v in seq)
+    quantum = Decimal(1).scaleb(precision)
+    index = defaultdict(list)
+    for m, seq in values.items():
+        if len(set(seq)) > 1:
+            index[seq[0]].append(m)
+
+    def operand(estimate: Decimal) -> str | None:
+        choices = [m for k in (-1, 0, 1) for m in index.get(estimate + k * quantum, ())]
+        return choices[0] if len(choices) == 1 else None
+
+    match = None
+    for total, difference in combinations(targets, 2):
+        a, b = values[total], values[difference]
+        if abs(a[0]) < abs(b[0]):
+            total, difference, a, b = difference, total, b, a
+        # Rounded sums can put the estimated operands half a unit off-grid.
+        left = operand(((a[0] + b[0]) / 2).quantize(quantum))
+        right = operand(((a[0] - b[0]) / 2).quantize(quantum))
+        if not left or not right or len({left, right, total, difference}) != defaults.IDENTITY_SERIES:
+            continue
+        x, y = values[left], values[right]
+        if min(min(x), min(y)) < 0 or not any(i * y[0] != j * x[0] for i, j in zip(x, y)):
+            continue
+        errors = [max(abs(s - i - j), abs(d - i + j)) for s, d, i, j in zip(a, b, x, y)]
+        if (
+            min(errors) == 0
+            and max(errors) <= quantum
+            and all(e * defaults.PERCENT <= s * defaults.MAX_RECONCILIATION_PERCENT for e, s in zip(errors, a))
+        ):
+            if match is not None:
+                return None
+            match = total, difference, left, right, max(errors)
+    return match
+
+
 def series_grid(md: _Markdown, primary: tuple[str, ...], series: dict, title: str) -> list[str]:
     """Combine aligned years only when rows, labels and units stay stable."""
-    from .rag_markdown import _join, _plain, _units, _value
-
     if len(series) < 2:
         return []
     years = sorted(series)
@@ -295,6 +331,25 @@ def series_grid(md: _Markdown, primary: tuple[str, ...], series: dict, title: st
     if not all(mid in lines for mid in primary):
         return []
     result = []
+    if identity := _observed_equations(series, names, primary):
+        total, difference, left, right, gap = identity
+        sign = "≈" if gap else "="
+        label = md.tr("rag.observed_formula_inferred_from_values")
+        panel = "### " + _join([label, title, source])
+
+        # Identify terms by their source rows, including the parent of a sub-item.
+        def operand_name(mid: str) -> str:
+            parent = md.members[mid].get("parent_id")
+            return (md.member(parent) + " › " if parent else "") + names[mid].lstrip("- ")
+
+        panel += f"\n\n- {names[total]} {sign} {operand_name(left)} + {operand_name(right)}"
+        panel += f"\n- {names[difference]} {sign} {operand_name(left)} − {operand_name(right)}"
+        if gap:
+            panel += "\n\n" + md.tr("rag.maximum_discrepancy") + f" = {gap:,f}"
+        # Keep both operands and results in the same passage.
+        panel += "\n\n" + "\n".join(lines[m] for m in (left, right, total, difference))
+        if md.fits(panel):
+            result.append(panel)
     groups = [list(primary)]
     for parent in primary:
         children = [m for m in first if md.members[m].get("parent_id") == parent]
@@ -302,13 +357,15 @@ def series_grid(md: _Markdown, primary: tuple[str, ...], series: dict, title: st
             groups.append([parent, *children])
     for group in groups:
         label = (
-            md.tr("المقارنة بين القيم السنوية · ", "") + "Annual values for comparing changes"
+            md.tr("rag.annual_values_for_comparing_changes")
             if group == list(primary)
-            else md.tr("قارن بين قيمة كل بند وإجمالي المجموعة · ", "") + "Total and components"
+            else md.tr("rag.distinguish_the_total_from_its_components")
         )
         heading = "### " + _join([label, *(names[mid] for mid in group)])
         header = _join([heading, source]) + "\n\n" + title
-        header += " · " + md.tr("القيم بترتيب السنوات", "Values in year order")
+        header += " · " + (
+            md.tr("rag.component_years") if tuple(group) == primary else md.tr("rag.values_in_year_order")
+        )
         grouped = {mid: [lines[mid]] for mid in group}
         space = md.budget - _count(header) - sum(_count(lines[mid]) for mid in group)
         if tuple(group) == primary:
@@ -325,11 +382,11 @@ def series_grid(md: _Markdown, primary: tuple[str, ...], series: dict, title: st
         if len(dates) < 2 or len(lines) <= len(primary):
             continue
         subset = [y for y in years if str(y) in dates]
-        label = md.tr("المقارنة بين السنوات · ", "") + "Annual comparison"
+        label = md.tr("rag.annual_comparison")
         head = "### " + _join(
             [label, title, display_unit, md.profiles[tid]["ref"], f"PDF {md.tables[tid]['source_page']}"]
         )
-        labels = [md.tr("الصف", "Row"), "---"]
+        labels = [md.tr("rag.row_definite"), "---"]
         for mid, name in names.items():
             number = first[mid][0]["row"] + 1
             # Replace mirrored outline bullets with one hierarchy marker.
@@ -360,8 +417,6 @@ def series_grid(md: _Markdown, primary: tuple[str, ...], series: dict, title: st
 
 def rank_changes(md: _Markdown, group: list, header: str) -> list[str]:
     """Compare leaders over the same observed population. Never cut through ties."""
-    from .rag_markdown import _value
-
     ranked = []
     for prior in (True, False):
         observations = [(m, md.previous[f["id"]] if prior else f) for m, f in group]

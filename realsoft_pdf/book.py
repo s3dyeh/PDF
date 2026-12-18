@@ -13,7 +13,29 @@ from typing import TYPE_CHECKING, Iterator
 
 import pymupdf
 
+from . import defaults
+from .digits import NUMERIC_SIGNS, normalize_digits, number_text
+from .resources import VOCABULARY, ui
 from .rtl import bidi_html
+
+_MAX_RUNNING_TEXT_CHARS = 180
+_HEADER_CUTOFF = 0.094
+_FOOTER_CUTOFF = 0.925
+_SIDE_HEADER_CUTOFF = 0.09
+_SIDE_FOOTER_CUTOFF = 0.91
+_MIN_CONTINUATION_BOTTOM = 0.74
+_MAX_CONTINUATION_TOP = 0.29
+_COLUMN_ALIGNMENT_TOLERANCE = 0.04
+_MIN_COLUMN_WIDTH = 0.12
+_MAX_COLUMN_WIDTH = 0.64
+_MIN_COLUMN_GUTTER = 0.025
+_MIN_COLUMN_SPLIT = 0.3
+_MAX_COLUMN_SPLIT = 0.7
+_MAX_PARALLEL_LINE_GAP = 8
+_PARALLEL_LINE_GAP_RATIO = 0.55
+_MIN_PARALLEL_TOLERANCE = 9
+_PARALLEL_TOLERANCE_RATIO = 0.35
+_MIN_FIGURE_COVERAGE = 0.55
 
 if TYPE_CHECKING:
     from .pdf import Block, Page, ParseResult, Table
@@ -24,14 +46,14 @@ def search_key(text: str) -> str:
     text = unicodedata.normalize("NFKC", text).casefold().translate(str.maketrans("یک", "يك"))
     return " ".join(
         "".join(
-            str(unicodedata.decimal(ch)) if ch.isdecimal() else ch
-            for ch in text
+            ch
+            for ch in normalize_digits(text)
             if ch != "ـ" and unicodedata.category(ch) not in {"Mn", "Cf"}
         ).split()
     )
 
 
-_SEARCH_FOLD = str.maketrans("أإآٱ٬٫٪−،؛؟", "اااا,.%-,;?")
+_SEARCH_FOLD = NUMERIC_SIGNS | str.maketrans("أإآٱ،؛؟", "اااا,;?")
 _SCRIPT_EDGE = re.compile(r"(?<=[ء-غف-ي])(?=[a-z\d]|[+-]\d)|(?<=[a-z\d])(?=[ء-غف-ي])")
 
 
@@ -95,11 +117,11 @@ def mark_running_text(pages: list[Page]) -> list[Page]:
     """Retain recurring margins for citations but omit them in reading mode."""
 
     def margin(page: Page, b: Block) -> tuple[str, str] | None:
-        if len(page.blocks) < 2 or b.kind != "text" or not b.bbox or len(b.text) > 180 or not page.height:
+        if len(page.blocks) < 2 or b.kind != "text" or not b.bbox or len(b.text) > _MAX_RUNNING_TEXT_CHARS or not page.height:
             return None
-        role = "header" if b.bbox[3] <= 0.094 * page.height else "footer" if b.bbox[1] >= 0.925 * page.height else ""
+        role = "header" if b.bbox[3] <= _HEADER_CUTOFF * page.height else "footer" if b.bbox[1] >= _FOOTER_CUTOFF * page.height else ""
         if not role and page.width > page.height and b.bbox[3] - b.bbox[1] > b.bbox[2] - b.bbox[0]:
-            role = "header" if b.bbox[2] <= page.width * 0.09 else "footer" if b.bbox[0] >= page.width * 0.91 else ""
+            role = "header" if b.bbox[2] <= page.width * _SIDE_HEADER_CUTOFF else "footer" if b.bbox[0] >= page.width * _SIDE_FOOTER_CUTOFF else ""
         key = re.sub(r"\d+", "#", search_key(b.text))
         return (role, key) if role and len(key) > 4 else None
 
@@ -129,9 +151,9 @@ def table_groups(pages: list[Page]) -> list[TableGroup]:
         a, b = left.tables[-1], right.tables[0]
         if a.requires_review or b.requires_review or not left.width or not right.width:
             continue
-        if not a.bbox or not b.bbox or a.bbox[3] < left.height * 0.74 or b.bbox[1] > right.height * 0.29:
+        if not a.bbox or not b.bbox or a.bbox[3] < left.height * _MIN_CONTINUATION_BOTTOM or b.bbox[1] > right.height * _MAX_CONTINUATION_TOP:
             continue
-        if any(abs(a.bbox[i] / left.width - b.bbox[i] / right.width) > 0.04 for i in (0, 2)):
+        if any(abs(a.bbox[i] / left.width - b.bbox[i] / right.width) > _COLUMN_ALIGNMENT_TOLERANCE for i in (0, 2)):
             continue
         head = [[search_key(v) for v in row] for row in a.cells[: a.header_row_count]]
         if not any(any(row) for row in head) or head != [
@@ -141,7 +163,7 @@ def table_groups(pages: list[Page]) -> list[TableGroup]:
         if any(len(row) != len(head[0]) for t in (a, b) for row in t.cells):
             continue
         title, following = _heading(left, a), _heading(right, b)
-        if not (title and title == following) and not re.search(r"(?:^|\s)(?:تابع|يتبع|contd|continued)\b", following):
+        if not (title and title == following) and not re.search(VOCABULARY["continued_title_pattern"], following):
             continue
         if left.outline and right.outline and left.outline != right.outline:
             continue
@@ -169,17 +191,17 @@ class ParallelText:
                 cells.append(f'<td lang="{lang}" dir="{direction}">{label}</td>')
             rows.append("<tr>" + "".join(cells) + "</tr>")
         return (
-            '<div class="grid"><table class="parallel" dir="ltr"><thead><tr><th>English</th><th>العربية</th></tr></thead><tbody>'
+            f'<div class="grid"><table class="parallel" dir="ltr"><thead><tr><th>{ui("ui.english")}</th><th>{ui("ui.arabic")}</th></tr></thead><tbody>'
             + "".join(rows)
             + "</tbody></table></div>"
         )
 
     def markdown(self) -> str:
-        lines = ["| English | العربية |", "| :--- | ---: |"]
+        lines = [f'| {ui("ui.english")} | {ui("ui.arabic")} |', "| :--- | ---: |"]
         for en, ar, heading in self.rows:
             cells = []
             for value in (en, ar):
-                cell = escape(value, quote=False).replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
+                cell = escape(number_text(value), quote=False).replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
                 cells.append("**" + cell + "**" if heading and cell else cell)
             lines.append("| " + " | ".join(cells) + " |")
         return "\n".join(lines)
@@ -191,7 +213,7 @@ def column_divider(width: float, items: Iterator[tuple[tuple | None, str]]) -> f
     boxes = [
         box
         for box, text in items
-        if box and 0.12 * width <= box[2] - box[0] <= 0.64 * width and any(c.isalpha() for c in text)
+        if box and _MIN_COLUMN_WIDTH * width <= box[2] - box[0] <= _MAX_COLUMN_WIDTH * width and any(c.isalpha() for c in text)
     ]
     if len(boxes) < 4 or not any(b[0] < middle < b[2] for b in boxes):
         return middle
@@ -200,7 +222,7 @@ def column_divider(width: float, items: Iterator[tuple[tuple | None, str]]) -> f
     candidates = []
     for i, box in enumerate(boxes[1:], 1):
         cut = (edge + box[0]) / 2
-        if 2 <= i <= len(boxes) - 2 and box[0] - edge >= width * 0.025 and 0.3 * width <= cut <= 0.7 * width:
+        if 2 <= i <= len(boxes) - 2 and box[0] - edge >= width * _MIN_COLUMN_GUTTER and _MIN_COLUMN_SPLIT * width <= cut <= _MAX_COLUMN_SPLIT * width:
             columns = boxes[:i], boxes[i:]
             top = max(min(b[1] for b in col) for col in columns)
             bottom = min(max(b[3] for b in col) for col in columns)
@@ -241,7 +263,7 @@ def _parallel_text(blocks: list[Block], middle: float) -> ParallelText | None:
                     and (
                         j
                         or (
-                            top - out[-1][1] < min(8, step * 0.55)
+                            top - out[-1][1] < min(_MAX_PARALLEL_LINE_GAP, step * _PARALLEL_LINE_GAP_RATIO)
                             and not out[-1][2].endswith((".", "!", "?", "؟", "؛", ":"))
                         )
                     )
@@ -260,7 +282,7 @@ def _parallel_text(blocks: list[Block], middle: float) -> ParallelText | None:
     while i < len(left) or j < len(right):
         a = left[i] if i < len(left) else None
         b = right[j] if j < len(right) else None
-        if a and b and abs(a[0] - b[0]) <= max(9, min(a[1] - a[0], b[1] - b[0]) * 0.35):
+        if a and b and abs(a[0] - b[0]) <= max(_MIN_PARALLEL_TOLERANCE, min(a[1] - a[0], b[1] - b[0]) * _PARALLEL_TOLERANCE_RATIO):
             rows.append((a[2], b[2], a[3] or b[3]))
             matches += 1
             i += 1
@@ -309,27 +331,27 @@ def _block_html(block: Block) -> str:
 
     key = escape(block.locator, quote=True)
     if isinstance(block, Table):
-        warning = "<small>جدول مستخرج بنموذج الرؤية، يحتاج مراجعة</small>" if block.requires_review else ""
+        warning = f'<small>{ui("ui.vision_extracted_table_awaiting_review")}</small>' if block.requires_review else ""
         return warning + f'<div id="{key}" class="grid" dir="ltr">{block.html()}</div>'
     if isinstance(block, (Image, Formula)) and block.data:
         src = escape(block.filename, quote=True)
         link = f'<img loading="lazy" src="images/{src}" alt="{escape(block.role or block.kind)}">'
         if isinstance(block, Image) and block.visual_rows:
-            label = "القيم المطبوعة في الرسم أو الجدول" if block.chart_data else "قراءة آلية تحتاج مراجعة"
+            label = ui("ui.printed_chart_or_table_values") if block.chart_data else ui("ui.machine_reading_awaiting_review")
             link += f'<figcaption><a href="charts/{escape(Path(block.filename).stem)}.csv">{label}</a></figcaption>'
         if isinstance(block, Image) and block.role == "chart":
             if block.estimated_rows:
-                link += f'<a href="charts/{escape(Path(block.filename).stem)}-estimates.csv">تقديرات هندسية منفصلة</a>'
+                link += f'<a href="charts/{escape(Path(block.filename).stem)}-estimates.csv">{ui("ui.separate_geometric_estimates")}</a>'
             if block.requires_review:
-                link += "<aside>يحتاج هذا الرسم إلى مراجعة. اعتمد القيم المطبوعة عند الاستشهاد.</aside>"
+                link += f'<aside>{ui("ui.review_this_chart_cite_the_printed")}.</aside>'
             for series in block.chart_data.get("series", []):
                 if series.get("incomplete"):
-                    link += "<aside>بعض النسب غير مطبوعة. بقيت خاناتها فارغة.</aside>"
-                if "printed_sum" in series and abs(series["printed_sum"] - 100) > 0.51:
-                    link += f"<aside>مجموع النسب المطبوعة {series['printed_sum']:g}%</aside>"
+                    link += f'<aside>{ui("ui.some_percentages_are_absent_their_cells")}.</aside>'
+                if "printed_sum" in series and abs(series["printed_sum"] - defaults.PERCENT) > defaults.PIE_TOLERANCE:
+                    link += f"<aside>{ui('ui.sum_of_printed_percentages')} {series['printed_sum']:g}%</aside>"
                 for conflict in series.get("discrepancies", []):
                     value = conflict.get("table", conflict.get("printed"))
-                    link += f"<aside>{escape(conflict['category'])} · القيمة المطبوعة {escape(str(value))} · التقدير من الرسم {conflict['estimate']}</aside>"
+                    link += f"<aside>{escape(conflict['category'])} · {ui('ui.printed_value')} {escape(str(value))} · {ui('ui.chart_estimate')} {conflict['estimate']}</aside>"
             if block.source_tables:
                 link += (
                     "<p>"
@@ -337,7 +359,7 @@ def _block_html(block: Block) -> str:
                     + "</p>"
                 )
         if block.text:
-            link += f'<details><summary>النص المستخرج</summary><p dir="auto">{escape(block.text)}</p></details>'
+            link += f'<details><summary>{ui("ui.extracted_text")}</summary><p dir="auto">{escape(block.text)}</p></details>'
         return f'<figure id="{key}">{link}</figure>'
     tag = {"doc_title": "h2", "paragraph_title": "h3", "caption": "strong", "footnote": "small"}.get(block.role, "p")
     content = (
@@ -351,13 +373,13 @@ def _block_html(block: Block) -> str:
 def book_html(result: ParseResult) -> str:
     from .render import _font_css
 
-    items = ["<strong>فهرس الصفحات</strong>"]
+    items = [f'<strong>{ui("ui.page_index")}</strong>']
     if result.charts:
-        items.append('<a href="charts/index.json">بيانات الرسوم</a>')
+        items.append(f'<a href="charts/index.json">{ui("ui.chart_data")}</a>')
         items.append(
-            "<details><summary>الرسوم البيانية</summary>"
+            f'<details><summary>{ui("ui.charts")}</summary>'
             + "".join(
-                f'<a href="#{escape(b.locator)}">صفحة {b.page_number} · رسم {i}</a>'
+                f'<a href="#{escape(b.locator)}">{ui("ui.page")} {b.page_number} · {ui("ui.figure")} {i}</a>'
                 for i, b in enumerate(result.charts, 1)
             )
             + "</details>"
@@ -366,21 +388,19 @@ def book_html(result: ParseResult) -> str:
     prev = None
     for page in result.pages:
         n = page.page_idx + 1
-        label = f"من {result.total_pages}"
+        label = f"{ui('ui.of')} {result.total_pages}"
         if page.printed_page and page.printed_page != n:
-            label += f" · المطبوعة {page.printed_page}"
+            label += f" · {ui('ui.printed')} {page.printed_page}"
         if page.outline and page.outline != prev:
             items.append('<strong dir="auto">' + escape(" / ".join(page.outline)) + "</strong>")
         prev = page.outline
-        items.append(f'<a href="#p{n}">صفحة {n} {label}</a>')
+        items.append(f'<a href="#p{n}">{ui("ui.page")} {n} {label}</a>')
         content = "".join(b.html() if isinstance(b, ParallelText) else _block_html(b) for b in layout_items(page))
         sections.append(
-            f'<article id="p{n}"><header>بداية الصفحة {n} · {label}</header>{content}<footer class="page-end">نهاية الصفحة {n}</footer></article>'
+            f'<article id="p{n}"><header>{ui("ui.page_start")} {n} · {label}</header>{content}<footer class="page-end">{ui("ui.page_end")} {n}</footer></article>'
         )
     return (
-        """<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>الكتاب المستخرج</title>
-<style>"""
+        f'<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1"><title>{ui("ui.extracted_book")}</title>\n<style>'
         + _font_css(True)
         + """
 *{box-sizing:border-box}body{margin:0;display:grid;grid-template-columns:16rem minmax(0,1fr);background:#f2f5f6;color:#162c38;font:18px/1.8 Amiri,serif}
@@ -404,7 +424,7 @@ def _chart_series(page: pymupdf.Page, box: pymupdf.Rect, tables: list[Table]) ->
     """Return only printed values of a single, unambiguous chart."""
     from .charts import detect_plots
 
-    found = [plot for plot in detect_plots(page) if (plot.box & box).get_area() > 0.55 * plot.box.get_area()]
+    found = [plot for plot in detect_plots(page) if (plot.box & box).get_area() > _MIN_FIGURE_COVERAGE * plot.box.get_area()]
     if len(found) != 1:
         return [], []
     found[0].reconcile(tables)

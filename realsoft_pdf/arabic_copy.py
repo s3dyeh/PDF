@@ -14,6 +14,20 @@ from typing import TYPE_CHECKING
 
 import pymupdf
 
+from . import defaults
+from .resources import message, rules
+
+_MAX_FONT_TABLES = 256
+_MAX_OUTLINE_BYTES = 65536
+_MAX_WIDTH_MAP_BYTES = 262144
+_MAX_CID_COUNT = 65536
+_GLYPH_MATCH_BUDGET = 100000
+_MAX_CMAP_BYTES = 2_000_000
+_MIN_OUTLINE_BYTES = 10
+_COMPOSITE_FLAG = 128
+_MIN_SPACE_WIDTH = 100
+_MAX_SPACE_WIDTH = 500
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -179,7 +193,7 @@ def _font_tables(data: bytes) -> dict[bytes, memoryview]:
         return {}
     count = int.from_bytes(data[start + 4 : start + 6], "big")
     start += 12
-    if not 1 <= count <= 256 or start + 16 * count > len(data):
+    if not 1 <= count <= _MAX_FONT_TABLES or start + 16 * count > len(data):
         return {}
     tables = {}
     for tag, _, pos, size in struct.iter_unpack(">4sIII", data[start : start + 16 * count]):
@@ -206,9 +220,14 @@ def _outline(tables: dict[bytes, memoryview], glyph: int) -> bytes | None:
     if not fmt:
         start *= 2
         end *= 2
-    if not start <= end <= len(tables[b"glyf"]) or end - start > 65536:
+    if not start <= end <= len(tables[b"glyf"]) or end - start > _MAX_OUTLINE_BYTES:
         return None
     return bytes(tables[b"glyf"][start:end])
+
+
+def outline_fingerprint(outline: bytes) -> str:
+    """Match the verified prefix length of the shared glyph registry."""
+    return hashlib.sha256(outline).hexdigest()[:defaults.GLYPH_HASH_LENGTH]
 
 
 def _empty_glyph(data: bytes, glyph: int) -> bool:
@@ -217,67 +236,12 @@ def _empty_glyph(data: bytes, glyph: int) -> bool:
 
 # Short SHA-256 fingerprints of individually checked simple outlines. No font
 # files, names, glyph numbers or document-specific substitutions are needed.
-_SHAPES = {
-    "755724c697de92917b9bdd0eb21d753d": "%",
-    "933641b8242b5a94a3ac95bdc353d219": "&",
-    "14437e0aa795b5d2f3d3bf0970713164": ",",
-    "be25acf110775f3ea0e081079f240cd8": "-",
-    "8c634d761ebe6d73ff5c5a3b0ab0d4b9": ".",
-    "ee0bffc84d47fc110f6b49c124bf7681": "0",
-    "69ac8b01b5a04875d02969bd1f9d5d3f": "1",
-    "e285811b09b43dc9c8fccfe14dfa8f9c": "2",
-    "0222bb93eb50897d947493bd344e710e": "3",
-    "1a3e11c0a196ec5c02f7aedfd6314a1f": "4",
-    "1d8a3dbf41d6db3de1ed2af2d709f149": "5",
-    "bbc9c09f62f8b17a5b2049ddd5554f9f": "6",
-    "e7f9be4abd817364fd56873d0424c6b0": "7",
-    "601419f2741e5f2353048cbef2325273": "8",
-    "255afafa99ae0809eefb78a3a63457d5": "9",
-    "e1d7522c3b9ed0ec381d9d7ee2e8f2a8": ":",
-    "ffd1712223e6dbeb5e8ba3701a66c12b": "A",
-    "2b6ca363d57c029eaf21f756b635870e": "C",
-    "1162b73c2ac186ecb29901c9900d74ef": "D",
-    "b08caef7b348165b505cdf8a61a4ced3": "E",
-    "372a7dd453a978be82946c82c7082e11": "F",
-    "e919b3ccfc681626ce10c40b55a95628": "G",
-    "cc8f5b78e4bfa7df7de113390b8212f5": "H",
-    "c0209f8ba6aa7138bcaa2c248fc82a80": "I",
-    "d6b6fa811ce76824432ff9cde3899a44": "L",
-    "75226764800b9c3522bb7d613fe46dc6": "M",
-    "3d303e81ff38d3696b9a78b94e72ebd0": "N",
-    "10b5322958aa19c58adaf8332db319da": "O",
-    "14d613bc6692654d0e158f85a77bf831": "P",
-    "297778cc1d391743f0594ca71838f0f9": "R",
-    "7fe18a65c6031d30f1f967b3c373c0d6": "S",
-    "b50ad98f97686b6646cf1c6f0baf165f": "T",
-    "1341e2620c8237b33774d08a25e994a3": "V",
-    "0e919efde1103458a4a18b3b9cc8b5d7": "W",
-    "c871075fb40530584474bd35d493af4d": "a",
-    "844676bd155ccbd3d78044dfedca0773": "b",
-    "bac50a32053967aaa90490965ab2ec3e": "c",
-    "edb6ed02bf30b9e250254714228cbb1d": "d",
-    "a680d8f10cae01830ce5779fa6c42465": "e",
-    "81dfdb392272de15a352652efbbbc8e2": "f",
-    "2213576a861733625fbf23301f99c067": "g",
-    "f81c0819217657d9cd59c67be82aa6ea": "h",
-    "5df4a05a0fcc605ded5d0750ee773294": "i",
-    "7db247a58021c7571a2fee30db43198c": "l",
-    "52a7dde1d0aa4828c3ac9dfe02ada68e": "m",
-    "f4b8dbd17647e19d4899fab84f46ee74": "n",
-    "b18f809a888578fa762b3d3c6a41b5ac": "o",
-    "c5f50a7324f45cab96354c307ad2f6d4": "p",
-    "894305935661a2a7db5c9629f50b5801": "r",
-    "a3857331b72aec76b70eb50000637b43": "s",
-    "4c6af62efb0b71d1f7508d91009e75cb": "t",
-    "77c1bd662a053a0689909fb7b27f0323": "u",
-    "1bcbc573013078e11ba7ed9d0c207bf1": "v",
-    "72aa665ef80cb91aa2b2bd503f955701": "y",
-}
+_SHAPES = rules("glyphs")["outlines"]
 
 
 def _cid_widths(raw: str) -> dict[int, float]:
     """Read both compact and explicit CID width arrays, bounding malformed ranges."""
-    if len(raw) > 262144:
+    if len(raw) > _MAX_WIDTH_MAP_BYTES:
         return {}
     result = {}
     for match in re.finditer(r"(\d{1,5})\s*(?:\[([^\[\]]*)\]|\s+(\d{1,5})\s+([\d.]+))", raw):
@@ -286,10 +250,10 @@ def _cid_widths(raw: str) -> dict[int, float]:
             sizes = match[2].split()
         else:
             count = int(match[3]) - first + 1
-            if not 1 <= count <= 65536 - len(result):
+            if not 1 <= count <= _MAX_CID_COUNT - len(result):
                 return {}
             sizes = [match[4]] * count
-        if first + len(sizes) > 65536 or len(result) + len(sizes) > 65536:
+        if first + len(sizes) > _MAX_CID_COUNT or len(result) + len(sizes) > _MAX_CID_COUNT:
             return {}
         for i, value in enumerate(sizes, first):
             if i in result:
@@ -301,7 +265,7 @@ def _cid_widths(raw: str) -> dict[int, float]:
 def _embedded_labels(doc: pymupdf.Document, fonts: set[tuple[int, str]]) -> dict[str, set[str]]:
     """Collect explicit Unicode evidence from other embedded subsets in this extraction."""
     labels: dict[str, set[str]] = {}
-    budget = 100000
+    budget = _GLYPH_MATCH_BUDGET
     for font, subtype in sorted(fonts):
         if subtype != "Type0" or budget <= 0:
             continue
@@ -309,7 +273,7 @@ def _embedded_labels(doc: pymupdf.Document, fonts: set[tuple[int, str]]) -> dict
         if kind != "xref" or not _identity_child(doc, font):
             continue
         mapping = doc.xref_stream(int(ref.split()[0]))
-        if not mapping or len(mapping) > 2_000_000:
+        if not mapping or len(mapping) > _MAX_CMAP_BYTES:
             continue
         raw = doc.extract_font(font)[3]
         tables = _font_tables(raw) if raw else {}
@@ -324,8 +288,8 @@ def _embedded_labels(doc: pymupdf.Document, fonts: set[tuple[int, str]]) -> dict
                 if not char.isprintable() or char.isspace():
                     continue
                 outline = _outline(tables, int(src, 16))
-                if outline and len(outline) >= 10 and not outline[0] & 128:
-                    labels.setdefault(hashlib.sha256(outline).hexdigest()[:32], set()).add(char)
+                if outline and len(outline) >= _MIN_OUTLINE_BYTES and not outline[0] & _COMPOSITE_FLAG:
+                    labels.setdefault(outline_fingerprint(outline), set()).add(char)
     return labels
 
 
@@ -353,11 +317,11 @@ def _matching_map(data: bytes, widths: str, labels: dict[str, set[str]] | None =
         if outline is None:
             continue
         if not outline:
-            if 100 <= width <= 500:
+            if _MIN_SPACE_WIDTH <= width <= _MAX_SPACE_WIDTH:
                 blanks.append(gid)
             continue
         options = chars.get(gid, set()).copy()
-        digest = hashlib.sha256(outline).hexdigest()[:32]
+        digest = outline_fingerprint(outline)
         if labels:
             options.update(labels.get(digest, ()))
         if label := _SHAPES.get(digest):
@@ -394,7 +358,7 @@ def _recover_spacing_font(doc: pymupdf.Document, font: int, *, labels: dict[str,
     data = doc.extract_font(font)[3]
     if not data:
         return 0
-    if entry and 100 <= int(entry[2]) <= 500 and _empty_glyph(data, int(entry[1])):
+    if entry and _MIN_SPACE_WIDTH <= int(entry[2]) <= _MAX_SPACE_WIDTH and _empty_glyph(data, int(entry[1])):
         pairs = [f"<{int(entry[1]):04X}> <0020>"]
     else:
         pairs = _matching_map(data, widths, labels) if labels is not None else []
@@ -486,9 +450,9 @@ def repair_arabic_pdf(source: Path, output: Path) -> int:
         shutil.copyfile(source, scratch)
         with pymupdf.open(scratch) as doc:
             if not doc.is_pdf or doc.needs_pass or doc.get_sigflags() > 0:
-                raise ValueError("Expected an unsigned, unencrypted PDF")
+                raise ValueError(message("error.expected_an_unsigned_unencrypted_pdf"))
             if doc.xref_get_key(-1, "Encrypt")[0] != "null":
-                raise ValueError("Cannot export encrypted PDF")
+                raise ValueError(message("error.cannot_export_encrypted_pdf"))
             count = _repair(doc, 1, None, for_reader=True)
             if count:
                 doc.saveIncr()

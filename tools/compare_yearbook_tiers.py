@@ -19,10 +19,10 @@ from realsoft_pdf import ParseResult, parse
 from realsoft_pdf.gradio_ui import _gradio_config
 from realsoft_pdf.layout import Layout
 from realsoft_pdf.runtime import diagnostics
-from realsoft_pdf.vision import VisionReader
+from realsoft_pdf.terra import TerraReader
 
 SHA256 = "40496e0844de7d59534306aae444780346195a11c3415667d367dc45203ec452"
-TIERS = ("flash", "advanced")
+TIERS = ("basic", "advanced")
 # Fix the original cohort even if additional pages later enter review.
 TABLES = [(109, 0), (201, 1), (207, 0), (209, 0), (283, 0), (283, 2)]
 LINKED = [(185, 0), (186, 0)]
@@ -54,8 +54,8 @@ def save_json(path: Path, value: Any) -> None:
 
 def targets(root: Path) -> list[dict]:
     pinned = json.loads((root / "book/pre_ingestion.json").read_text("utf8"))
-    if pinned["document"]["id"] != SHA256 or pinned["document"]["tier"] != "flash":
-        raise ValueError("Expected the original flash export of book2025.pdf")
+    if pinned["document"]["id"] != SHA256 or pinned["document"]["tier"] not in {"basic", "flash"}:
+        raise ValueError("Expected the reference export of book2025.pdf")
     locators = {f"page:{p}:table:{i}" for p, i in TABLES + LINKED} | {f"page:{p}:figure:{i}" for p, i in CHARTS}
     rows = [t for k in ("tables", "figures") for t in pinned[k] if t["locator"] in locators]
     if len(rows) != len(locators) or {t["locator"] for t in rows} != locators:
@@ -75,8 +75,10 @@ def extract(source: Path, root: Path, out: Path, config: Path | None, tier: str,
             raise ValueError("Invalid comparison pages")
     selected = _gradio_config(config)
     resources = diagnostics(selected)
-    if not (resources["layout_files"] and resources["vision_files"] and resources["ocr_files"]):
-        raise ValueError("The paired benchmark requires the configured local models")
+    if not (resources["layout_files"] and resources["ocr_files"]):
+        raise ValueError("The paired benchmark requires the configured local layout and OCR models")
+    if tier in {"standard", "advanced"} and not (resources["terra_enabled"] and resources["terra_key_available"]):
+        raise ValueError("Enable Terra in the PDF config and set OPENAI_API_KEY for visual tiers")
     folder = out / tier
     folder.mkdir(parents=True, exist_ok=False)
     log: dict[str, Any] = {
@@ -91,14 +93,14 @@ def extract(source: Path, root: Path, out: Path, config: Path | None, tier: str,
     }
     start = time.perf_counter()
     original_regions = Layout.regions
-    original_recognize = VisionReader.recognize
+    original_recognize = TerraReader.recognize
 
     def regions(model: Layout, page: Any, clip: Any = None) -> list:
         result = original_regions(model, page, clip)
         log["layout_calls"].append({"page": page.number + 1, "tile": clip is not None, "regions": len(result)})
         return result
 
-    def recognize(model: VisionReader, data: bytes, task: Any) -> str:
+    def recognize(model: TerraReader, data: bytes, task: Any) -> str | list[list[str]]:
         begin = time.perf_counter()
         print(tier, "vision", task, round(begin - start, 1), flush=True)
         result = original_recognize(model, data, task)
@@ -127,7 +129,7 @@ def extract(source: Path, root: Path, out: Path, config: Path | None, tier: str,
             )
 
     # Only observe calls. Both tiers use the same public parser and settings.
-    with patch.object(Layout, "regions", regions), patch.object(VisionReader, "recognize", recognize):
+    with patch.object(Layout, "regions", regions), patch.object(TerraReader, "recognize", recognize):
         doc = parse(
             source,
             config=selected,
@@ -317,7 +319,7 @@ def replay(
     report["scope"] = {
         "trial_tier": trial.tier,
         "replaced_pages": sorted(pages),
-        "unchanged_flash_pages": len(original.pages) - len(pages),
+        "unchanged_reference_pages": len(original.pages) - len(pages),
         "chart_id_aliases": aliases,
     }
     name = "benchmark-aligned.json" if aliases else "benchmark.json"

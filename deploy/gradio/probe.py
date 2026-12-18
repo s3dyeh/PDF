@@ -34,7 +34,7 @@ with TestClient(application(), base_url=ORIGIN) as client:
     assert cfg["css"].strip() == _CSS.strip()
     components = {c["props"].get("elem_id"): c for c in cfg["components"]}
     assert {"upload", "range", "auto", "reader", "run", "save", "download", "find", "workspace"} <= components.keys()
-    assert not {"tier", "options"}.intersection(components)
+    assert "tier" not in components
     assert "المعالجة على الخادم" in components["mast"]["props"]["value"]
     assert "S3dyeh <em>PDF</em>" in components["mast"]["props"]["value"]
     assert any(d["api_name"] == "extract" for d in cfg["dependencies"])
@@ -82,7 +82,7 @@ with TestClient(application(), base_url=ORIGIN) as client:
         url = files[0]["url"]
         assert url.startswith(ORIGIN + "/"), url
         response = client.get(url)
-        assert response.status_code == 200, (fmt, response.status_code)
+        assert response.status_code == 200, (fmt, response.status_code, response.text[:240])
         return response.content
 
     fd = {"path": upload.json()[0], "orig_name": "test.pdf", "meta": {"_type": "gradio.FileData"}}
@@ -93,14 +93,17 @@ with TestClient(application(), base_url=ORIGIN) as client:
     markdown = export_file("rag_md", separator="---PROBE---", detailed=True, title="Release check").decode("utf-8")
     assert "service test 2026" in markdown and "Release check" not in markdown and "\n---PROBE---\n" in markdown
     assert "PDF 1" in markdown and "rag-title" not in components
-    assert b"service test 2026" in export_file("rag_md_review")
+    rag_choices = [value for _, value in components["format"]["props"]["choices"] if value.startswith("rag_md")]
+    assert rag_choices == ["rag_md"]
+    assert b"service test 2026" in export_file("rag_md")
     print("PASS: Gradio RAG Markdown settings")
     result = ParseResult.from_zip(export_file("zip"))
-    assert result.tier == "basic" and result.parse_mode == "auto"
-    assert result.pages[0].processing["layout"]
+    assert result.tier == "auto" and result.parse_mode == "auto"
+    assert result.usage["requested_tier"] == "auto" and result.usage["processed_pages"] == 1
+    assert result.pages[0].processing["tier_path"] == ["flash"] and not result.pages[0].processing["layout"]
     runs = [r for b in result.pages[0].blocks for r in b.runs]
     assert any(r.bold for r in runs) and any(r.italic for r in runs)
-    print("PASS: Basic layout, automatic text, bold and italic")
+    print("PASS: Flash text, automatic routing, bold and italic")
     print("PASS: Gradio authenticated export")
     evidence = json.loads(export_file("pre_ingestion"))
     assert evidence["knowledge_graph"]["nodes"] and evidence["chunks"][0]["embedding_text"]

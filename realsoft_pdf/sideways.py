@@ -8,8 +8,17 @@ from typing import TYPE_CHECKING, Any
 
 import pymupdf
 
+from . import defaults
 from .arabic import decode_arabic_ctc
 from .tables import _YEAR
+
+_MIN_ROTATED_GLYPHS = 12
+_MIN_ROTATED_SHARE = 0.6
+_MAX_ROTATED_GLYPHS = 30000
+_ROW_HEIGHT_TOLERANCE = 0.43
+_MIN_CELL_GAP = 0.85
+_ALIGNMENT_RATIO = 0.55
+_MAX_ROTATED_CELLS = 512
 
 if TYPE_CHECKING:
     from .ocr import ArabicOCR
@@ -28,34 +37,34 @@ class _Cell:
 def _rows(page: pymupdf.Page) -> tuple[int, list[list[_Cell]]]:
     # Use the actual direction of the ink, independent of the page rotation flag.
     spans = [s for s in page.get_texttrace() if s["type"] in (0, 1) and s["opacity"] > 0]
-    down = sum(len(s["chars"]) for s in spans if s["dir"][1] > 0.99)
-    up = sum(len(s["chars"]) for s in spans if s["dir"][1] < -0.99)
-    if max(down, up) < max(12, sum(len(s["chars"]) for s in spans) * 0.6):
+    down = sum(len(s["chars"]) for s in spans if s["dir"][1] > defaults.AXIS_ALIGNMENT)
+    up = sum(len(s["chars"]) for s in spans if s["dir"][1] < -defaults.AXIS_ALIGNMENT)
+    if max(down, up) < max(_MIN_ROTATED_GLYPHS, sum(len(s["chars"]) for s in spans) * _MIN_ROTATED_SHARE):
         return 0, []
     angle = 270 if down > up else 90
     transform = pymupdf.Matrix(angle)
     glyphs = []
     for span in spans:
-        if abs(span["dir"][1]) < 0.99 or (span["dir"][1] > 0) != (angle == 270):
+        if abs(span["dir"][1]) < defaults.AXIS_ALIGNMENT or (span["dir"][1] > 0) != (angle == 270):
             continue
         for cp, _, _, box in span["chars"]:
             rect = pymupdf.Rect(box) * transform
             if not rect.is_empty and rect.height > 0 and not rect.is_infinite:
                 glyphs.append((rect, chr(cp)))
-    if not glyphs or len(glyphs) > 30000:
+    if not glyphs or len(glyphs) > _MAX_ROTATED_GLYPHS:
         return 0, []
     height = statistics.median(box.height for box, _ in glyphs)
     bands = []
     for rect, char in sorted(glyphs, key=lambda g: g[0].y0 + g[0].y1):
         y = (rect.y0 + rect.y1) / 2
-        if not bands or y - bands[-1][0] > height * 0.43:
+        if not bands or y - bands[-1][0] > height * _ROW_HEIGHT_TOLERANCE:
             bands.append((y, []))
         bands[-1][1].append((rect, char))
     rows = []
     for _, band in bands:
         row = []
         for rect, char in sorted(band, key=lambda g: g[0].x0):
-            if not row or rect.x0 - row[-1].box.x1 > height * 0.85:
+            if not row or rect.x0 - row[-1].box.x1 > height * _MIN_CELL_GAP:
                 row.append(_Cell(rect, char))
             else:
                 row[-1].box |= rect
@@ -97,7 +106,7 @@ def _headers(rows: list[list[_Cell]], centers: list[float]) -> tuple[list[list[s
                 pairs = [
                     i
                     for i in range(width - 1)
-                    if abs((centers[i] + centers[i + 1]) / 2 - cell.x) < cell.box.height * 0.55
+                    if abs((centers[i] + centers[i + 1]) / 2 - cell.x) < cell.box.height * _ALIGNMENT_RATIO
                 ]
                 if len(pairs) != 1:
                     return None
@@ -143,7 +152,7 @@ def read_sideways(page: pymupdf.Page, reader: ArabicOCR | None) -> list[dict[str
         return None
     inverse = ~pymupdf.Matrix(angle)
     used_ocr = False
-    if sum(len(row) for row in rows) > 512:
+    if sum(len(row) for row in rows) > _MAX_ROTATED_CELLS:
         return []
     for row in rows:
         for cell in row:

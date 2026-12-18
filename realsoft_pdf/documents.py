@@ -9,6 +9,7 @@ import hashlib
 import io
 import posixpath
 import re
+import struct
 from dataclasses import replace
 from email import policy
 from pathlib import Path
@@ -21,7 +22,21 @@ from lxml import html
 from PIL import Image as Raster
 from PIL import ImageOps
 
+from . import defaults
 from .pdf import Block, Image, Page, Table, TextRun
+from .resources import VOCABULARY, message
+
+_EMU_PER_POINT = 12700
+_FRAGMENT_HASH_LENGTH = 16
+_MAX_SLIDE_DEPTH = 60
+_SLIDE_RECORD = 1006
+_CONTAINER_VERSION_MASK = 15
+_UNICODE_TEXT_ATOM = 4000
+_BYTE_TEXT_ATOM = 4008
+_WORD_FLAGS_OFFSET = 10
+_WORD_TABLE_FLAG = 512
+_WORD_CLX_OFFSET = 418
+_WORD_TEXT_LENGTH_OFFSET = 76
 
 FORMATS = frozenset(
     "doc docx ppt pptx xls xlsx rtf odt ods odp epub ofd html htm shtml mhtml mht csv tsv txt md".split()
@@ -56,7 +71,7 @@ def _xml(data: bytes) -> Any:
 
 def _bound(rows: int, cols: int) -> None:
     if rows < 1 or cols < 1 or rows * cols > _MAX_CELLS:
-        raise ValueError("Table dimensions outside the supported range")
+        raise ValueError(message("error.table_dimensions_outside_the_supported_range"))
 
 
 class _Builder:
@@ -108,8 +123,8 @@ class _Builder:
             return
         try:
             with Raster.open(io.BytesIO(data)) as im:
-                if im.width * im.height > 40_000_000:
-                    raise ValueError("Oversized embedded image")
+                if im.width * im.height > defaults.MAX_EMBEDDED_IMAGE_PIXELS:
+                    raise ValueError(message("error.oversized_embedded_image"))
                 im = ImageOps.exif_transpose(im)
                 buf = io.BytesIO()
                 im.convert("RGBA" if "A" in im.getbands() or "transparency" in im.info else "RGB").save(buf, "PNG")
@@ -230,7 +245,7 @@ def _office(path: Path, b: _Builder, kind: str) -> None:
                         labels = [v.label for v in plot.categories]
                         b.table(
                             [
-                                ["الفئة", *[s.name for s in plot.series]],
+                                [VOCABULARY["category_header_ar"], *[s.name for s in plot.series]],
                                 *[
                                     [label, *[series[i] if i < len(series) else "" for series in data]]
                                     for i, label in enumerate(labels)
@@ -245,8 +260,8 @@ def _office(path: Path, b: _Builder, kind: str) -> None:
         for slide in deck.slides:
             b.page(
                 slide.shapes.title.text if slide.shapes.title else "",
-                deck.slide_width / 12700,
-                deck.slide_height / 12700,
+                deck.slide_width / _EMU_PER_POINT,
+                deck.slide_height / _EMU_PER_POINT,
             )
             shapes(slide.shapes)
     else:
@@ -286,7 +301,7 @@ def _grid(node: Any, b: _Builder) -> None:
             continue
         repeat = int(_attr(tr, "number-rows-repeated", "1"))
         if repeat > _MAX_CELLS or repeat < 1:
-            raise ValueError("Invalid row repeat")
+            raise ValueError(message("error.invalid_row_repeat"))
         if any(_tag(c) == "th" for c in tr) and headers == len(rows):
             headers += 1
         row = []
@@ -299,7 +314,7 @@ def _grid(node: Any, b: _Builder) -> None:
             _bound(h, w)
             _bound(len(rows) + repeat, len(row) + w * n)
             if n <= 0:
-                raise ValueError("Invalid column repeat")
+                raise ValueError(message("error.invalid_column_repeat"))
             value = _text(c) or _attr(c, "value")
             for _ in range(n):
                 while active.get(len(row), 0) > len(rows):
@@ -318,7 +333,7 @@ def _grid(node: Any, b: _Builder) -> None:
 
 
 def _target(page: int, fragment: str) -> str:
-    return f"p{page}" + ("-" + hashlib.sha256(fragment.encode()).hexdigest()[:16] if fragment else "")
+    return f"p{page}" + ("-" + hashlib.sha256(fragment.encode()).hexdigest()[:_FRAGMENT_HASH_LENGTH] if fragment else "")
 
 
 def _markup(root: Any, b: _Builder, asset: Callable[[str], bytes], links: Callable[[str], str] | None = None) -> None:
@@ -415,7 +430,7 @@ def _web(path: Path, b: _Builder, kind: str) -> None:
         msg = email.message_from_bytes(data, policy=policy.default)
         body = msg.get_body(preferencelist=("html",))
         if not body:
-            raise ValueError("Missing HTML in archive")
+            raise ValueError(message("error.missing_html_in_archive"))
         markup = body.get_content()
         base = body.get("Content-Location", "")
         for part in msg.walk():
@@ -484,9 +499,72 @@ def _archive(z: ZipFile, b: _Builder, kind: str) -> None:
             _markup(page, b, lambda src: read(resolve("", src)))
 
 
-def _legacy(path: Path, b: _Builder, kind: str) -> None:
-    import struct
+_SLIDE_HEADER = struct.Struct("<HHI")
+_WORD_ENCRYPTED = 0x100
+_WORD_COMPRESSED = 0x40000000
+_WORD_OFFSET_MASK = 0x3FFFFFFF
+_CLX_PROPERTY = struct.Struct("<BH")
+_CLX_PIECE_TABLE = struct.Struct("<BI")
+_CHAR_POSITION = struct.Struct("<I")
+_CHAR_SPAN = struct.Struct("<II")
+_PIECE_DESCRIPTOR = struct.Struct("<2xI2x")
 
+
+def _slide_records(data: bytes, builder: _Builder, start: int, end: int, depth: int = 0) -> None:
+    """Walk the bounded PowerPoint record tree in presentation order."""
+    if depth > _MAX_SLIDE_DEPTH:
+        raise ValueError(message("error.unsupported_slide_nesting"))
+    while start + _SLIDE_HEADER.size <= end:
+        options, tag, size = _SLIDE_HEADER.unpack_from(data, start)
+        start += _SLIDE_HEADER.size
+        stop = start + size
+        if stop > end:
+            raise ValueError(message("error.invalid_slide_record"))
+        if tag == _SLIDE_RECORD:
+            builder.page()
+        if options & _CONTAINER_VERSION_MASK == _CONTAINER_VERSION_MASK:
+            _slide_records(data, builder, start, stop, depth + 1)
+        elif tag in {_UNICODE_TEXT_ATOM, _BYTE_TEXT_ATOM}:
+            if not builder.pages:
+                builder.page()
+            encoding = "utf-16le" if tag == _UNICODE_TEXT_ATOM else "cp1256"
+            builder.text(data[start:stop].decode(encoding, "replace").replace("\r", "\n"))
+        start = stop
+
+
+def _word_piece_text(word: bytes, clx: bytes) -> str:
+    """Read compressed and UTF-16 pieces in logical character order."""
+    cursor = 0
+    while clx[cursor:cursor + 1] == b"\x01":
+        if len(clx) - cursor < _CLX_PROPERTY.size:
+            raise ValueError(message("error.invalid_word_piece_table"))
+        _, length = _CLX_PROPERTY.unpack_from(clx, cursor)
+        cursor += _CLX_PROPERTY.size + length
+    if clx[cursor:cursor + 1] != b"\x02":
+        raise ValueError(message("error.missing_word_piece_table"))
+    if len(clx) - cursor < _CLX_PIECE_TABLE.size:
+        raise ValueError(message("error.invalid_word_piece_table"))
+    _, length = _CLX_PIECE_TABLE.unpack_from(clx, cursor)
+    positions = cursor + _CLX_PIECE_TABLE.size
+    piece_size = _CHAR_POSITION.size + _PIECE_DESCRIPTOR.size
+    count, remainder = divmod(length - _CHAR_POSITION.size, piece_size)
+    if count < 0 or remainder or positions + length > len(clx):
+        raise ValueError(message("error.invalid_word_piece_table"))
+    descriptors = positions + (count + 1) * _CHAR_POSITION.size
+    pieces = []
+    for index in range(count):
+        first, last = _CHAR_SPAN.unpack_from(clx, positions + index * _CHAR_POSITION.size)
+        (offset,) = _PIECE_DESCRIPTOR.unpack_from(clx, descriptors + index * _PIECE_DESCRIPTOR.size)
+        compressed = bool(offset & _WORD_COMPRESSED)
+        start = (offset & _WORD_OFFSET_MASK) // (2 if compressed else 1)
+        stop = start + (last - first) * (1 if compressed else 2)
+        if stop < start or stop > len(word):
+            raise ValueError(message("error.invalid_word_text_range"))
+        pieces.append(word[start:stop].decode("cp1256" if compressed else "utf-16le", "replace"))
+    return "".join(pieces)
+
+
+def _legacy(path: Path, b: _Builder, kind: str) -> None:
     try:
         if kind == "rtf":
             from striprtf.striprtf import rtf_to_text
@@ -509,61 +587,22 @@ def _legacy(path: Path, b: _Builder, kind: str) -> None:
             return
         import olefile
     except ImportError as exc:
-        raise RuntimeError("Install realsoft-pdf[legacy] for binary Office files and RTF") from exc
+        raise RuntimeError(message("error.install_realsoft_pdf_legacy_for_binary")) from exc
     with olefile.OleFileIO(str(path)) as ole:
         if kind == "ppt":
             data = ole.openstream("PowerPoint Document").read()
 
-            def records(start: int, end: int, depth: int = 0) -> None:
-                if depth > 60:
-                    raise ValueError("Unsupported slide nesting")
-                while start + 8 <= end:
-                    options, tag, size = struct.unpack_from("<HHI", data, start)
-                    start += 8
-                    if start + size > end:
-                        raise ValueError("Invalid slide record")
-                    if tag == 1006:
-                        b.page()
-                    if options & 15 == 15:
-                        records(start, start + size, depth + 1)
-                    elif tag in {4000, 4008}:
-                        if not b.pages:
-                            b.page()
-                        b.text(
-                            data[start : start + size]
-                            .decode("utf-16le" if tag == 4000 else "cp1256", "replace")
-                            .replace("\r", "\n")
-                        )
-                    start += size
-
-            records(0, len(data))
+            _slide_records(data, b, 0, len(data))
             return
         word = ole.openstream("WordDocument").read()
-        flags = struct.unpack_from("<H", word, 10)[0]
-        if flags & 0x100:
-            raise ValueError("Encrypted Word document")
-        table = ole.openstream("1Table" if flags & 512 else "0Table").read()
-        offset, size = struct.unpack_from("<II", word, 418)
-        clx = table[offset : offset + size]
-        while clx[:1] == b"\1":
-            clx = clx[3 + struct.unpack_from("<H", clx, 1)[0] :]
-        if clx[:1] != b"\2":
-            raise ValueError("Missing Word piece table")
-        length = struct.unpack_from("<I", clx, 1)[0]
-        if length > len(clx) - 5 or length < 4:
-            raise ValueError("Invalid Word piece table")
-        n = (length - 4) // 12
-        pieces = []
-        for i in range(n):
-            first, last = struct.unpack_from("<II", clx, 5 + i * 4)
-            pos = struct.unpack_from("<I", clx, 5 + (n + 1) * 4 + i * 8 + 2)[0]
-            compressed = bool(pos & 0x40000000)
-            start = (pos & 0x3FFFFFFF) // (2 if compressed else 1)
-            stop = start + (last - first) * (1 if compressed else 2)
-            if stop < start or stop > len(word):
-                raise ValueError("Invalid Word text range")
-            pieces.append(word[start:stop].decode("cp1256" if compressed else "utf-16le", "replace"))
-        for page in "".join(pieces)[: struct.unpack_from("<I", word, 76)[0]].split("\f"):
+        flags = struct.unpack_from("<H", word, _WORD_FLAGS_OFFSET)[0]
+        if flags & _WORD_ENCRYPTED:
+            raise ValueError(message("error.encrypted_word_document"))
+        table = ole.openstream("1Table" if flags & _WORD_TABLE_FLAG else "0Table").read()
+        offset, size = struct.unpack_from("<II", word, _WORD_CLX_OFFSET)
+        text = _word_piece_text(word, table[offset : offset + size])
+        (text_length,) = _CHAR_POSITION.unpack_from(word, _WORD_TEXT_LENGTH_OFFSET)
+        for page in text[:text_length].split("\f"):
             b.page()
             for line in page.split("\r"):
                 b.text(re.sub(r"[\x00-\x1f]", " ", line))
@@ -588,16 +627,16 @@ def read_document(path: Path, kind: str, images: bool) -> list[Page]:
             _web(path, b, kind)
         else:
             with ZipFile(path) as z:
-                if len(z.filelist) > 20000 or sum(i.file_size for i in z.filelist) > 512 * 1024 * 1024:
-                    raise ValueError("Archive exceeds document limits")
+                if len(z.filelist) > defaults.MAX_ARCHIVE_ENTRIES or sum(i.file_size for i in z.filelist) > defaults.MAX_OFFICE_ARCHIVE_BYTES:
+                    raise ValueError(message("error.archive_exceeds_document_limits"))
                 if kind in {"docx", "xlsx", "pptx"}:
                     _office(path, b, kind)
                 else:
                     _archive(z, b, kind)
     except (BadZipFile, KeyError, IndexError, StopIteration, et.LxmlError, TypeError) as exc:
-        raise ValueError(f"Invalid {kind.upper()} document") from exc
+        raise ValueError(message("error.invalid_value_document", value=kind.upper())) from exc
     if not b.pages:
-        raise ValueError("No readable pages")
+        raise ValueError(message("error.no_readable_pages"))
 
     return [
         replace(

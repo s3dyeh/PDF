@@ -11,21 +11,24 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import defaults
 from .evidence_chunks import _AMOUNT
 from .evidence_text import sentence_spans
+from .partition import recover_ranges
+from .resources import message
 
 if TYPE_CHECKING:
     from tokenizers import Tokenizer
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=defaults.TOKENIZER_CACHE_SIZE)
 def _load(path: Path, modified: int) -> Tokenizer:
     from tokenizers import Tokenizer
 
     try:
         encoder = Tokenizer.from_file(str(path))
     except Exception as exc:
-        raise ValueError(f"Cannot load RAG tokenizer from {path}") from exc
+        raise ValueError(message("error.cannot_load_rag_tokenizer_from_path", path=path)) from exc
     # A tokenizer saved with truncation enabled would undercount long inputs.
     encoder.no_truncation()
     encoder.no_padding()
@@ -37,23 +40,23 @@ class RagChunking:
     """Offline tokenizer and final input budget, including special tokens."""
 
     tokenizer_path: str | Path
-    max_tokens: int = 1024
+    max_tokens: int = defaults.RAG_TOKENS
     prefix: str = ""
     merge: bool = True
     parallel_context: bool = True
 
     def __post_init__(self) -> None:
         if type(self.max_tokens) is not int or self.max_tokens < 1:
-            raise ValueError("max_tokens must be a positive integer")
+            raise ValueError(message("error.invalid_model_tokens"))
         if not isinstance(self.merge, bool) or not isinstance(self.parallel_context, bool):
-            raise ValueError("merge and parallel_context must be booleans")
+            raise ValueError(message("error.merge_and_parallel_context_must_be"))
 
     @classmethod
     def configured(cls) -> RagChunking | None:
         path = os.environ.get("REALSOFT_PDF_RAG_TOKENIZER")
         if not path:
             return None
-        return cls(path, int(os.environ.get("REALSOFT_PDF_RAG_MAX_TOKENS", "1024")))
+        return cls(path, int(os.environ.get("REALSOFT_PDF_RAG_MAX_TOKENS", defaults.RAG_TOKENS)))
 
     def counter(self) -> tuple[Callable[[str], int], int]:
         # Keep the snapshot directory. Cached tokenizer files may be links
@@ -71,7 +74,7 @@ class RagChunking:
                 if type(value) is int and value > 0:
                     limit = min(limit, value)
 
-        @lru_cache(maxsize=256)
+        @lru_cache(maxsize=defaults.TOKEN_COUNT_CACHE_SIZE)
         def count(text: str) -> int:
             return len(encoder.encode(self.prefix + text, add_special_tokens=True).ids)
 
@@ -135,16 +138,10 @@ def _partition(
             loss = costs[start] + links[start] + drift + (size / limit) ** 2
             best = min(best, (loss, start))
         if best[1] == end:
-            raise ValueError("A single RAG evidence unit exceeds the configured token limit")
+            raise ValueError(message("error.rag_evidence_over_budget"))
         costs.append(best[0])
         back.append(best[1])
-    chunks = []
-    end = len(parts)
-    while end:
-        start = back[end]
-        chunks.append(prefix + join.join(p.text for p in parts[start:end]) + tail)
-        end = start
-    return chunks[::-1]
+    return [prefix + join.join(p.text for p in parts[start:end]) + tail for start, end in recover_ranges(back)]
 
 
 def _long_sentence(text: str, fits: Callable[[str], bool]) -> list[str]:
@@ -170,7 +167,7 @@ def _long_sentence(text: str, fits: Callable[[str], bool]) -> list[str]:
             else:
                 high = mid - 1
         if low == left:
-            raise ValueError("An indivisible word or measurement exceeds the tokenizer budget")
+            raise ValueError(message("error.rag_word_over_budget"))
         pieces.append(text[words[left][0] : words[low - 1][1]])
         left = low
     return pieces
@@ -211,7 +208,7 @@ def _split(text: str, prefix: str, count: Callable[[str], int], limit: int) -> l
             sentence = body[a:b]
             units.extend([sentence] if fits(sentence) else _long_sentence(sentence, fits))
     if not units or any(count(prefix + head + "\n\n" + s + tail) > limit for s in units):
-        raise ValueError("A RAG label, citation or measurement exceeds the tokenizer budget. Increase max_tokens.")
+        raise ValueError(message("error.rag_label_over_budget"))
     # All these units belong to the same passage. Charge shared metadata,
     # including the exact column header, on every candidate in the graph.
     fragments = [Fragment(s, ("continuation",), "same") for s in units]

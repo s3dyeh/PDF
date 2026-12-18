@@ -8,36 +8,49 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .analytics import discover
+from . import defaults, usage
+from .analytics import discover, wide_label_origins
 from .book import normalize_for_search, search_key
 from .chart_review import point_audit
 from .charts import chart_period
 from .comparison import compare
+from .digits import normalize_digits, number_text
 from .evidence_chunks import build_chunks
 from .evidence_review import quarantine_copies, reconcile, screen_suggestion
 from .evidence_search import prepare_search_text, search_facts, search_passages
 from .evidence_text import extract_relations, passages, sentence_spans
 from .hierarchy import continuation_heading, flat_continuation, numbered_hierarchy, table_part
 from .knowledge_graph import Graph, build_knowledge_graph, related_facts
-from .pdf import Block, Formula, Image, Page, ParseResult, Table
+from .pdf import Block, Formula, Image, Page, ParseResult, QRCode, Table
 from .rag_markdown import SEPARATOR, rag_markdown
 from .rag_partition import RagChunking
-from .semantic_facts import enrich_facts
+from .resources import VOCABULARY, YEAR_PATTERN, message
+from .retrieval import prepare_context, retrieval_export
+from .review_plan import plan_statistical_review
+from .semantic_facts import enrich_facts, monetary_unit
 from .semantic_links import semantic_links
 from .statistical_checks import (
     annual_percentages,
     arithmetic,
     column_context,
     contradictory_total,
+    distribution_columns,
     literal_number,
     table_context,
     year,
 )
 from .table_metadata import table_profiles
 from .table_quality import CONFIDENCE_POLICY, TableQuality, assess_tables
+
+_ID_DIGEST_LENGTH = 32
+_MAX_CAPTION_LENGTH = 450
+_MIN_FRAGMENTED_LINES = 25
+_SHORT_LINE_RATIO = 0.4
+_UNIT_LABEL_LENGTH_LIMIT = 60
 
 if TYPE_CHECKING:
     from .vision import RegionReader
@@ -49,7 +62,7 @@ _SCHEMA = {"schema": "realsoft.pre_ingestion", "schema_version": "1.0"}
 
 def _key(*parts: Any) -> str:
     data = json.dumps(parts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(data.encode()).hexdigest()[:32]
+    return hashlib.sha256(data.encode()).hexdigest()[:_ID_DIGEST_LENGTH]
 
 
 @dataclass
@@ -71,6 +84,13 @@ class PreIngestionDocument:
     knowledge_graph: Graph = field(default_factory=lambda: {"nodes": [], "edges": []})
     analytics: Record = field(default_factory=dict)
     semantic: Record = field(default_factory=dict)
+    text_reviews: list[Record] = field(default_factory=list)
+    text_merge: list[Record] = field(default_factory=list)
+
+    @property
+    def usage(self) -> Record:
+        """Per-file parse and pre-ingestion usage, separate from query-time costs."""
+        return self.document.get("usage", {})
 
     def to_dict(self) -> Record:
         return {
@@ -82,7 +102,12 @@ class PreIngestionDocument:
             "analytics": self.analytics,
             "semantic": self.semantic,
             "quality_report": self.quality_report,
+            **({"text_reviews": self.text_reviews} if self.text_reviews else {}),
         }
+
+    def retrieval_dict(self) -> Record:
+        """Clean JSON for statistical retrieval. The default to_dict retains the full audit."""
+        return retrieval_export(self)
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=2, allow_nan=False)
@@ -91,6 +116,7 @@ class PreIngestionDocument:
         self,
         *,
         title: str = "",
+        source_name: str = "",
         separator: str = SEPARATOR,
         detailed: bool = True,
         include_review: bool = False,
@@ -100,6 +126,7 @@ class PreIngestionDocument:
         return rag_markdown(
             self.to_dict(),
             title=title,
+            source_name=source_name,
             separator=separator,
             detailed=detailed,
             include_review=include_review,
@@ -118,6 +145,12 @@ class PreIngestionDocument:
         """Find released numeric cells with matching labels, units and periods."""
         return search_facts(self, query)
 
+    def label_conflicts(self) -> list[Record]:
+        """Locate complete annual series repeated under permuted labels for source review."""
+        from .label_review import label_conflicts
+
+        return label_conflicts(self.table_facts)
+
     def compare(
         self, measure_id: str, *, by: str, filters: Record | None = None, baseline: str | int | None = None
     ) -> list[Record]:
@@ -130,19 +163,27 @@ class PreIngestionDocument:
         """Follow a graph relation from one numeric fact to other eligible facts."""
         return related_facts(self, fact_id, relation, rule, limit)
 
+    def visual_targets(self) -> dict[str, Record]:
+        """Only flagged tables and charts can be submitted for visual review."""
+        return {t["locator"]: t for t in [*self.tables, *self.figures]
+                if t.get("requires_review") and t["role"] in {"table", "chart"}}
+
     def vision_candidates(self, reader: RegionReader, *, locators: list[str], limit: int = 4,
-                          on_progress: Callable[[int, int], None] | None = None) -> list[Record]:
-        """Read selected flagged previews locally. Never replace or index model suggestions."""
+                          on_progress: Callable[[int, int], None] | None = None,
+                          _previews: dict[str, bytes] | None = None) -> list[Record]:
+        """Read selected flagged previews. Never replace or index model suggestions."""
         from .vision import _cells
 
         selected = list(dict.fromkeys(locators))
-        flagged = {t["locator"]: t for t in [*self.tables, *self.figures]
-                   if t.get("requires_review") and t["role"] in {"table", "chart"}}
+        flagged = self.visual_targets()
         if limit < 1 or len(selected) > limit or any(key not in flagged for key in selected):
-            raise ValueError("Select only flagged table or chart locators within the vision limit")
+            raise ValueError(message("error.select_only_flagged_table_or_chart"))
         previews = {t.locator: t.preview for t in self._source.tables if t.locator in flagged}
         previews.update({b.locator: b.data for p in self._source.pages for b in p.images if b.locator in flagged})
+        if _previews:
+            previews.update(_previews)
         results = []
+        model = getattr(reader, "model", None)
         for key in selected:
             if on_progress:
                 on_progress(len(results), len(selected))
@@ -155,13 +196,15 @@ class PreIngestionDocument:
                 "citation": item["citation"],
                 "requires_review": True,
             }
+            if isinstance(model, str):
+                candidate["model"] = model
             preview = previews.get(key)
             if not preview:
                 results.append({**candidate, "status": "missing_preview"})
                 continue
             candidate["image_sha256"] = hashlib.sha256(preview).hexdigest()
             try:
-                rows = _cells(reader.recognize(preview, task))
+                rows = _cells(usage.recognize(reader, preview, task, item["page"]))
             except (RuntimeError, ValueError, OSError) as exc:
                 results.append({**candidate, "status": "error", "error": type(exc).__name__})
                 continue
@@ -179,6 +222,7 @@ class PreIngestionDocument:
         self,
         target: str | Path,
         *,
+        source_name: str = "",
         separator: str = SEPARATOR,
         detailed: bool = True,
         include_review: bool = False,
@@ -188,7 +232,8 @@ class PreIngestionDocument:
         path = Path(target)
         if path.suffix.lower() == ".md":
             content = self.rag_markdown(
-                separator=separator, detailed=detailed, include_review=include_review, chunking=chunking
+                source_name=source_name, separator=separator, detailed=detailed,
+                include_review=include_review, chunking=chunking
             )
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8", newline="\n") as stream:
@@ -197,11 +242,11 @@ class PreIngestionDocument:
         if path.suffix.lower() == ".json":
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8") as stream:
-                json.dump(self.to_dict(), stream, ensure_ascii=False, allow_nan=False)
+                json.dump(self.to_dict() if detailed else self.retrieval_dict(), stream, ensure_ascii=False, allow_nan=False)
             return path
         path.mkdir(parents=True, exist_ok=True)
         if any(path.iterdir()):
-            raise FileExistsError(f"Choose an empty export directory: {path}")
+            raise FileExistsError(message("error.choose_an_empty_export_directory_path", path=path))
 
         def write(name: str, data: bytes) -> None:
             file = path / name
@@ -212,6 +257,8 @@ class PreIngestionDocument:
         self._source._write_assets(write)
         write("markdown.md", self._source.markdown().encode())
         collections = {name: getattr(self, name) for name in _COLLECTIONS}
+        if self.text_reviews:
+            collections["text_reviews"] = self.text_reviews
         collections["retrieval_passages"] = self.retrieval_passages()
         collections.update({f"graph_{name}": rows for name, rows in self.knowledge_graph.items()})
         for name, records in collections.items():
@@ -366,7 +413,7 @@ def _paired_measures(paths: list[list[str]]) -> dict[int, int]:
         if any(
             not p
             or tuple(p[:-1]) != parent
-            or not re.search(r"\b(?:quantity|qty|value|amount|count|number)\b|الكمية|القيمة|العدد", p[-1], re.I)
+            or not re.search(VOCABULARY["paired_measures_pattern"], p[-1], re.I)
             for p in partners
         ):
             continue
@@ -375,51 +422,10 @@ def _paired_measures(paths: list[list[str]]) -> dict[int, int]:
     return result
 
 
-_DIMENSIONS = {
-    "المحافظة",
-    "المحافظات",
-    "الولاية",
-    "الولايات",
-    "الدولة",
-    "المدينة",
-    "البيان",
-    "الفئة",
-    "governorate",
-    "governorates",
-    "country",
-    "city",
-    "item",
-    "category",
-    "age group",
-    "age groups",
-    "فئات السن age group",
-    "educational level",
-    "registered type",
-    "commodity",
-    "products",
-    "المنتجات",
-    "economic activity",
-    "النشاط الاقتصادي",
-    "wilayat",
-    "المحافظة governorate",
-    "region/country",
-    "section",
-    "destination",
-    "الجهة",
-    "الدول",
-    "items",
-    "البنود",
-    "السلعة",
-    "nationality",
-    "الجنسية",
-    "month",
-    "الشهر",
-    "specialization",
-    "sector",
-    "فئات السن",
-}
+_DIMENSIONS = frozenset(VOCABULARY["dimensions"])
 _PACKED = re.compile(r"[-+−]?\d[\d,.٬٫]*(?:\s+[-+−]?\d[\d,.٬٫]*){2,}")
 _PAIR = re.compile(r"\d[\d,.٬٫]*\s+\d[\d,.٬٫]*")
+_INVALID_DECIMAL = re.compile(r"[+−-]?\d+[.,٫٬]{2,}\d+")
 _TABLE_NUMBER = re.compile(r"^\s*\d{1,3}\s*[-–]\s*\d{1,3}(?:\s|$)")
 
 
@@ -432,7 +438,7 @@ def _table_caption_start(blocks: list[Block], left: int) -> int:
         if (
             block.kind != "text"
             or block.role not in {"", "text", "paragraph_title", "caption"}
-            or len(block.text) > 450
+            or len(block.text) > _MAX_CAPTION_LENGTH
         ):
             break
         if _TABLE_NUMBER.match(block.text) or continuation_heading(block.text) or (
@@ -482,6 +488,60 @@ class _TablePlan:
     years_at_edges: bool
 
 
+def _descriptive_columns(
+    cells: list[list[str]], paths: list[list[str]], body: list[int], inherited: dict[tuple[int, int], int],
+    dimensions: list[int], spacers: list[int],
+) -> list[int]:
+    """Find row labels from repeated text lanes without using them as arithmetic assumptions."""
+    populated = [j for j, path in enumerate(paths) if path and j not in spacers]
+    if len(populated) < 2 or len(body) < 3 or any(len(cells[r]) != len(paths) for r in body):
+        return []
+    edges = {populated[0], populated[-1]}
+    merged = {c for _, c in inherited}
+    candidates = []
+    for c in populated:
+        heading = " ".join(paths[c])
+        if c in dimensions or any(year(label) for label in paths[c]):
+            continue
+        if c in edges and re.search(r"\bage\s+groups?\b|فئة عمر", heading, re.I):
+            bands = [normalize_digits(cells[r][c]) for r in body]
+            if sum(bool(re.fullmatch(r"\s*\d+\s*[-–]\s*\d+\s*", v)) for v in bands) >= 3:
+                candidates.append(c)
+                continue
+        adjacent = any(abs(c - j) == 1 for j in merged) or (
+            c in merged and any(abs(c - j) == 1 for j in dimensions)
+        )
+        opposite = next((j for j in dimensions if j in edges and j != c), None) if c in edges else None
+        bilingual = False
+        if opposite is not None:
+            pairs = (
+                (cells[inherited.get((r, c), r)][c], cells[inherited.get((r, opposite), r)][opposite])
+                for r in body
+            )
+            bilingual = all(
+                bool(re.search("[ء-ي]{2}", a) and re.search("[a-zA-Z]{2}", b))
+                or bool(re.search("[a-zA-Z]{2}", a) and re.search("[ء-ي]{2}", b))
+                for a, b in pairs
+            )
+        if dimensions and not adjacent and not bilingual:
+            continue
+        if c not in edges and not adjacent and not re.search(r"\b(?:name|اسم)\b", heading, re.I):
+            continue
+        if re.search(VOCABULARY["ancillary_heading_pattern"], heading, re.I):
+            continue
+        measured = [
+            r for r in body if any(literal_number(cells[r][j]) is not None for j in populated if j != c)
+        ]
+        values = [cells[inherited.get((r, c), r)][c].strip() for r in measured]
+        # A pair of distinct, vertically merged labels is direct evidence
+        # even when a short table has only two groups.
+        minimum = 2 if c in merged and len({r for (_, j), r in inherited.items() if j == c}) >= 2 else 3
+        if len(set(values)) < minimum or not all(v in {"%", "٪"} or any(x.isalpha() for x in v) for v in values):
+            continue
+        candidates.append(c)
+    return candidates
+
+
 def _table(
     out: PreIngestionDocument,
     source: Record,
@@ -519,7 +579,7 @@ def _table(
     # When a code and its name always share one physical body cell,
     # preserve both headings on that label. A row with distinct cells
     # must keep its two original columns.
-    if width >= 3 and [list(map(search_key, path)) for path in paths[:2]] == [["isic code"], ["economic activity"]]:
+    if width >= 3 and [list(map(search_key, path)) for path in paths[:2]] == [[term] for term in VOCABULARY["activity_headers"]]:
         merged = {r for r, c, h, w in table.cell_spans if c == 0 and h == 1 and w == 2}
         if merged and all(
             i in merged
@@ -550,35 +610,39 @@ def _table(
     populated = {c for row in table.cells for c, v in enumerate(row) if v.strip()}
     spacers = [c for c, path in enumerate(paths) if not path and c not in populated]
     dimensions = [i for i, path in enumerate(normalized) if len(path) == 1 and path[0] in _DIMENSIONS]
-    if normalized and normalized[0] == ("isic code", "economic activity"):
+    if normalized and normalized[0] == tuple(VOCABULARY["activity_headers"]):
         dimensions.insert(0, 0)
     # Financial statements often indent labels into physical subcolumns
     # covered by one heading. They must be mutually exclusive, never measures.
     label_columns = set()
     for r, c, h, w in table.cell_spans:
+        group = range(c, c + w)
+        edge_group = c == 0 or c + w == width
+        merged_labels = any(rr >= end and cc in group and hh > 1 and ww == 1 for rr, cc, hh, ww in table.cell_spans)
         if (
             start <= r < end
-            and c == 0
+            and edge_group
             and h == 1
             and 1 < w < width
-            and all(j in dimensions for j in range(w))
-            and len(set(normalized[:w])) == 1
+            and all(j in dimensions for j in group)
+            and len(set(normalized[c:c + w])) == 1
             and all(
-                sum(bool(v.strip()) for v in row[:w]) <= 1
-                and all(not v.strip() or any(ch.isalpha() for ch in v) for v in row[:w])
+                (merged_labels or c == 0 and sum(bool(v.strip()) for v in row[c:c + w]) <= 1)
+                and all(not v.strip() or any(ch.isalpha() for ch in v) for v in row[c:c + w])
                 for row in table.cells[end:]
             )
         ):
-            label_columns.update(range(w))
+            label_columns.update(group)
     inherited = {}
     for r, c, h, w in table.cell_spans:
         if (
             r >= end
             and w == 1
             and h > 1
-            and c in dimensions
             and r + h <= len(table.cells)
             and 0 <= c < len(table.cells[r])
+            and (c in dimensions or any(ch.isalpha() for ch in table.cells[r][c]))
+            and all(c < len(row) and not row[c].strip() for row in table.cells[r + 1:r + h])
         ):
             for row_number in range(r + 1, r + h):
                 inherited[row_number, c] = r
@@ -595,12 +659,15 @@ def _table(
         and any(ch.isalpha() for ch in table.cells[r][c])
     }
     context_rows = sorted({r for r in full_rows if r < start or r >= end} | strips)
-    if end < len(table.cells) and {search_key(v) for v in table.cells[end] if v.strip()} == {"mn. r.o", "مليون ر.ع"}:
-        context_rows.append(end)
+    if end < len(table.cells):
+        # Require every nonblank cell to describe the same unit, with no values.
+        labels = [v.strip() for v in table.cells[end] if v.strip()]
+        if labels and monetary_unit(" ".join(labels)):
+            context_rows.append(end)
     if (
         table.cells
         and sum(bool(v.strip()) for v in table.cells[-1]) == 1
-        and re.fullmatch(r"\*\s*provisional", table.cells[-1][0].strip(), re.I)
+        and re.fullmatch(VOCABULARY["provisional_footnote_pattern"], table.cells[-1][0].strip(), re.I)
     ):
         context_rows.append(len(table.cells) - 1)
     context_rows = sorted(set(context_rows))
@@ -631,7 +698,20 @@ def _table(
             for r in body_rows
         )
     )
-    if years_at_edges:
+    coded = (
+        bool(table.value_boxes) and width >= 7
+        and all(p and year(p[-1]) for p in paths[2:-2])
+        and all(paths[c] and not year(paths[c][-1]) for c in (1, width - 2))
+        and len(table.value_boxes) == len(body_rows) * (width - 4)
+        and all(f"{i}:{j}" in table.value_boxes for i in body_rows for j in range(2, width - 2))
+    )
+    completeness = source.get("completeness", {})
+    if completeness.get("status") == "recovered":
+        column = completeness["label_column"]
+        if 0 <= column < width and column not in dimensions:
+            dimensions.append(column)
+        label_columns.add(column)
+    if years_at_edges or coded:
         label_columns.update((0, 1, width - 2, width - 1))
     if any(
         (not path or not all(path) or counts[path] > 1) and i not in spacers and i not in label_columns
@@ -648,19 +728,31 @@ def _table(
     }
     if packed:
         reasons.append("packed_numbers")
+    invalid = {(r, c) for r in body_rows for c, v in enumerate(table.cells[r])
+               if c not in dimensions and _INVALID_DECIMAL.fullmatch(v.strip())}
+    if invalid:
+        reasons.append("invalid_numeric_cell")
+    shared = {(r, c) for r, c, h, w in table.cell_spans if r in body_rows and h > 1 and w == 1
+              and 0 < c < width - 1 and c not in dimensions and c < len(table.cells[r]) and literal_number(table.cells[r][c]) is not None}
+    if shared:
+        reasons.append("shared_numeric_cell")
     if not body_rows:
         reasons.append("no_data_rows")
     elif contradictory_total(table.cells[body_rows[-1]]):
         reasons.append("conflicting_total_labels")
     metadata = table_context(context, paths)
+    distributions = distribution_columns(table.cells, paths, body_rows)
+    if distributions:
+        metadata["distribution_columns"] = sorted(distributions)
     heading = next(iter(source.get("caption_text", [])), "")
     part = table_part(heading, units, paths, source["page"], out.tables)
     hierarchy = None
     checks = []
-    if not set(reasons) - {"packed_numbers", "uneven_rows"}:
+    if not set(reasons) - {"packed_numbers", "invalid_numeric_cell", "shared_numeric_cell", "uneven_rows"}:
         # A damaged row must not disable independent checks elsewhere. Mask
         # ragged rows entirely so shifted values never become operands.
-        matrix = [row if len(row) == width else [""] * width for row in table.cells]
+        matrix = [[v if (r, c) not in shared else "" for c, v in enumerate(row)] if len(row) == width else [""] * width
+                  for r, row in enumerate(table.cells)]
         hierarchy = numbered_hierarchy(matrix, paths, body_rows, dimensions, context, part, out.tables)
         checks = arithmetic(matrix, paths, body_rows, dimensions, context, flat_columns=hierarchy is None)
         if hierarchy is None:
@@ -693,19 +785,35 @@ def _table(
         info["part"] = part
     if hierarchy and hierarchy.metadata:
         info["hierarchy"] = hierarchy.metadata
+    if table.value_boxes and width >= 3:
+        # The ordered assignment has two label lanes. Their text may itself
+        # be numeric (age, code). This evidence does not establish additivity.
+        if coded:
+            info["identifier_columns"] = [0, width - 1]
+            dimensions = [1, width - 2]
+            label_columns.update((1, width - 2))
+        else:
+            dimensions = sorted(set(dimensions) | {0, width - 1})
+        label_columns.update((0, width - 1))
+        info["label_columns"] = sorted(label_columns)
+        info["assignment_method"] = "minimum_cost_rows"
     out.tables.append(info)
     year_columns = [
         j
         for j, path in enumerate(normalized)
         if path
         and path[-1]
-        in {"year", "years", "السنة", "السنوات", "السنة year", "السنوات years", "year السنة", "years السنوات"}
+        in frozenset(VOCABULARY["year_labels"])
     ]
     info["year_columns"] = year_columns
+    inferred = _descriptive_columns(table.cells, paths, body_rows, inherited, dimensions, spacers)
+    if inferred:
+        dimensions = sorted(set(dimensions + inferred))
+        info["inferred_label_columns"] = inferred
     identities = set(dimensions + year_columns) | label_columns
     if hierarchy:
         identities.update(hierarchy.metadata.get("label_columns", []))
-    quality = TableQuality(info, body_rows, packed, identities, ocr)
+    quality = TableQuality(info, body_rows, packed, identities, ocr, invalid=invalid, shared=shared)
     return _TablePlan(
         len(out.passages),
         source,
@@ -718,6 +826,182 @@ def _table(
     )
 
 
+def _repeated_sections(info: Record, dimensions: list[int]) -> dict[int, list[Record]]:
+    """Disambiguate repeated categories under separate, possibly wrapped headings."""
+    if len(dimensions) != 1:
+        return {}
+    col = dimensions[0]
+    rows = info["cells"]
+    measures = [c for c, path in enumerate(info["column_paths"]) if c != col and any(year(s) for s in path)]
+    if len(measures) < 2:
+        return {}
+    groups = []
+    headings, members = [], []
+    for q in info["row_quality"]:
+        r = q["row"]
+        row = rows[r]
+        available = q["status"] == "ready" and bool(row[col].strip())
+        title = available and all(not v.strip() for c, v in enumerate(row) if c != col)
+        observation = available and all(literal_number(row[c]) is not None for c in measures)
+        if members and not observation:
+            groups.append((headings, members))
+            headings, members = [], []
+        if title:
+            headings.append(r)
+        elif observation:
+            members.append(r)
+        else:
+            headings = []
+    groups.append((headings, members))
+    result = {}
+    # Count independent headings sharing a child prefix. Two children need
+    # three distinct headings to distinguish a repeated pair from coincidence.
+    titles = {}
+    candidates = []
+    for header, indices in groups:
+        if not 1 <= len(header) <= 3 or len(indices) < 2:
+            continue
+        title_text = tuple(search_key(rows[r][col]) for r in header)
+        sequence = tuple(search_key(rows[i][col]) for i in indices)
+        candidates.append((header, indices, sequence))
+        for size in (2, 3):
+            if len(set(sequence[:size])) == size:
+                titles.setdefault(sequence[:size], set()).add(title_text)
+    for header, indices, sequence in candidates:
+        length = 0
+        if len(sequence) >= 3 and len(titles.get(sequence[:3], ())) >= 2:
+            length = 3
+            peers = [s for h, _, s in candidates if h != header and s[:3] == sequence[:3]]
+            while length < len(sequence):
+                peers = [s for s in peers if len(s) > length and s[length] == sequence[length]]
+                if not peers:
+                    break
+                length += 1
+        elif len(titles.get(sequence[:2], ())) >= 3:
+            length = 2
+        for i in indices[:length]:
+            result[i] = [{"row": j, "column": col, "value": rows[j][col]} for j in header]
+    return result
+
+
+def _inline_totals(info: Record, dimensions: list[int]) -> dict[int, list[Record]]:
+    """A label and its total can occupy separate lines in the same edge cell."""
+    if len(dimensions) != 1:
+        return {}
+    col = dimensions[0]
+    rows = info["cells"]
+    ready = {q["row"] for q in info["row_quality"] if q["status"] == "ready"}
+    periods = [
+        j for j, path in enumerate(info["column_paths"])
+        if j != col and any(year(s) or re.fullmatch(r"\d{4}\s*/\s*\d{4}", s) for s in path)
+    ]
+    if len(periods) < 2:
+        return {}
+    groups = {}
+    for i in sorted(ready):
+        if not {i + 1, i + 2} <= ready or any(len(r) <= max(col, *periods) for r in rows[i:i + 3]):
+            continue
+        parts = rows[i][col].splitlines()
+        if len(parts) != 2 or not parts[0].strip() or search_key(parts[1]) not in VOCABULARY["total_tokens"]:
+            continue
+        children = {search_key(rows[j][col]) for j in (i + 1, i + 2)}
+        if not children.intersection(VOCABULARY["female_labels"]) or not children.intersection(VOCABULARY["male_labels"]):
+            continue
+        for j in periods:
+            total, a, b = (literal_number(rows[k][j]) for k in (i, i + 1, i + 2))
+            if total is None or a is None or b is None or a + b != total:
+                break
+        else:
+            groups[i] = parts[0].strip()
+    if len(set(groups.values())) < 2:
+        return {}
+    return {
+        j: [{"row": i, "column": col, "source_line": 0, "value": label}]
+        for i, label in groups.items() for j in range(i, i + 3)
+    }
+
+
+def _section_periods(info: Record, dimensions: list[int]) -> dict[int, tuple[int, int]]:
+    """Join a numbered heading and a description spanning the rest of a repeated year cycle."""
+    rows = info["cells"]
+    last = len(info["column_paths"]) - 1
+    if len(info["year_columns"]) != 1 or dimensions != [0, last]:
+        return {}
+    col = info["year_columns"][0]
+    spans = {tuple(span) for span in info["cellSpans"]}
+    ready = {q["row"] for q in info["row_quality"] if q["status"] == "ready"}
+    cycles = {}
+    for r, c, h, w in sorted(spans):
+        if c or w != 1 or h < 2 or (r, last, h, 1) not in spans or r < 1 or r + h > len(rows):
+            continue
+        start = r - 1
+        indices = range(start, r + h)
+        if any(i not in ready or len(rows[i]) != last + 1 for i in indices):
+            continue
+        en = re.fullmatch(r"section\s+(\d+)", rows[start][0].strip(), re.I)
+        ar = re.fullmatch(r"القسم\s+(\d+)", normalize_digits(rows[start][last].strip()))
+        if not en or not ar or en[1] != ar[1] or not all(rows[r][j].strip() for j in (0, last)):
+            continue
+        if any(rows[i][j].strip() for i in range(r + 1, r + h) for j in (0, last)):
+            continue
+        periods = tuple(year(rows[i][col]) for i in indices)
+        if None in periods or len(set(periods)) != len(periods):
+            continue
+        cycles.setdefault(periods, []).append((start, r))
+    return {
+        i: pair for periods, groups in cycles.items() if len(groups) >= 2
+        for pair in groups for i in range(pair[0], pair[0] + len(periods))
+    }
+
+
+def _changed_measure(info: Record) -> tuple[int, dict[int, list[str]]] | None:
+    """Detect a second, additive panel under paired annual columns.
+
+    Each pair must collapse to one value. Both the new heading and the
+    sum of the following observations must be present in every period.
+    """
+    paths, rows = info["column_paths"], info["cells"]
+    if len(paths) < 6 or len(paths) % 2:
+        return None
+    years = {}
+    for c in range(1, len(paths) - 1, 2):
+        a = [s for s in paths[c] if year(s)]
+        b = [s for s in paths[c + 1] if year(s)]
+        if len(a) != 1 or a != b or paths[c] == paths[c + 1]:
+            return None
+        years[c] = a[0]
+    if len(set(years.values())) != len(years):
+        return None
+    ready = {q["row"] for q in info["row_quality"] if q["status"] == "ready"}
+    for i in sorted(ready):
+        row = rows[i]
+        if len(row) != len(paths) or len(rows) - i < 4 or i - 1 not in ready:
+            continue
+        if not re.match(r"^total\s+\w", row[0].strip(), re.I) or not row[0].strip().endswith(":"):
+            continue
+        if not row[-1].strip().endswith(":") or any(j not in ready or len(rows[j]) != len(paths) for j in range(i - 1, len(rows))):
+            continue
+        if any(literal_number(v) is None for v in rows[i - 1][1:-1]):
+            continue
+        chosen = {}
+        for c, period in years.items():
+            active = [j for j in (c, c + 1) if row[j].strip()]
+            if len(active) != 1:
+                break
+            j = active[0]
+            if any(r[2 * c + 1 - j].strip() for r in rows[i:]):
+                break
+            values = [literal_number(r[j]) for r in rows[i:]]
+            if any(v is None or v < 0 or v != v.to_integral_value() for v in values):
+                break
+            if not values[0] or values[0] != sum(values[1:]):
+                break
+            chosen[j] = [period, row[-1].strip(" :") + "\n" + row[0].strip(" :")]
+        else:
+            return i, chosen
+    return None
+
+
 def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> None:
     source = plan.source
     info = plan.quality.table
@@ -725,36 +1009,78 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
     cells, paths = info["cells"], info["column_paths"]
     normalized = [tuple(map(search_key, path)) for path in paths]
     attributes = [column_context(path) for path in paths]
+    for col in info.get("distribution_columns", []):
+        attributes[col]["unit"] = "%"
     labels = [" / ".join(path) for path in paths]
     if plan.years_at_edges:
         labels[1] = labels[-2] = "Year"
     year_columns = info["year_columns"]
+    headings_set = {path[-1].rstrip(".") for path in normalized if path}
+    identifiers = set(info.get("identifier_columns", []))
+    if headings_set & {"contents", "المحتويات", "chapter - index", "دليل الفصول"}:
+        identifiers.update(
+            j for j, path in enumerate(normalized)
+            if path and path[-1].rstrip(".") in {"page no", "رقم الصفحة", "رقم الصفحة page no", "table no", "رقم الجدول"}
+        )
+    if headings_set & {"explanation of symbols", "تفسير الرموز"}:
+        identifiers.update(j for j, path in enumerate(normalized) if path and path[-1] in {"symbol", "الرمز"})
+    if identifiers:
+        info["identifier_columns"] = sorted(identifiers)
+    # A stacked panel can repeat its period headings with different side labels.
+    annual = {j: path[0] for j, path in enumerate(normalized) if len(path) == 1 and year(path[0])}
+    last = max((j for j, path in enumerate(paths) if path), default=0)
+    annual_grid = last >= 3 and set(annual) == set(range(1, last)) and len(set(annual.values())) == last - 1
     # Mirrored identifiers spanning the same period rows are labels, even
     # when their literal tokens are numbers and a table-wide unit is printed.
     end_col = len(paths) - 1
+    # A mirrored age key describes a row. A school-age table may also
+    # contain overlapping subtotals, so this does not establish additivity.
+    fact_dimensions = plan.dimensions
+    if end_col >= 2 and {normalized[0], normalized[-1]} == {("age",), ("العمر",)}:
+        pairs = [(row[0], row[-1]) for row in cells if len(row) == len(paths) and row[0].strip().isdigit()]
+        if len(pairs) >= 2 and all(search_key(a) == search_key(b) for a, b in pairs):
+            fact_dimensions = sorted(set(plan.dimensions) | {0, end_col})
+            info["label_columns"] = sorted(set(info["label_columns"]) | {0, end_col})
     spans = {(r, c, h) for r,c,h,w in info.get("cellSpans",[]) if w==1 and h>1}
     code_rows = {
         r for r,c,h in spans if c==0 and (r,end_col,h) in spans
         and len(year_columns)==1 and 0<year_columns[0]<end_col and r+h<=len(cells)
-        and len(cells[r])>end_col and cells[r][0].strip()==cells[r][end_col].strip()
+        and len(cells[r])>end_col and normalize_digits(cells[r][0].strip()) == normalize_digits(cells[r][end_col].strip())
         and all(len(cells[j])>year_columns[0] and year(cells[j][year_columns[0]]) for j in range(r,r+h))
     }
     section_period = None
     # If every section begins with the same year on both edges, retain
     # that row as evidence and carry the period into its following rows.
     periods = {
-        r: cells[r][0].strip()
+        r: normalize_digits(cells[r][0].strip())
         for r in plan.quality.body
         if len(cells[r]) >= 3
-        and cells[r][0].strip() == cells[r][-1].strip()
-        and re.fullmatch(r"(?:19|20)\d{2}", cells[r][0].strip())
+        and normalize_digits(cells[r][0].strip()) == normalize_digits(cells[r][-1].strip())
+        and re.fullmatch(YEAR_PATTERN, cells[r][0].strip())
     }
     if len(set(periods.values())) < 2 or any(
-        re.fullmatch(r"(?:19|20)\d{2}", label) for path in paths for label in path
+        re.fullmatch(YEAR_PATTERN, label) for path in paths for label in path
     ):
         periods.clear()
     section_row = None
     parent_row = None
+    value_boxes = info.get("valueBoxes", {})
+    headings = {}
+    if value_boxes:
+        for q in info["row_quality"]:
+            i = q["row"]
+            if q["status"] == "ready" and len(cells[i]) >= 3 and not any(cells[i][1:-1]):
+                headings[i] = cells[i][0], cells[i][-1]
+    repeated = Counter(headings.values())
+    scoped = _repeated_sections(info, plan.dimensions)
+    scoped.update(_inline_totals(info, plan.dimensions))
+    wide = wide_label_origins(info)
+    cycles = _section_periods(info, plan.dimensions)
+    panel = _changed_measure(info)
+    if panel:
+        info["measure_panel"] = {"start_row": panel[0], "columns": {str(k): v for k, v in panel[1].items()}}
+    for i, (heading, _) in cycles.items():
+        scoped[i] = [{"row": heading, "column": j, "value": cells[heading][j]} for j in (0, end_col)]
     for review in info["row_quality"]:
         r = review["row"]
         row = cells[r]
@@ -762,10 +1088,17 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
         excluded = set(review["excluded_columns"])
         if (
             not held
-            and len(row) >= 4
+            and (len(row) >= 4 or r in headings)
             and not any(row[1:-1])
             and all(any(ch.isalpha() for ch in v) for v in (row[0], row[-1]))
         ):
+            if r in headings:
+                # Keep consecutive headings together. Repeated subheadings
+                # (e.g. Male/Female) may share the same enclosing heading.
+                if r - 1 in headings:
+                    parent_row = r - 1
+                elif repeated[headings[r]] == 1:
+                    parent_row = None
             section_row = r
             if row[0].strip().endswith((":-", ":")) and row[-1].strip().endswith((":-", "-:", ":")):
                 parent_row = r
@@ -780,17 +1113,31 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
                 period = {"year": year(row[j]), "year_row": r}
         entities = {}
         display = row.copy()
-        for c in plan.dimensions:
+        changed = panel[1] if panel and r >= panel[0] else {}
+        repeated_header = (
+            annual_grid and len(row) > last
+            and all(any(ch.isalpha() for ch in row[j]) for j in (0, last))
+            and all(search_key(row[j]) == v for j, v in annual.items())
+        )
+        for c in fact_dimensions:
             if c >= len(row):
                 continue
+            if (r, c) in wide:
+                i, j = wide[r, c]
+                entities[j] = (i, cells[i][j])
+                display[j] = cells[i][j]
+                continue
             origin = r if row[c].strip() else plan.inherited.get((r, c), r)
+            if r in cycles:
+                origin = cycles[r][1]
             display[c] = cells[origin][c]
             if display[c].strip():
                 entities[c] = (origin, display[c])
+        row_labels = [" / ".join(changed[c]) if c in changed else label for c, label in enumerate(labels)] if changed else labels
         line = " | ".join(
-            f"{labels[c]}: {v}" if labels[c] else v
+            f"{row_labels[c]}: {v}" if row_labels[c] else v
             for c, v in enumerate(display)
-            if c not in info["spacer_columns"] and (held or c not in excluded)
+            if c not in info["spacer_columns"] and (held or c not in excluded) and (not changed or v.strip())
         )
         prefix = [str(period["year"])] if period and r not in periods else []
         ancestors = plan.ancestors.get(r, [])
@@ -800,6 +1147,8 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
             prefix.append(" / ".join(v for v in cells[parent_row] if v.strip()))
         if section_row is not None and section_row != r:
             prefix.append(" / ".join(v for v in cells[section_row] if v.strip()))
+        if r in scoped:
+            prefix.append(" ".join(s["value"] for s in scoped[r]))
         text = "\n".join([*plan.context, *prefix, line])
         row_context = {"ancestor_rows": ancestors} if ancestors else {}
         pid = out._passage(
@@ -822,28 +1171,59 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
         for c, value in enumerate(row):
             if not value.strip() or c in excluded:
                 continue
-            fields = _cell_context(paths[c], entities, c, value)
+            active_path = changed.get(c, paths[c])
+            fields = _cell_context(active_path, entities, c, value)
             number = literal_number(value)
-            if r in code_rows and c in {0,end_col}:
+            if (r in periods and c in {0, end_col}) or (plan.years_at_edges and c in {1, end_col - 1}) or (repeated_header and c in annual):
+                fields["period_label"] = True
+            elif (r in code_rows and c in {0, end_col}) or c in identifiers:
                 fields["identifier"] = True
-            elif number is not None and c not in plan.dimensions and c not in year_columns:
-                fields.update(attributes[c], numeric_value=str(number))
+            elif annual_grid and c == last and number is not None and re.fullmatch(
+                r"[A-Za-z]+[- ]" + re.escape(normalize_digits(value.strip())), normalize_digits(row[0].strip())
+            ):
+                fields["identifier"] = True
+            elif number is not None and c not in fact_dimensions and c not in year_columns:
+                fields.update(column_context(active_path) if c in changed else attributes[c], numeric_value=str(number))
+                if c in changed:
+                    fields["source_column_path"] = paths[c]
+                    fields["measure_row"] = panel[0]
+                if note := info.get("numberNotes", {}).get(f"{r}:{c}"):
+                    fields["value_note"] = note
+                if r in scoped:
+                    fields["section_row"] = scoped[r][0]["row"]
+                    fields["section_labels"] = scoped[r]
+                if box := value_boxes.get(f"{r}:{c}"):
+                    fields["value_bbox"] = box
+                    if section_row is not None:
+                        fields["section_labels"] = [
+                            {"row": i, "column": j, "value": cells[i][j]}
+                            for i in dict.fromkeys((parent_row, section_row)) if i in headings
+                            for j in (0, end_col)
+                        ]
                 if any(label.strip() in {"%", "٪"} for _, label in entities.values()):
                     fields["unit"] = "%"
-                if "unit_label" in info and "unit" not in fields:
+                if "unit_label" in info and "unit" not in fields and c not in changed:
                     fields["unit"] = info["unit_label"]
                 if "reference_year" in info and not period:
                     fields.setdefault("year", info["reference_year"])
                 if (r, c) in plan.quality.validated:
                     fields["arithmetic_status"] = plan.quality.validated[r, c]
                 for col, (_, label) in entities.items():
-                    if normalized[col][0] in {"age group", "age groups", "فئات السن", "فئات السن age group"}:
+                    if normalized[col] and normalized[col][0] in frozenset(VOCABULARY["age_headers"]):
                         fields["age_group"] = label
                         break
                 if section_row is not None:
                     fields["section_row"] = section_row
+                    if "section_labels" not in fields:
+                        fields["section_labels"] = [
+                            {"row": i, "column": j, "value": cells[i][j]}
+                            for i in dict.fromkeys((parent_row, section_row)) if i is not None
+                            for j in (0, end_col) if j < len(cells[i]) and cells[i][j].strip()
+                        ]
                     if parent_row is not None and parent_row != section_row:
                         fields["parent_section_row"] = parent_row
+            if (canonical := number_text(value)) != value:
+                fields["ascii_value"] = canonical
             out._attach(
                 pid,
                 "table_facts",
@@ -852,7 +1232,7 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
                     "table_id": table_id,
                     "row": r,
                     "column": c,
-                    "column_path": paths[c],
+                    "column_path": active_path,
                     "value": value,
                     "confidence": review["cell_confidence"][c],
                     **row_context,
@@ -871,6 +1251,7 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
 
 
 def _text_children(out: PreIngestionDocument, generate: Callable[[str], str] | None) -> None:
+    calls: list[Record] = []
     # Wait until all table checks (including later pages) have propagated.
     for source in out.passages:
         if "start" not in source or source.get("requires_review"):
@@ -882,12 +1263,16 @@ def _text_children(out: PreIngestionDocument, generate: Callable[[str], str] | N
             out._attach(pid, "sentences", sentence)
             group.append(sentence)
         if generate is not None and source["role"] not in {"doc_title", "paragraph_title", "unit"}:
-            relations, rejected = extract_relations(group, generate)
+            measured = partial(usage.generate_text, generate, page=source["source_page"], events=calls)
+            relations, rejected = extract_relations(group, measured)
             if rejected:
                 out.quality_report["rejected_triples"] += rejected
                 out.quality_report["triple_review_passages"].append(pid)
             for relation in relations:
                 out._attach(pid, "triples", {"id": "t_" + _key(pid, relation), **relation})
+
+    if generate is not None:
+        out.document.setdefault("usage", {})["llm"] = usage.model_usage(calls)
 
 
 def _position(block: Block) -> tuple:
@@ -906,7 +1291,7 @@ def _fragmented_overlay(page: Page, block: Block) -> bool:
         return False
     lines = [line.strip() for line in block.text.splitlines() if line.strip()]
     # An isolated character, tick or number is not sufficient to flag a scan.
-    return len(lines) >= 25 and sum(len(line) <= 3 for line in lines) >= 0.4 * len(lines)
+    return len(lines) >= _MIN_FRAGMENTED_LINES and sum(len(line) <= 3 for line in lines) >= _SHORT_LINE_RATIO * len(lines)
 
 
 def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> None:
@@ -947,6 +1332,9 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
             "kind": block.kind,
             "role": block.role or block.kind,
         }
+        if isinstance(block, QRCode):
+            out._passage(source, block.text, qr_code=block.payload())
+            continue
         if isinstance(block, (Table, Image)):
             # Match the caption/footnote adjacency convention of the structured export.
             left, right = i - 1, i
@@ -965,7 +1353,7 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
                         for b in blocks[max(0, left - 1) : left] + blocks[i : i + 4]
                         if b.kind == "text"
                         and b.bbox
-                        and len(b.text) < 60
+                        and len(b.text) < _UNIT_LABEL_LENGTH_LIMIT
                         and x0 <= b.bbox[0]
                         and b.bbox[2] <= x1
                         and y0 <= b.bbox[1]
@@ -992,6 +1380,8 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
             from_ocr = page.status == "ocr_extracted"
             if page.processing.get("route") == "mixed":
                 from_ocr = ":grid:" in block.locator or ":vision-table:" in block.locator
+            if check := page.processing.get("table_completeness", {}).get(block.locator):
+                source["completeness"] = check
             plans.append(_table(out, source, block, from_ocr, figure_labels, unit_lines))
         elif isinstance(block, (Image, Formula)):
             fid = "fig_" + source["evidence_id"]
@@ -1097,7 +1487,7 @@ def _verify_figures(out: PreIngestionDocument) -> None:
                 reasons.add("axis_conflict")
             if s.get("discrepancies"):
                 reasons.add("value_conflict")
-            if s.get("kind") == "pie" and abs(s.get("printed_sum", 0) - 100) > 0.51:
+            if s.get("kind") == "pie" and abs(s.get("printed_sum", 0) - defaults.PERCENT) > defaults.PIE_TOLERANCE:
                 reasons.add("percentage_total")
             if s.get("method") == "source_table":
                 refs = s.get("sources", [])
@@ -1146,17 +1536,17 @@ def prepare(
     extract_table_facts: bool,
     generate: Callable[[str], str] | None,
     build_index: bool,
-    max_chunk_tokens: int = 256,
+    max_chunk_tokens: int = defaults.EVIDENCE_TOKENS,
     build_graph: bool = True,
 ) -> PreIngestionDocument:
     from . import __version__
 
     if not languages or set(languages) - {"ar", "en"}:
-        raise ValueError("Choose ar, en or both for sentence splitting")
+        raise ValueError(message("error.invalid_sentence_languages"))
     if max_passage_chars < 1:
-        raise ValueError("max_passage_chars must be positive")
+        raise ValueError(message("error.max_passage_chars_must_be_positive"))
     if type(max_chunk_tokens) is not int or max_chunk_tokens < 1:
-        raise ValueError("max_chunk_tokens must be a positive integer")
+        raise ValueError(message("error.invalid_chunk_tokens"))
     pages = [{"page": p.page_idx + 1, "status": p.status, "processing": p.processing} for p in doc.pages]
     total = doc.total_pages or len(pages)
     out = PreIngestionDocument(
@@ -1166,6 +1556,7 @@ def prepare(
             "file_suffix": doc.file_suffix,
             "tier": doc.tier,
             "parse_mode": doc.parse_mode,
+            "usage": doc.exported_usage,
             "parser_version": __version__,
             "total_pages": total,
             "pages": pages,
@@ -1205,6 +1596,7 @@ def prepare(
         check["reconciliation"]["classification"]
         for t in out.tables for check in t["checks"] if "reconciliation" in check
     ))
+    report["statistical_review"] = plan_statistical_review(out.to_dict())
     report["quarantined_text_copies"] = quarantine_copies(out.tables, out.passages)
     if extract_sentences:
         _text_children(out, generate)
@@ -1221,7 +1613,6 @@ def prepare(
     for passage in out.retrieval_passages():
         passage["normalized_text"] = normalize_for_search(passage["text"])
     build_chunks(out, _key)
-    prepare_search_text(out)
     out.analytics = discover(out, _key)
     out.semantic = semantic_links(out, _key)
     report["analytics"] = {
@@ -1235,6 +1626,8 @@ def prepare(
     profiles = table_profiles(out.to_dict())
     for table in out.tables:
         table["retrieval_metadata"] = profiles[table["id"]]
+    prepare_context(out.tables, out.passages, out.document.get("title", ""))
+    prepare_search_text(out)
     for chunk in out.chunks:
         if chunk["chunk_type"]=="table_row":
             chunk["table_ref"]=profiles[chunk["parent_id"]]["ref"]
@@ -1247,6 +1640,9 @@ def prepare(
     )
     report["graph_relations"] = dict(Counter(edge["type"] for edge in out.knowledge_graph["edges"]))
     if doc.vision_reviews:
+        out.text_reviews = [dict(r) for r in doc.vision_reviews if r.get("task") == "text"]
+        if out.text_reviews:
+            report["text_reviews"] = dict(Counter(r["status"] for r in out.text_reviews))
         reviews = {r["locator"]: r for r in doc.vision_reviews}
         outcomes = Counter()
         for item in [*out.tables, *out.figures]:
@@ -1281,6 +1677,8 @@ def prepare(
         arithmetic_checks=dict(Counter(check["status"] for t in out.tables for check in t["checks"])),
         tables_checked=sum(bool(t["checks"]) for t in out.tables),
         numeric_cells=sum("numeric_value" in f for f in out.table_facts),
+        assigned_tables=sum(bool(t.get("valueBoxes")) for t in out.tables),
+        assigned_numeric_cells=sum("value_bbox" in f for f in out.table_facts),
         normalized_cells=sum("normalized_value" in f for f in out.table_facts),
         cells_with_status=sum("data_status" in f for f in out.table_facts),
         oversized_chunks=sum(bool(c.get("oversized")) for c in out.chunks),
@@ -1303,4 +1701,11 @@ def prepare(
         orphan_triples=orphans,
         **{name: len(getattr(out, name)) for name in _COLLECTIONS},
     )
+    if out.usage:
+        out.usage["pre_ingestion"] = {
+            **{k: report[k] for k in ("passages", "chunks", "table_facts", "sentences", "triples")},
+            "facts": report["numeric_cells"],
+            "nodes": len(out.knowledge_graph.get("nodes", [])),
+            "edges": len(out.knowledge_graph.get("edges", [])),
+        }
     return out

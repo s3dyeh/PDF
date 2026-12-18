@@ -13,20 +13,27 @@ from typing import TYPE_CHECKING, Any, Literal
 import pymupdf
 from lxml import html
 
+from . import defaults, usage
+from .digits import numeric_literal
 from .extract import (
     MAX_RENDERED_PAGE_EDGE,
     MIN_SCAN_AREA_FRACTION,
     _readable,
     _unit,
 )
+from .resources import message
 from .runtime import load_pdf_runtime, use_pdf_runtime
 from .scan import space_arabic_digits, upright
 
-OCR_MIN_DPI = 36
+_MIN_LINE_COVERAGE = 0.8
+_MIN_FRAGMENT_OVERLAP = 0.8
+_CROP_PREVIEW_DPI = 160
+
+OCR_MIN_DPI = defaults.MIN_OCR_DPI
 SPLIT_ABBREVIATION_FRAGMENT_COUNT = 2
 BOUNDING_BOX_COORDINATE_COUNT = 4
 ABBREVIATION_MAX_LETTERS = 3
-NORMALIZED_COORDINATE_SCALE = 1_000
+NORMALIZED_COORDINATE_SCALE = defaults.COORDINATE_SCALE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,8 +75,11 @@ def extract_local(path: Path, requested_pages: list[int], *, force_ocr: bool = F
         for item in items:
             index = item.get("page_idx")
             if type(index) is not int or index + 1 not in modes:
-                raise ValueError("S3dyeh PDF returned a block outside the requested pages")
+                raise ValueError(message("error.s3dyeh_pdf_returned_a_block_outside"))
             page_number = index + 1
+            if item.get("type") == "ocr_usage":
+                reports[page_number]["ocr_calls"] = item["calls"]
+                continue
             if item.get("retried"):
                 reports[page_number]["line_retries"] += 1
             if item.get("type") == "ocr_review":
@@ -96,7 +106,7 @@ def extract_local(path: Path, requested_pages: list[int], *, force_ocr: bool = F
             versions["realsoft-ocr-policy"] = "arabic-crop-reread-v1"
             for number in scans:
                 regions = per_page[number]
-                with upright(pdf[number - 1]) as page:
+                with upright(pdf[number - 1]) as page, usage.measuring(reports[number].setdefault("ocr_calls", {})):
                     verified = _verify_scan_regions(
                         regions,
                         _tesseract_lines(page, tessdata),
@@ -146,10 +156,11 @@ def _page_mode(page: pymupdf.Page) -> tuple[LocalMode, bool]:
 
 def _tesseract_lines(page: pymupdf.Page, tessdata: str) -> list[tuple[str, pymupdf.Rect]]:
     longest_edge = max(page.rect.width, page.rect.height)
-    dpi = min(200, int(MAX_RENDERED_PAGE_EDGE * 72 / longest_edge)) if longest_edge > 0 else 0
+    dpi = min(defaults.DEFAULT_OCR_DPI, int(MAX_RENDERED_PAGE_EDGE * defaults.PDF_POINTS_PER_INCH / longest_edge)) if longest_edge > 0 else 0
     if dpi < OCR_MIN_DPI:
         return []
     try:
+        usage.count("tesseract")
         textpage = page.get_textpage_ocr(language="ara+eng", dpi=dpi, full=True, tessdata=tessdata)
         layout = page.get_text("dict", textpage=textpage)
     except (RuntimeError, ValueError, pymupdf.mupdf.FzErrorLibrary):
@@ -165,8 +176,7 @@ def _tesseract_lines(page: pymupdf.Page, tessdata: str) -> list[tuple[str, pymup
 
 
 def _numeric_tokens(text: str) -> list[str]:
-    normalized = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
-    return re.findall(r"[+\-]?\d+(?:[.,]\d+)*%?", normalized.translate(str.maketrans("٬٫−٪", ",.-%")))
+    return re.findall(r"[+\-]?\d+(?:[.,]\d+)*%?", numeric_literal(text))
 
 
 def _verify_scan_regions(
@@ -178,7 +188,7 @@ def _verify_scan_regions(
     boxes = [pymupdf.Rect(unit["locatorJson"]["bbox"]) for unit in units]
     matched: list[list[tuple[str, pymupdf.Rect]]] = [[] for _ in units]
     for text, line in lines:
-        candidates = [index for index, box in enumerate(boxes) if (line & box).get_area() >= 0.8 * line.get_area()]
+        candidates = [index for index, box in enumerate(boxes) if (line & box).get_area() >= _MIN_LINE_COVERAGE * line.get_area()]
         if len(candidates) == 1:
             matched[candidates[0]].append((text, line))
     verified = []
@@ -230,7 +240,7 @@ def _scan_region_text(
     # immediately to the left of the main line. Never combine separate rows.
     overlap = min(main_box.y1, fragment_box.y1) - max(main_box.y0, fragment_box.y0)
     gap = main_box.x0 - fragment_box.x1
-    if overlap < 0.8 * min(main_box.height, fragment_box.height) or not 0 <= gap <= main_box.height:
+    if overlap < _MIN_FRAGMENT_OVERLAP * min(main_box.height, fragment_box.height) or not 0 <= gap <= main_box.height:
         return original
     recovered = reread(main_box | fragment_box)
     if recovered is None or not recovered.startswith(prefix + " "):
@@ -257,11 +267,11 @@ def _reread_scan_crop(page: pymupdf.Page, bounds: pymupdf.Rect, tessdata: str) -
         )
         & page.rect
     )
-    if clip.is_empty or max(clip.width, clip.height) * 280 / 72 > MAX_RENDERED_PAGE_EDGE:
+    if clip.is_empty or max(clip.width, clip.height) * defaults.FINE_OCR_DPI / defaults.PDF_POINTS_PER_INCH > MAX_RENDERED_PAGE_EDGE:
         return None
     try:
-        first = _read_scan_crop(page, clip, tessdata, 160)
-        second = _read_scan_crop(page, clip, tessdata, 280)
+        first = _read_scan_crop(page, clip, tessdata, _CROP_PREVIEW_DPI)
+        second = _read_scan_crop(page, clip, tessdata, defaults.FINE_OCR_DPI)
     except (RuntimeError, ValueError, pymupdf.mupdf.FzErrorLibrary):
         return None
     return first if first and first == second else None
@@ -269,6 +279,7 @@ def _reread_scan_crop(page: pymupdf.Page, bounds: pymupdf.Rect, tessdata: str) -
 
 def _read_scan_crop(page: pymupdf.Page, clip: pymupdf.Rect, tessdata: str, dpi: int) -> str:
     pixmap = page.get_pixmap(clip=clip, dpi=dpi, alpha=False, colorspace=pymupdf.csRGB)
+    usage.count("tesseract")
     with pymupdf.open("pdf", pixmap.pdfocr_tobytes(language="ara+eng", tessdata=tessdata)) as scan:
         return space_arabic_digits(" ".join(scan[0].get_text().split()))
 
@@ -278,7 +289,7 @@ def _analyze(path: Path, modes: dict[int, LocalMode]) -> tuple[list[dict[str, An
     model_dir = runtime.local_model_dir
     model_revision = runtime.local_model_revision
     if not model_dir or not model_revision or not Path(model_dir).is_dir():
-        raise PdfEngineUnavailableError("S3dyeh PDF requires a configured local model directory and revision")
+        raise PdfEngineUnavailableError(message("error.s3dyeh_pdf_requires_a_configured_local"))
     from . import __version__
     from .engine import analyze_pages
 
@@ -331,8 +342,8 @@ def _pdf_box(value: object, page: pymupdf.Page, *, unrotated: bool = False) -> l
     if x0 >= x1 or y0 >= y1:
         return None
     if unrotated:
-        return [n * size / 1000 for n, size in zip(value, [page.cropbox.width, page.cropbox.height] * 2, strict=True)]
-    width, height = page.rect.width / 1000, page.rect.height / 1000
+        return [n * size / defaults.COORDINATE_SCALE for n, size in zip(value, [page.cropbox.width, page.cropbox.height] * 2, strict=True)]
+    width, height = page.rect.width / defaults.COORDINATE_SCALE, page.rect.height / defaults.COORDINATE_SCALE
     # The renderer emits normalized display boxes. Store crop-relative, unrotated PDF points.
     displayed = pymupdf.Rect(x0 * width, y0 * height, x1 * width, y1 * height)
     return list(displayed * page.derotation_matrix)

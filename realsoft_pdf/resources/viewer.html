@@ -1,0 +1,36 @@
+<!doctype html><html lang="${language}" dir="${direction}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${reader_title}</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f4;color:#163639;font:17px/1.7 system-ui}main{max-width:970px;margin:auto;padding:5vh 4vw}
+header{border-bottom:2px solid #196460;display:flex;justify-content:space-between;align-items:center}small{color:#146561}
+section{background:white;padding:1.4em;margin:1.3em 0;border:1px solid #dce5e1;border-radius:10px}
+form,nav{display:flex;gap:1em;flex-wrap:wrap;align-items:end}input,button,select,a{font:inherit;border:1px solid #9db8b3;padding:.4em .7em;border-radius:6px;max-width:100%}
+label{display:grid;gap:.35em}button{cursor:pointer;background:#145e59;color:white}button:disabled{opacity:.5}a{color:#17544f;text-decoration:none}pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}nav{font-size:14px}strong{color:#17544f}
+</style><main><header><h1>${document_reader}</h1><small dir="ltr">S3dyeh PDF</small></header>
+<section><form id="upload"><label>${choose_file_from_device}<input required type="file" id="file"></label><label>${pages}<input id="pages" size="10" dir="ltr" placeholder="1,3-5"></label>
+<button id="start">${extract}</button></form>
+<label>${separator_for} RAG Markdown<input id="separator" value="${separator}" dir="ltr"></label>
+<label><input id="detailed" type="checkbox"> ${comparison_appendix}</label>
+<p role="status" id="status">${upload_notice}.</p><details id="metrics" hidden><summary>${file_usage}</summary><pre id="usage" dir="ltr"></pre></details><nav id="links"></nav></section>
+<section id="reader" hidden><form id="search"><input id="query" aria-label="${search_term}" placeholder="${search_in_book}"><button>${search}</button></form><div id="text"></div><button id="next">${more}</button></section></main>
+<script>
+const el=id=>document.getElementById(id);let task='',offset=0;
+async function call(url,options){const res=await fetch(url,options);const x=await res.json();if(!res.ok)throw Error(x.detail||res.status);return x}
+function fail(e){el('status').textContent='${processing_failed} · '+e.message}
+async function read(){const x=await call(task+'/read?'+new URLSearchParams({query:el('query').value,offset,limit:${page_limit}}));
+if(!offset)el('text').replaceChildren();for(const b of x.blocks){let title=document.createElement('strong'),p=document.createElement('pre');title.textContent='${page} '+b.page+' · '+b.kind;title.title=b.citation;p.dir='auto';p.textContent=b.text;el('text').append(title,p)}
+offset=x.next_offset;el('next').hidden=offset===null;el('reader').hidden=false}
+el('search').onsubmit=e=>{e.preventDefault();offset=0;read().catch(fail)};el('next').onclick=()=>read().catch(fail);
+el('upload').onsubmit=async e=>{e.preventDefault();el('start').disabled=true;el('metrics').hidden=true;el('links').replaceChildren();el('reader').hidden=true;el('status').textContent='${extracting}…';
+try{const f=el('file').files[0],opts=new URLSearchParams({suffix:f.name.split('.').pop(),pages:el('pages').value});
+const x=await call('/tasks?'+opts,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});task='/tasks/'+x.id;
+for(;;){const job=await call(task);if(job.state==='failed')throw Error(job.error);if(job.state==='ready'){el('usage').textContent=JSON.stringify(job.usage,null,2);el('metrics').hidden=false;el('status').textContent=job.pages+' ${page} · '+job.tables+' ${table} · '+job.images+' ${image}';break}await new Promise(r=>setTimeout(r,${poll_ms}))}
+const formatLabels=${format_labels};
+for(const kind of ${formats}){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=formatLabels[kind];
+if(kind==='rag_md')a.dataset.rag=kind;
+el('links').append(a)}
+const refresh=()=>el('links').querySelectorAll('a[data-rag]').forEach(link=>{
+link.href=task+'/result?'+new URLSearchParams({format:link.dataset.rag,separator:el('separator').value,detailed:el('detailed').checked})});
+el('separator').oninput=el('detailed').onchange=refresh;refresh()
+if(f.name.toLowerCase().endsWith('.pdf')){const link=document.createElement('a');link.href=task+'/result?format=pdf&layout=original';link.textContent='PDF ${in_original_layout}';el('links').append(link)}offset=0;el('query').value='';await read()}catch(e){fail(e)}finally{el('start').disabled=false}}
+</script></html>

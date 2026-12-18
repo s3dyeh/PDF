@@ -22,7 +22,7 @@ def terms(s: str) -> set[str]:
     return {re.sub("^(?:وال|ال)", "", w) for w in re.findall(r"[a-z]+|[ء-ي]+|\d+", s) if len(w) > 1} | set(initials)
 
 
-def rank(chunks: list[str], questions: list) -> Iterator[tuple[str, list[int | None], list[int]]]:
+def scores(chunks: list[str], questions: list) -> Iterator[list[float]]:
     """Weight heading matches, especially numeric identifiers. Score before inspecting gold evidence."""
     tokens = [terms(c) for c in chunks]
     headings = [terms(" ".join(x for x in c.splitlines() if x.startswith("###"))) for c in chunks]
@@ -38,7 +38,12 @@ def rank(chunks: list[str], questions: list) -> Iterator[tuple[str, list[int | N
                 total += (min(idf[w], 3) + 2) * (boost if w in headings[i] else 1)
             return total
 
-        order = sorted(range(len(chunks)), key=key, reverse=True)
+        yield [key(i) for i in range(len(chunks))]
+
+
+def rank(chunks: list[str], questions: list) -> Iterator[tuple[str, list[int | None], list[int]]]:
+    for (q, targets), values in zip(questions, scores(chunks, questions)):
+        order = sorted(range(len(chunks)), key=values.__getitem__, reverse=True)
         ranks = [
             next((j + 1 for j, i in enumerate(order) if all(k.lower() in chunks[i].lower() for k in keys)), None)
             for keys in targets

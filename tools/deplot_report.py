@@ -87,8 +87,8 @@ def chart(root: Path, doc: ParseResult, case: Record) -> str:
             p["legend"],
             p["category"],
             p["reference"],
-            p["flash"]["value"] or "—",
-            methods.get(p["flash_method"], "—"),
+            p["basic"]["value"] or "—",
+            methods.get(p["basic_method"], "—"),
             p["deplot"]["value"] or "—",
         )
         for p in case["points"]
@@ -98,17 +98,17 @@ def chart(root: Path, doc: ParseResult, case: Record) -> str:
     return f"""<details><summary>ص {n} · {index}<strong>{TITLES[n, index]}</strong><span>{escape(status)}</span></summary>
     <img loading="lazy" src="data:image/png;base64,{picture}" alt="{TITLES[n, index]}">
     <p>المصدر في الصفحات {sources} · الوحدة <bdi>{units}</bdi> · زمن القراءة {case["seconds"]:.1f} ثانية</p>
-    {table("السلسلة|السنة أو الفئة|المرجع|سريع|مصدر السريع|DePlot", rows)}
+    {table("السلسلة|السنة أو الفئة|المرجع|أساسي|مصدر الأساسي|DePlot", rows)}
     <details><summary>النص الخام للنموذج · للاختبار فقط</summary><pre>{escape(raw)}</pre></details></details>"""
 
 
 def render(root: Path) -> None:
     r = load(root / "comparison.json")
-    baseline, variant = r["flash"], r["flash_plus_deplot"]
-    pages = load(root / "flash/pages.json")
-    q = load(root / "flash/quality_report.json")
-    report = load(root / "flash/benchmark.json")
-    doc = ParseResult.from_zip((root / "flash/parsed.zip").read_bytes())
+    baseline, variant = r["basic"], r["basic_plus_deplot"]
+    pages = load(root / "basic/pages.json")
+    q = load(root / "basic/quality_report.json")
+    report = load(root / "basic/benchmark.json")
+    doc = ParseResult.from_zip((root / "basic/parsed.zip").read_bytes())
 
     def fraction(pair: list[int]) -> str:
         return f"{pair[0]:,} من {pair[1]:,}"
@@ -138,7 +138,7 @@ def render(root: Path) -> None:
         ("paired_geometry", "من التقديرات · المتاح للقارئَين"),
     ]:
         s = r["point_scores"][kind]
-        for level, caption in (("flash", "سريع"), ("deplot", "DePlot")):
+        for level, caption in (("basic", "أساسي"), ("deplot", "DePlot")):
             m = s[level]
             scores += cells(
                 name,
@@ -162,7 +162,7 @@ def render(root: Path) -> None:
     if extras:
         extras = "<h2>رسوم إضافية خارج عينة DePlot</h2>" + extras
     notes = ""
-    run = load(root / "flash/run.json")
+    run = load(root / "basic/run.json")
     if run.get("replaced_pages") == [308]:
         notes += f"""<p>أُعيد استخراج الصفحتين 307 و308 في {run["recheck_seconds"]:.1f} ثانية لفحص الخريطة مع جدول المصدر.
         استبدلنا مخرجات 308 وحدها في النسخة المعاد تقييمها. عالجنا نص الخريطة المشوّش ومعدلات البطالة في مرحلة تجهيز الأدلة.
@@ -200,20 +200,20 @@ def render(root: Path) -> None:
     body = f"""<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1"><title>تدقيق الكتاب الإحصائي 2025</title>
     <style>{STYLE}</style><main><header><small>مكتبة PDF · تقييم قبل الفهرسة</small>
-    <h1>الكتاب الإحصائي 2025 · سريع وGoogle DePlot</h1>
-    <p>عالجنا الكتاب كاملًا مرة واحدة. أعدنا تقييم مخرجات السريع مع مراجعة بصرية محلية للرسوم الثمانية. {same} بصمات المقاطع المسموح باسترجاعها وحقائق الجداول بين التشغيلين.</p></header>
+    <h1>الكتاب الإحصائي 2025 · أساسي وGoogle DePlot</h1>
+    <p>عالجنا الكتاب كاملًا مرة واحدة. أعدنا تقييم مخرجات الأساسي مع مراجعة بصرية محلية للرسوم الثمانية. {same} بصمات المقاطع المسموح باسترجاعها وحقائق الجداول بين التشغيلين.</p></header>
     <section class="facts"><div>الصفحات المعالجة<b>{r["pages"]} من 386</b></div>
     <div>الجداول<b>{r["tables"]}</b></div><div>رسوم قيد المراجعة<b>{variant["held"]}</b></div>
     <div>اختبارات الأسئلة<b>{fraction(variant["questions"])}</b></div></section>
     <h2>نتائج الكتاب الكامل</h2>
     {notes}
-    {table("الفحص|سريع|سريع مع مراجعة DePlot", metrics)}
+    {table("الفحص|أساسي|أساسي مع مراجعة DePlot", metrics)}
     <p>طابقت خريطة المستشفيات {variant["hospital_values"]} من 22 قيمة. فحصنا {q["selected_pages"]} صفحة منها {len(q["blank_pages"])} فارغة.
     عدد الخلايا المحجوبة {q["cells_withheld"]}. تشمل فحوص الأسئلة الامتناع المتوقع والالتباس. فحوص الخلايا والرسوم عينات مرجعية.</p>
-    <p>استغرق التحليل السريع {r["flash_seconds"]:.1f} ثانية. استغرقت القراءات الثماني {r["generation_seconds"]:.1f} ثانية، وتحميل النموذج {r["model"]["load_seconds"]:.1f} ثانية. تداخل التنفيذ جزئيًا، لذلك لا تمثل هذه الأرقام اختبار سرعة معزولًا.</p>
+    <p>استغرق التحليل الأساسي {r["basic_seconds"]:.1f} ثانية. استغرقت القراءات الثماني {r["generation_seconds"]:.1f} ثانية، وتحميل النموذج {r["model"]["load_seconds"]:.1f} ثانية. تداخل التنفيذ جزئيًا، لذلك لا تمثل هذه الأرقام اختبار سرعة معزولًا.</p>
     <p>الجداول المحجوبة بالكامل {q["tables_withheld"]}، والمحجوبة جزئيًا {q["tables_partially_released"]}. الصفحات غير المحسومة حسب تقرير الجودة هي {pending}.</p>
     <h2>القراءة المباشرة للرسوم</h2>
-    <p>المقارنة تشخيصية وتشمل 72 نقطة. يشمل السريع قيمًا من الجداول وأرقامًا مطبوعة وتقديرات هندسية. يقرأ DePlot الصور وحدها. تفصل آخر مجموعتين التقديرات عن القيم المنقولة من الجداول، وهما جزء من النقاط السابقة. لا نستخدم هذه التقديرات كحقائق.</p>
+    <p>المقارنة تشخيصية وتشمل 72 نقطة. يشمل الأساسي قيمًا من الجداول وأرقامًا مطبوعة وتقديرات هندسية. يقرأ DePlot الصور وحدها. تفصل آخر مجموعتين التقديرات عن القيم المنقولة من الجداول، وهما جزء من النقاط السابقة. لا نستخدم هذه التقديرات كحقائق.</p>
     {table("المرجع|القارئ|النقاط|قيم مرتبطة|مطابقة تمامًا|ضمن 1%|ضمن 5%", scores)}
     <p>يُحتسب الرقم حين يمكن ربطه بفئة وسلسلة دون التباس من جدول مكتمل. يشمل كل هامش المطابقات الدقيقة. الأرقام المفقودة تبقى ضمن إجمالي النقاط. مجاميع المطارات تجمع الوصول والمغادرة، وقد يختلف تعريف الحركة في الرسم.</p>
     {cases}
@@ -224,7 +224,7 @@ def render(root: Path) -> None:
     <select id="select" aria-label="تصفية الصفحات"><option value="">كل الصفحات</option><option value="review">جدول أو رسم للمراجعة</option><option value="unresolved">غير محسومة</option></select>
     <div id="pages">{table("صفحة|مسار|جداول|رسوم|جداول للمراجعة|مرئيات للمراجعة|مقاطع|حقائق|أرقام موجودة", audit)}</div>
     <h2>الأسئلة</h2><details><summary>عرض الأسئلة والأدلة بما فيها حالات الامتناع</summary>{table("السؤال|الجواب|مرجع الإجابة|الاختبار", qa)}</details>
-    <footer><a href="comparison.json">بيانات المقارنة</a><a href="flash/benchmark.json">اختبار السريع</a>
+    <footer><a href="comparison.json">بيانات المقارنة</a><a href="basic/benchmark.json">اختبار الأساسي</a>
     <a href="deplot/benchmark.json">اختبار DePlot</a><a href="deplot/vision_reviews.json">قراءات الرسوم</a></footer>
     <script>
     const n=document.querySelector('#number'),s=document.querySelector('#select');

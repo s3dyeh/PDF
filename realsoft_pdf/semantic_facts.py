@@ -8,83 +8,93 @@ from decimal import Decimal, localcontext
 from functools import lru_cache
 from typing import Any, NamedTuple
 
+from . import defaults
 from .book import normalize_for_search
+from .currencies import MENTION, currency_code, currency_label
+from .resources import UNIT_RULES, VOCABULARY, YEAR_PATTERN, catalog
+
+_UNIT_CONTEXT_LIMIT = 160
 
 Record = dict[str, Any]
-_SCALES = {
-    1: ("", ""),
-    1000: ("ألف", "thousand"),
-    1000000: ("مليون", "million"),
-    1000000000: ("مليار", "billion"),
-}
-_NAMES = {
-    "OMR": ("ريال عماني", "OMR"),
-    "USD": ("دولار أمريكي", "USD"),
-    "JOD": ("دينار أردني", "JOD"),
-    "AED": ("درهم إماراتي", "AED"),
-    "SAR": ("ريال سعودي", "SAR"),
-    "count": ("عدد", "count"),
-    "percent": ("%", "%"),
-    "ton": ("طن", "ton"),
-    "kg": ("كغ", "kg"),
-    "km": ("كم", "km"),
-    "MW": ("ميجاوات", "MW"),
-    "MWh": ("ميجاوات ساعة", "MWh"),
-    "": ("", ""),
-}
-_ALIASES = {
-    "OMR": r"omr|r\s*o|ر\s*ع|ريال عماني|ريالات عمانية|omani rials?",
-    "USD": r"usd|us dollars?|دولار امريكي",
-    "JOD": r"jod|دينار اردني|jordanian dinars?",
-    "SAR": r"sar|ريال سعودي|saudi riyals?",
-    "AED": r"aed|درهم اماراتي|uae dirhams?",
-    "count": r"عدد|no|count|number",
-    "percent": r"%|percent(?:age)?|بالمائة|بالمئة|نسبة مئوية",
-    "ton": r"طن|(?:metric )?ton(?:ne)?s?",
-    "kg": r"kg|كغ",
-    "km": r"km|كم",
-    "MW": r"mw|ميجاوات",
-    "MWh": r"mwh|ميجاوات ساعة",
-}
-_SCALE_ALIASES = {
-    1000: r"الف|الاف|thousands?|\(000\)",
-    1000000: r"مليون|ملايين|millions?|mn",
-    1000000000: r"مليار|مليارات|billions?|bn",
-}
+_MIXED_CURRENCY = re.compile(MENTION.pattern + r".*[/+]")
+_ALIASES = UNIT_RULES["aliases"]
+_SCALE_ALIASES = {int(k): v for k, v in UNIT_RULES["scale_aliases"].items()}
 _PATTERN = re.compile(
     r"(?<!\w)(?:"
     + "|".join(f"(?P<u{i}>{pattern})" for i, pattern in {**_ALIASES, **_SCALE_ALIASES}.items())
     + r")(?!\w)"
 )
 _MARK = re.compile(r"⁽([⁰¹²³⁴⁵⁶⁷⁸⁹]+)⁾|\((\d{1,2})\)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+)|(\*{1,2})")
-_STATUS = {
-    "provisional": r"provisional|preliminary|مبدئي[ةه]?|اولي[ةه]?",
-    "revised": r"revised|مراجع[ةه]?|معدل[ةه]?|منقح[ةه]?",
-    "updated": r"updated|محدث[ةه]?",
-}
+_STATUS = UNIT_RULES["status_patterns"]
 
 
 class Unit(NamedTuple):
     code: str
     scale: int
 
-    def label(self, lang: int) -> str:
-        return " ".join(filter(None, (_SCALES[self.scale][lang], _NAMES[self.code][lang])))
+    def label(self, language: str) -> str:
+        text = catalog(language)
+        scale = text[f"evidence.scale_{self.scale}"]
+        if self.code in UNIT_RULES["currencies"]:
+            name = currency_label(self.code, language)
+        else:
+            name = text[f"evidence.unit_{self.code or 'none'}"]
+        return " ".join(filter(None, (scale, name)))
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=defaults.UNIT_CACHE_SIZE)
 def _unit(text: str) -> Unit | None:
     """Require a whole unit expression. Never interpret a currency word in a title alone."""
-    text = normalize_for_search(text).replace(".", "").replace("(000)", " (000) ").strip()
-    text = re.sub(r"^(?:unit|الوحدة)\s*[:\-]\s*", "", text)
+    marker = VOCABULARY["thousands_marker"]
+    currencies = {currency_code(m[0]) for m in MENTION.finditer(text)} if text else set()
+    if None in currencies or len(currencies) > 1:
+        return None
+    if currencies:
+        text = MENTION.sub(" ", text)
+    text = normalize_for_search(text).replace(".", "").replace(marker, f" {marker} ").strip()
+    text = re.sub(VOCABULARY["unit_prefix_pattern"], "", text)
     matches = {m.lastgroup[1:] for m in _PATTERN.finditer(text)}
-    codes = {key for key in matches if not key.isdigit()}
+    codes = {key for key in matches if not key.isdigit()} | currencies
     scales = {int(key) for key in matches if key.isdigit()}
-    if not matches or len(codes) > 1 or len(scales) > 1 or _PATTERN.sub("", text).strip(" ()/-"):
+    if not (matches or currencies) or len(codes) > 1 or len(scales) > 1 or _PATTERN.sub("", text).strip(" ()/-"):
         return None
     if "percent" in codes and scales:
         return None
     return Unit(next(iter(codes), ""), next(iter(scales), 1))
+
+
+def monetary_unit(text: str) -> Unit | None:
+    unit = _unit(text)
+    return unit if unit and unit.code in UNIT_RULES["currencies"] else None
+
+
+_SCALE_WORD = "(?:" + "|".join(_SCALE_ALIASES.values()) + ")"
+_SCALE_BEFORE = re.compile(r"(?<!\w)" + _SCALE_WORD + r"\.?\s*$", re.I)
+_SCALE_AFTER = re.compile(r"^\s*" + _SCALE_WORD + r"(?!\w)", re.I)
+
+
+def printed_currency(text: str) -> tuple[str, Unit] | None:
+    """Retain an original label only if every monetary mention agrees on code and scale."""
+    labels = {}
+    for match in MENTION.finditer(text):
+        start, end = match.span()
+        if prefix := _SCALE_BEFORE.search(text[:start]):
+            start = prefix.start()
+        elif suffix := _SCALE_AFTER.match(text[end:]):
+            end += suffix.end()
+        label = text[start:end].strip()
+        if not (unit := monetary_unit(label)):
+            return None
+        labels.setdefault(unit, label)
+    if len(labels) != 1:
+        return None
+    unit, label = labels.popitem()
+    return label, unit
+
+
+def scale_divisors(unit: Unit) -> list[int]:
+    """Plausible larger display scales. Geometry and printed values must still agree."""
+    return [scale // unit.scale for scale in _SCALE_ALIASES if scale > unit.scale and scale % unit.scale == 0]
 
 
 def _labels(fact: Record) -> list[str]:
@@ -127,19 +137,12 @@ def _paired_subjects(facts: list[Record], widths: dict[str, int]) -> dict[str, l
     return paired
 
 
-_SCOPE = {
-    "القيمة": "value",
-    "value": "value",
-    "الوزن": "weight",
-    "weight": "weight",
-    "الكمية": "quantity",
-    "quantity": "quantity",
-}
+_SCOPE = UNIT_RULES["measure_scope"]
 
 
 def _scoped_units(text: str) -> dict[str, Unit]:
     found = {}
-    for line in re.split(r"[\n،,;؛]",text):
+    for line in re.split(r"[\n،,;؛]", text):
         key, separator, label = line.partition(":")
         scope = _SCOPE.get(normalize_for_search(key))
         if separator and scope and (unit := _unit(label)):
@@ -172,7 +175,7 @@ def _notes(passages: list[Record]) -> dict[str, dict[str, list[tuple[str, str]]]
             if len(markers) != 1:
                 continue
             label = normalize_for_search(_MARK.sub("", line)).strip(" .:-")
-            label = re.sub(r"^(?:بيانات|ارقام|data)\s+", "", label)
+            label = re.sub(VOCABULARY["status_prefix_pattern"], "", label)
             for status, pattern in _STATUS.items():
                 if re.fullmatch(pattern, label):
                     notes[table][next(iter(markers))].append((status, p["id"]))
@@ -182,50 +185,49 @@ def _notes(passages: list[Record]) -> dict[str, dict[str, list[tuple[str, str]]]
     return notes
 
 
-def _measurement(fact: Record, labels: list[str], defaults: dict[Unit, str]) -> None:
+def _measurement(fact: Record, labels: list[str], context_units: dict[Unit, str]) -> None:
     choices: dict[Unit, str] = {}
     for source, texts in (("column", fact["column_path"]), ("row", labels)):
         for text in texts:
             if unit := _unit(text):
                 choices[unit] = source
                 continue
-            if re.search(r"\b(?:USD|OMR|AED|JOD|SAR)\b.*[/+]", text, re.I):
+            if _MIXED_CURRENCY.search(text):
                 return
             for part in re.findall(r"\(([^()]+)\)", text):
                 if unit := _unit(part):
                     choices[unit] = source
     if fact["value"].strip().endswith(("%", "٪")):
         choices = {Unit("percent", 1): "cell"}
-    elif fact.get("unit") in {"%", "٪"} or any(s.lstrip().startswith(("%","٪")) for s in labels):
+    elif fact.get("unit") in {"%", "٪"} or any(s.lstrip().startswith(("%", "٪")) for s in labels):
         choices = {
             Unit("percent", 1): "column" if "%" in normalize_for_search(" ".join(fact["column_path"])) else "row"
         }
     elif not choices:
-        if re.search(
-            r"\b(?:rate|ratio|index|نسبة|معدل|مؤشر)\b", normalize_for_search(" ".join([*labels, *fact["column_path"]]))
-        ):
+        if re.search(VOCABULARY["rate_pattern"], normalize_for_search(" ".join([*labels, *fact["column_path"]]))):
             return
-        choices = defaults
+        choices = context_units
         if not choices and (unit := _unit(fact.get("unit", ""))):
             choices = {unit: "table"}
     if len(choices) != 1:
         return
     unit, source = next(iter(choices.items()))
     kind = unit.code or "scale"
-    if unit.code in {"OMR", "USD", "SAR", "AED", "JOD"}:
+    if unit.code in UNIT_RULES["currencies"]:
         fact["currency"] = unit.code
         kind = "currency"
     with localcontext() as ctx:
-        ctx.prec = 60  # literal_number accepts at most 40 characters
+        ctx.prec = defaults.NORMALIZATION_PRECISION
         value = Decimal(fact["numeric_value"]) * unit.scale
-    if source in {"column","row","cell"} and unit.code and fact.get("unit") not in {"%","٪"}:
-        fact["unit"]=unit.label(0)
+    explicit = source in {"column", "row", "cell"} and unit.code and fact.get("unit") not in {"%", "٪"}
+    if kind == "currency" or explicit:
+        fact["unit"] = unit.label("ar")
     else:
-        fact.setdefault("unit", unit.label(0))
+        fact.setdefault("unit", unit.label("ar"))
     fact.update(
         unit_kind=kind,
-        unit_ar=unit.label(0),
-        unit_en=unit.label(1),
+        unit_ar=unit.label("ar"),
+        unit_en=unit.label("en"),
         unit_source=source,
         scale=unit.scale,
         normalized_value=format(value, "f"),
@@ -235,6 +237,7 @@ def _measurement(fact: Record, labels: list[str], defaults: dict[Unit, str]) -> 
 def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Record]) -> None:
     released = {p["id"]: p for p in passages if not p.get("requires_review")}
     paired = _paired_subjects(facts, {t["id"]: len(t["column_paths"]) for t in tables})
+    inferred = {t["id"]: t.get("inferred_label_columns", []) for t in tables}
     units = {}
     scoped = {}
     inside = defaultdict(list)
@@ -257,7 +260,7 @@ def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Recor
                 continue
             inside[table["id"]].append(location)
     for p in released.values():
-        if p["role"] not in {"unit", "caption", "text"} or len(p["text"]) > 160:
+        if p["role"] not in {"unit", "caption", "text"} or len(p["text"]) > _UNIT_CONTEXT_LIMIT:
             continue
         location = (p["page"], p["locator"])
         if unit := _unit(p["text"]):
@@ -267,32 +270,47 @@ def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Recor
     notes = _notes(passages)
     for fact in facts:
         p = released.get(fact["passage_id"])
+        if p and fact.get("period_label"):
+            fact.update(source_page=p["source_page"], citation=p["citation"])
         if not p or "numeric_value" not in fact:
             continue
         fact.update(source_page=p["source_page"], citation=p["citation"])
         labels = _labels(fact)
-        if not labels and p["id"] in paired:
+        # One inferred edge must not suppress the opposite language when
+        # both labels survived on this exact row.
+        if p["id"] in paired and (
+            not labels or fact.get("entity_column") in inferred[fact["table_id"]]
+            or any(
+                f["column"] == fact.get("entity_column") and f["row"] == fact.get("entity_row")
+                for f in paired[p["id"]]
+            )
+        ):
             labels = [f["value"] for f in paired[p["id"]]]
             fact["subject_fact_ids"] = [f["id"] for f in paired[p["id"]]]
+            fact["row_labels"] = [
+                {"row": f["row"], "column": f["column"], "value": f["value"]} for f in paired[p["id"]]
+            ]
         _subjects(fact, labels)
+        if len(labels) == 1 and re.fullmatch(r"\s*\d+\s*(?:[-–]\s*\d+|\+)\s*", labels[0]):
+            fact.update(subject_ar=labels[0], subject_en=labels[0])
         locators = [*p.get("context_locators", []), p.get("unit_locator")]
         locations = [(p["page"], loc) for loc in locators]
         locations.extend(inside[fact["table_id"]])
-        defaults = {units[key]: key[1] for key in locations if key in units}
+        context_units = {units[key]: key[1] for key in locations if key in units}
         if any(key in scoped for key in locations):
             scopes = {_SCOPE.get(normalize_for_search(s)) for label in fact["column_path"] for s in label.splitlines()}
             specific = {
                 unit: key[1] for key in locations for scope, unit in scoped.get(key, {}).items() if scope in scopes
             }
-            defaults = specific or defaults
-        _measurement(fact, labels, defaults)
+            context_units = specific or context_units
+        _measurement(fact, labels, {} if "measure_row" in fact else context_units)
         markers = _markers(" ".join(fact["column_path"]))
         if len(markers) == 1:
             marker = markers.pop()
             years = {
                 int(match[1])
                 for label in fact["column_path"]
-                if (match := re.fullmatch(r"((?:19|20)\d{2})", normalize_for_search(_MARK.sub("", label))))
+                if (match := re.fullmatch(r"(" + YEAR_PATTERN + r")", normalize_for_search(_MARK.sub("", label))))
             }
             if len(years) == 1:
                 fact.setdefault("year", years.pop())

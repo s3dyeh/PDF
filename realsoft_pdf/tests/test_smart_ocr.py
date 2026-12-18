@@ -45,6 +45,8 @@ def test_routes_only_uncovered_regions_and_preserves_coordinates(
     assert [p.status for p in doc.pages] == ["blank", "extracted", "ocr_extracted"]
     assert [p.processing["route"] for p in doc.pages] == ["blank", "native", "mixed"]
     assert len(calls) == 2 and calls[0] < calls[1]
+    assert doc.usage["ocr"]["pages"] == [3]
+    assert doc.usage["ocr"]["engines"] == {"tesseract": 2}
     p = doc.pages[-1]
     assert p.text.count("481") == p.text.count("85421") == 1
     with pymupdf.open(path) as original:
@@ -68,6 +70,36 @@ def test_native_mode_and_searchable_overlay_skip_region_reads(
     path = tmp_path / "layer.pdf"
     _fixture(path, overlay=True)
     assert parse(path, page_range="3").pages[0].text.count("85421") == 1
+
+
+def test_white_graphics_are_blank_without_hiding_visible_marks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "painted-blank.pdf"
+    with pymupdf.open() as doc:
+        white = doc.new_page(width=200, height=200)
+        white.draw_rect(white.rect, color=None, fill=(1, 1, 1))
+        ink = doc.new_page(width=200, height=200)
+        ink.draw_rect((20, 20, 180, 40), color=None, fill=(0.5, 0.5, 0.5))
+        doc.save(path)
+    pending = []
+
+    def recover(_path: Path, pages: list[int], **_options: object) -> None:
+        pending.extend(pages)
+
+    monkeypatch.setattr(pipeline, "_recover_local_pages", recover)
+    doc = parse(path, image_analysis=False)
+    assert [p.status for p in doc.pages] == ["blank", "needs_ocr"]
+    assert [p.processing["route"] for p in doc.pages] == ["blank", "scan"]
+    assert pending == [2]
+
+
+def test_clipped_trim_artwork_does_not_count_as_a_scanned_page() -> None:
+    with pymupdf.open() as doc:
+        bleed = doc.new_page(width=200, height=200)
+        bleed.draw_rect((-20, 0, 3, 200), color=None, fill=(0.4, 0.4, 0.4))
+        assert scan.blank_background(bleed, bleed.get_bboxlog())
+        mark = doc.new_page(width=200, height=200)
+        mark.draw_rect((1, 20, 3, 30), color=None, fill=(0.4, 0.4, 0.4))
+        assert not scan.blank_background(mark, mark.get_bboxlog())
 
 
 def test_changed_number_keeps_region_unresolved_and_preserves_native(
@@ -149,10 +181,26 @@ def test_lazy_layout_model_is_only_loaded_for_selected_complex_pages(
             return []
 
     monkeypatch.setattr(engine, "Layout", Layout)
-    parse(path, page_range="1-2")
+    parse(path, tier="flash", page_range="1-2")
     assert calls == []
-    parse(path)
+    assert parse(path, tier="flash").tier == "flash"
     assert calls == ["load", 3]
+    calls.clear()
+    parse(path, tier="flash", layout_pages="all")
+    assert calls == ["load", 2, 3]
+    calls.clear()
+    parse(path, page_range="1-2", layout_pages="auto")
+    assert calls == []
+    parse(path, layout_pages="auto")
+    assert calls == ["load", 3]
+    calls.clear()
+    result = parse(path)
+    assert result.tier == "auto"
+    assert calls == ["load", 3]
+    assert [p.processing["tier"] for p in result.pages] == ["flash", "flash", "basic"]
+    calls.clear()
+    assert parse(path, tier="basic").tier == "basic"
+    assert calls == ["load", 2, 3]
     calls.clear()
     parse(path, layout_pages="all")
     assert calls == ["load", 2, 3]

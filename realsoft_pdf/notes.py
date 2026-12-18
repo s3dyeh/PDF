@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 from .book import normalize_for_search
+from .resources import VOCABULARY
 
 if TYPE_CHECKING:
     from pymupdf import Matrix, Rect
@@ -15,13 +16,10 @@ _MAX_NOTE_GAP = 18.0
 _EDGE_TOLERANCE = 2.0
 _MIN_HORIZONTAL_OVERLAP = 0.75
 _NOTE_PREFIX = re.compile(
-    r"^(?:(?:\((?:\d{1,3}|\*{1,3})\)|\*{1,3})\s*)?"
-    r"(?:notes?|footnotes?|ملاحظ[ةه]|ملاحظات|مالحظ[ةه]|مالحظات|(?:ال)?مصدر|المصادر)\s*:"
+    VOCABULARY["note_pattern"]
 )
 _REPORTING_CAVEAT = re.compile(
-    r"\bno\s+reading\s+was\s+recorded\b|"
-    r"\bdata\b[^.\n]{0,90}\b(?:not\s+available|unavailable)|"
-    r"لم\s+يتم\s+تسجيل\s+قراءة|البيانات\s+غير\s+مت(?:وفر|اح)[ةه]|تم تحديث البيانات للاعوام السابقة",
+    VOCABULARY["missing_reading_pattern"],
     re.I,
 )
 

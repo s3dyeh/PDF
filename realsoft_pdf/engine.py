@@ -10,23 +10,139 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
+from time import perf_counter
 from typing import Any, BinaryIO, Callable, Iterable, Iterator, Literal, Mapping
 
 import pymupdf
 
+from . import defaults, routing, usage
 from .arabic_copy import _repair
 from .book import mark_running_text, native_styles, search_key
 from .charts import detect_plots, plot_regions
+from .currencies import MENTION
 from .documents import FORMATS, read_document
-from .extract import _display_box, _ordered, extract_pdf
-from .layout import Layout, Region, aligned_cells, match_region
+from .extract import _comparison_context, _display_box, _ordered, extract_pdf
+from .layout import TILE_COUNT, Layout, Region, aligned_cells, match_region
 from .pdf import Block, Formula, Image, Page, ParseResult, Table, _compose_figures, _crop, _figure, page_images
-from .pipeline import extract_pdf_document
-from .runtime import load_pdf_runtime, use_pdf_runtime
+from .pipeline import extract_with_recovery
+from .positioned_visual import PositionedVisual
+from .qr import add_qr_codes
+from .resources import VOCABULARY, YEAR_PATTERN, catalog, message
+from .ruled_tables import recover_printed_page
+from .runtime import LAYOUT_FILES, load_pdf_runtime, use_pdf_runtime
 from .scan import upright
 from .sideways import read_sideways
-from .vision import VisionReader, _cells
+from .statistical_checks import year
+from .table_completeness import validate_page
+from .terra import TerraReader
+from .vision import RegionReader, _cells, _latex
 from .visual import reconcile_pie_frames, verify_panels
+
+_MIN_REGION_COVERAGE = 0.65
+_CONTAINED_AREA_RATIO = 0.8
+_MIN_TABLE_SCORE = 0.7
+_MIN_TABLE_OVERLAP = 0.5
+_CHAPTER_TEXT_LIMIT = 400
+_CHAPTER_DIGIT_LIMIT = 12
+_MIN_REPLACEMENT_TABLE_SCORE = 0.8
+_HEADER_HEIGHT_RATIO = 0.15
+_MAX_SIMPLE_BLOCKS = 120
+_MAX_SIMPLE_OVERLAP = 0.3
+_NARROW_BLOCK_RATIO = 0.24
+_MAX_SIMPLE_DRAWINGS = 10
+_MAX_PARAGRAPH_GAP = 18
+_MAX_LINE_OVERLAP = 8
+_MAX_LINE_GAP = 5
+_RIGHT_EDGE_TOLERANCE = 24
+_LEFT_EDGE_TOLERANCE = 4
+_TABLE_HEADER_FRACTION = 0.25
+_TABLE_UNIT_LINE_LIMIT = 150
+_PLOT_ROW_TOLERANCE = 0.20
+
+
+def _add_statistic_cards(native: pymupdf.Page, page: Page, visual: PositionedVisual) -> None:
+    labels = catalog("ar")
+    headers = [labels["evidence.indicator_bilingual"], labels["evidence.value_bilingual"], labels["evidence.year_bilingual"]]
+    cards = visual.cards()
+    contexts: dict[tuple[int, ...], list[str]] = {}
+    for index, (box, facts) in enumerate(cards, 1):
+        years = tuple(sorted({int(f["period"]) for f in facts if f["period"].isdecimal()}))
+        if years not in contexts:
+            contexts[years] = _comparison_context(native, set(years), box.y0)
+        context = contexts[years]
+        if context:
+            facts = [{**fact, "context": context} for fact in facts]
+        else:
+            context = facts[0].get("context", [])
+        rows = [headers]
+        for fact in facts:
+            label = fact["label"]
+            if (marker := fact.get("note_marker")) and not label.endswith(marker):
+                label = f"{label} {marker}"
+            value = fact["printed"]
+            if fact.get("kind") == "reported_change":
+                label += " · " + labels["evidence.change_bilingual"]
+                value = fact["value"] + "%"
+            elif (unit := fact.get("unit")) and not value.endswith(unit):
+                value = f"{value} {unit}"
+            rows.append([label, value, fact["period"]])
+        figure = _figure(native, box, index)
+        page.blocks.append(replace(
+            figure,
+            role="infographic",
+            locator=f"page:{figure.page_number}:infographic:{index}",
+            filename=f"page-{figure.page_number:04d}-infographic-{index:03d}.png",
+            text="\n".join(context),
+            visual_rows=rows,
+            visual_facts=facts,
+        ))
+
+
+def _enrich_visual_regions(
+    pdf: pymupdf.Document, pages: list[Page], *, native_text: bool, vision: RegionReader | None
+) -> None:
+    """Add visual evidence after text and table recovery has finished."""
+    for page in pages:
+        if page.status == "blank":
+            continue
+        native = pdf[page.page_idx]
+        visual = PositionedVisual(native) if native_text else None
+        for i, chart in enumerate(page.blocks):
+            if not isinstance(chart, Image) or chart.role != "chart" or not chart.bbox:
+                continue
+            if chart.visual_rows or chart.chart_data.get("series"):
+                continue
+            if visual is not None:
+                rows, printed = visual.chart(pymupdf.Rect(chart.bbox), chart.text)
+                if rows:
+                    page.blocks[i] = replace(chart, visual_rows=rows, chart_data=printed)
+                    continue
+            if vision is not None:
+                rows = _cells(usage.recognize(vision, chart.data, "chart", page.page_idx + 1))
+                if rows:
+                    page.blocks[i] = replace(chart, visual_rows=rows)
+        if visual is not None:
+            _add_statistic_cards(native, page, visual)
+        if page.status == "needs_ocr" and _needs_source_snapshot(native, page):
+            source = _figure(native, native.rect, 1)
+            page.blocks.append(replace(
+                source, role="source_page", locator=f"page:{source.page_number}:source-page",
+                filename=f"page-{source.page_number:04d}-source.png",
+            ))
+
+
+def _needs_source_snapshot(native: pymupdf.Page, page: Page) -> bool:
+    """Keep one composite when the saved images do not represent all visible ink."""
+    images = [pymupdf.Rect(image.bbox) for image in page.images if image.data and image.bbox]
+    if len(images) != 1:
+        return True
+    for kind, bbox in native.get_bboxlog():
+        if kind == "ignore-text":
+            continue
+        box = pymupdf.Rect(bbox) * native.rotation_matrix & native.rect
+        if not box.is_empty and (kind != "fill-image" or not images[0].contains(box)):
+            return True
+    return False
 
 
 def analyze_pages(path: Path, modes: Mapping[int, str], models: Path) -> list[dict[str, Any]]:
@@ -41,13 +157,16 @@ def analyze_pages(path: Path, modes: Mapping[int, str], models: Path) -> list[di
                     from .ocr import ArabicOCR
 
                     reader = ArabicOCR(models)
-                sideways = read_sideways(page, reader)
-                if sideways is None:
-                    with upright(page) as original:
-                        for item in reader.lines(original):
-                            items.append({**item, "page_idx": number - 1, "unrotated": True})
-                else:
-                    items.extend({"page_idx": number - 1, "sideways_unit": unit} for unit in sideways)
+                calls = {}
+                with usage.measuring(calls):
+                    sideways = read_sideways(page, reader)
+                    if sideways is None:
+                        with upright(page) as original:
+                            for item in reader.lines(original):
+                                items.append({**item, "page_idx": number - 1, "unrotated": True})
+                    else:
+                        items.extend({"page_idx": number - 1, "sideways_unit": unit} for unit in sideways)
+                items.append({"page_idx": number - 1, "type": "ocr_usage", "calls": calls})
             else:
                 flags = pymupdf.TEXTFLAGS_BLOCKS & ~pymupdf.TEXT_USE_CID_FOR_UNKNOWN_UNICODE
                 for block in page.get_text("blocks", flags=flags, sort=True):
@@ -57,7 +176,7 @@ def analyze_pages(path: Path, modes: Mapping[int, str], models: Path) -> list[di
                     if rect.is_empty:
                         continue
                     scale = [page.rect.width, page.rect.height] * 2
-                    bbox = [round(1000 * x / y) for x, y in zip(rect, scale, strict=True)]
+                    bbox = [round(defaults.COORDINATE_SCALE * x / y) for x, y in zip(rect, scale, strict=True)]
                     items.append({"type": "text", "page_idx": number - 1, "bbox": bbox, "text": block[4].strip()})
     return items
 
@@ -69,13 +188,13 @@ def _figure_labels(blocks: list[Block], pictures: list[Image], regions: list[Reg
         match = match_region(box, regions, "image")
         if match is None or regions[match].label not in {"image", "chart"}:
             continue
-        if (box & regions[match].box).get_area() < box.get_area() * 0.65:
+        if (box & regions[match].box).get_area() < box.get_area() * _MIN_REGION_COVERAGE:
             continue
         labels = []
         outside = []
         for block in blocks:
             rect = pymupdf.Rect(block.bbox) if block.bbox else pymupdf.Rect()
-            if block.kind == "text" and (box & rect).get_area() > 0.8 * rect.get_area():
+            if block.kind == "text" and (box & rect).get_area() > _CONTAINED_AREA_RATIO * rect.get_area():
                 labels.append(block.text)
             else:
                 outside.append(block)
@@ -89,7 +208,7 @@ def _recover_grids(page: pymupdf.Page, blocks: list[Block], regions: list[Region
     number = page.number + 1
     count = sum(isinstance(b, Table) for b in blocks)
     for region in regions:
-        if region.label != "table" or region.score < 0.7:
+        if region.label != "table" or region.score < _MIN_TABLE_SCORE:
             continue
         members = {}
         for i, block in enumerate(blocks):
@@ -99,7 +218,7 @@ def _recover_grids(page: pymupdf.Page, blocks: list[Block], regions: list[Region
             common = (rect & region.box).get_area()
             if isinstance(block, Table) and common > 0:
                 break
-            if common > 0.8 * rect.get_area():
+            if common > _CONTAINED_AREA_RATIO * rect.get_area():
                 members[i] = (rect, block.text)
         else:
             cells = aligned_cells(list(members.values()))
@@ -126,7 +245,7 @@ def _recover_grids(page: pymupdf.Page, blocks: list[Block], regions: list[Region
 def _prose_or_index(text: str) -> bool:
     """Keep chapter headings and statistical base years out of display math."""
     key = search_key(text)
-    if re.fullmatch(r"\(?\s*(?:19|20)\d{2}\s*=\s*100\s*\)?", key):
+    if re.fullmatch(r"\(?\s*" + YEAR_PATTERN + r"\s*=\s*100\s*\)?", key):
         return True
     if re.search(r"[=≈≠≤≥∫√∑∏∞×÷+^]", key):
         return False
@@ -134,7 +253,7 @@ def _prose_or_index(text: str) -> bool:
 
 
 def _math_blocks(
-    page: pymupdf.Page, blocks: list[Block], regions: list[Region], images: bool, vision: VisionReader | None
+    page: pymupdf.Page, blocks: list[Block], regions: list[Region], images: bool, vision: RegionReader | None
 ) -> list[Block]:
     n = page.number + 1
     formulas = []
@@ -143,7 +262,7 @@ def _math_blocks(
             continue
         box = region.box
         if any(
-            b.bbox and b.kind == "table" and (box & pymupdf.Rect(b.bbox)).get_area() > box.get_area() * 0.5
+            b.bbox and b.kind == "table" and (box & pymupdf.Rect(b.bbox)).get_area() > box.get_area() * _MIN_TABLE_OVERLAP
             for b in blocks
         ):
             continue
@@ -152,7 +271,7 @@ def _math_blocks(
             for b in blocks
             if b.kind == "text"
             and b.bbox
-            and (pymupdf.Rect(b.bbox) & box).get_area() > 0.8 * pymupdf.Rect(b.bbox).get_area()
+            and (pymupdf.Rect(b.bbox) & box).get_area() > _CONTAINED_AREA_RATIO * pymupdf.Rect(b.bbox).get_area()
         ]
         if region.label == "inline_formula" and not members:
             continue
@@ -160,7 +279,7 @@ def _math_blocks(
         if _prose_or_index(candidate):
             continue
         data = _crop(page, box).tobytes("png") if images or vision else b""
-        latex = vision.recognize(data, "formula") if vision else ""
+        latex = _latex(usage.recognize(vision, data, "formula", page.number + 1)) if vision else ""
         if not latex and members:
             latex = " ".join(b.text for b in members)
         if not latex and not data:
@@ -192,13 +311,71 @@ def _math_blocks(
     return blocks
 
 
+def _unmatched_table_boxes(blocks: list[Block], regions: list[Region]) -> Iterator[pymupdf.Rect]:
+    for region in regions:
+        if region.label != "table" or region.score < _MIN_REPLACEMENT_TABLE_SCORE:
+            continue
+        box = region.box
+        if not any(isinstance(b, Table) and b.bbox and (box & pymupdf.Rect(b.bbox)).get_area() > 0 for b in blocks):
+            yield box
+
+
+def _add_unread_table_previews(native: pymupdf.Page, page: Page, regions: list[Region]) -> None:
+    """Add review-only crops after native block ordering and table reconstruction."""
+    number = page.page_idx + 1
+    table_number = len(page.tables)
+    for box in _unmatched_table_boxes(page.blocks, regions):
+        table_number += 1
+        page.blocks.append(Table(
+            number, f"page:{number}:unread-table:{table_number}", tuple(box), "", [], 1, [],
+            f"page-{number:04d}-table-{table_number:03d}.csv", _crop(native, box).tobytes("png"),
+            requires_review=True,
+        ))
+
+
+def _restore_positioned_table_context(blocks: list[Block], units: list[dict], height: float) -> list[Block]:
+    """Keep printed captions and detached unit strips ahead of their reconstructed grid."""
+    geometry = {u["locator"]: u["locatorJson"] for u in units if "positionedHeader" in u["locatorJson"]}
+    if not geometry:
+        return blocks
+    blocks = blocks.copy()
+    for table in [b for b in blocks if isinstance(b, Table) and b.locator in geometry]:
+        meta = geometry[table.locator]
+        header, body = pymupdf.Rect(meta["positionedHeader"]), pymupdf.Rect(meta["positionedBody"])
+        years = {year(v) for row in table.cells[:table.header_row_count] for v in row if year(v)}
+        context = []
+        for b in blocks.copy():
+            if b.kind != "text" or not b.bbox or not b.text.strip():
+                continue
+            box = pymupdf.Rect(b.bbox)
+            if not header.x0 <= (box.x0 + box.x1) / 2 <= header.x1:
+                continue
+            if (b.role in {"", "text"} and year(b.text) in years and year(b.text) is not None
+                    and (box & header).get_area() > 0.5 * box.get_area()):
+                blocks.remove(b)
+                continue
+            is_caption = (b.role == "caption" and header.y0 - 0.15 * height <= box.y0 < header.y0
+                          and box.y1 <= header.y0 + 0.015 * height)
+            is_unit = (body.y0 - header.y1 > 2 and header.y1 - 2 <= box.y0 < body.y0 and len(b.text) <= 250
+                       and b.role not in {"header", "footer", "page_number"})
+            if is_caption or is_unit:
+                # A nearby later panel can also have a caption. Respect the nearest following grid.
+                if is_caption and any(isinstance(t, Table) and t is not table and t.bbox and box.y0 < t.bbox[1] < header.y0 for t in blocks):
+                    continue
+                blocks.remove(b)
+                context.append(replace(b, role="unit") if is_unit else b)
+        at = blocks.index(table)
+        blocks[at:at] = sorted(context, key=lambda b: b.bbox[1])
+    return blocks
+
+
 def _page_result(
     page: pymupdf.Page,
     units: list[dict],
     status: str,
     images: bool,
     regions: list[Region],
-    vision: VisionReader | None = None,
+    vision: RegionReader | None = None,
     formula_enable: bool = True,
 ) -> Page:
     number = page.number + 1
@@ -237,6 +414,7 @@ def _page_result(
                     f"page-{number:04d}-table-{table_number:03d}.csv",
                     preview,
                     cell_spans=metadata.get("cellSpans", []),
+                    original_text=unit.get("originalText"),
                 )
             )
         else:
@@ -260,27 +438,21 @@ def _page_result(
     chapter = False
     if any(r.label == "chart" for r in regions) and not any(isinstance(b, Table) for b in blocks):
         key = search_key(" ".join(b.text for b in blocks))
-        chapter = bool(len(key) < 400 and len(re.findall(r"\d", key)) < 12 and re.search(r"\b(?:chapter|الفصل)\b", key))
+        chapter = bool(len(key) < _CHAPTER_TEXT_LIMIT and len(re.findall(r"\d", key)) < _CHAPTER_DIGIT_LIMIT and re.search(VOCABULARY["chapter_pattern"], key))
         if chapter:
             regions = [r for r in regions if r.label not in {"chart", "image", "display_formula", "inline_formula"}]
             blocks = [
-                replace(b, role="paragraph_title") if re.search(r"\b(?:chapter|الفصل)\b", search_key(b.text)) else b
+                replace(b, role="paragraph_title") if re.search(VOCABULARY["chapter_pattern"], search_key(b.text)) else b
                 for b in blocks
             ]
     if regions and not turned:
         blocks = _recover_grids(page, blocks, regions, images)
-        if vision:
-            for region in regions:
-                if region.label != "table" or region.score < 0.8:
-                    continue
-                box = region.box
-                if any(isinstance(b, Table) and b.bbox and (box & pymupdf.Rect(b.bbox)).get_area() > 0 for b in blocks):
-                    continue
+        if vision is not None:
+            for box in _unmatched_table_boxes(blocks, regions):
                 crop = _crop(page, box).tobytes("png")
-                rows = _cells(vision.recognize(crop, "table"))
+                rows = _cells(usage.recognize(vision, crop, "table", number))
                 if len(rows) < 2 or len(rows[0]) < 2:
                     continue
-                # Keep OCR candidates separate. No native source text is replaced.
                 table_number = sum(isinstance(b, Table) for b in blocks) + 1
                 blocks.append(
                     Table(
@@ -329,7 +501,7 @@ def _page_result(
             ):
                 continue
             if label == "number" and any(c.isalpha() for c in block.text):
-                label = "header" if regions[match].box.y0 < page.rect.height * 0.15 else "text"
+                label = "header" if regions[match].box.y0 < page.rect.height * _HEADER_HEIGHT_RATIO else "text"
             if label in {"chart", "seal"} and isinstance(block, Image):
                 blocks[i] = replace(block, role=label)
             elif label == "figure_title" and block.kind == "text":
@@ -352,7 +524,7 @@ def _page_result(
                 page.rect.width,
                 keep_model_order=True,
             )
-    blocks = _reading_flow(blocks)
+    blocks = _reading_flow(_restore_positioned_table_context(blocks, units, page.rect.height))
     text = "\n\n".join(b.text for b in blocks if b.text)
     context = next((u["locatorJson"] for u in units if "documentOutline" in u["locatorJson"]), {})
     return Page(
@@ -381,7 +553,7 @@ def _ranges(spec: str, total: int) -> list[tuple[int, int]]:
         start = physical(first)
         end = physical(last) if sep else start
         if not 1 <= start <= end <= total:
-            raise ValueError("Page range outside the document")
+            raise ValueError(message("error.page_range_outside_the_document"))
         ranges.append((start, end))
     merged: list[tuple[int, int]] = []
     for start, end in sorted(ranges):
@@ -397,6 +569,11 @@ _session: ContextVar[dict | None] = ContextVar("realsoft_session", default=None)
 Source = str | Path | bytes | BinaryIO
 
 
+def validate_tier(tier: str) -> None:
+    if tier not in defaults.PARSING_TIERS:
+        raise ValueError(message("error.invalid_tier", tiers=", ".join(defaults.PARSING_TIERS)))
+
+
 def parse(
     path: Source,
     *,
@@ -406,24 +583,27 @@ def parse(
     page_range: str = "",
     layout_pages: str = "",
     ocr_mode: Literal["auto", "txt", "ocr"] = "auto",
-    tier: Literal["flash", "basic", "standard", "advanced"] = "flash",
+    tier: defaults.ParsingTier = defaults.DEFAULT_TIER,
     image_analysis: bool = True,
     formula_enable: bool = True,
-    vision: VisionReader | None = None,
-    batch_size: int = 20,
+    vision: RegionReader | None = None,
+    batch_size: int = defaults.PARSER_BATCH_SIZE,
     config: Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     on_vision_progress: Callable[[int, int], None] | None = None,
 ) -> ParseResult:
     """Return page text in reading order. Report completed and selected page counts."""
-    if tier not in {"flash", "basic", "standard", "advanced"} or ocr_mode not in {"auto", "txt", "ocr"}:
-        raise ValueError("Use flash, basic, standard or advanced parsing with auto, txt or ocr mode")
+    validate_tier(tier)
+    started = perf_counter()
+    requested = tier
+    if ocr_mode not in {"auto", "txt", "ocr"}:
+        raise ValueError(message("error.invalid_ocr_mode"))
     if batch_size < 1:
-        raise ValueError("batch_size must be positive")
+        raise ValueError(message("error.batch_size_must_be_positive"))
     with TemporaryDirectory(prefix="realsoft-pages-") as scratch:
         suffix = file_suffix.lower().lstrip(".")
         if suffix and not re.fullmatch("[a-z0-9]{1,12}", suffix):
-            raise ValueError("Invalid file suffix")
+            raise ValueError(message("error.invalid_file_suffix"))
         if isinstance(path, (str, Path)):
             source = Path(path)
         else:
@@ -433,7 +613,7 @@ def parse(
                 if data.startswith(b"%PDF-"):
                     suffix = "pdf"
                 elif data.startswith(b"PK"):
-                    raise ValueError("Specify file_suffix for archives")
+                    raise ValueError(message("error.specify_file_suffix_for_archives"))
                 else:
                     from io import BytesIO
 
@@ -442,7 +622,7 @@ def parse(
                     with Raster.open(BytesIO(data)) as image:
                         suffix = image.format.lower()
             if not re.fullmatch("[a-z0-9]{1,12}", suffix):
-                raise ValueError("Invalid file suffix")
+                raise ValueError(message("error.invalid_file_suffix"))
             source = Path(scratch) / ("input." + suffix)
             source.write_bytes(data)
         suffix = suffix or source.suffix.lower().lstrip(".")
@@ -453,8 +633,10 @@ def parse(
             selected = [p for a, z in _ranges(page_range, len(pages)) for p in pages[a - 1 : z]]
             if on_progress:
                 on_progress(len(selected), len(selected))
-            return ParseResult(selected, len(pages), tier, "native", suffix, identity)
-        with _pdf_lock, use_pdf_runtime(config):
+            selected = [replace(p, processing=routing.start(p.processing, tier)) for p in selected]
+            result = ParseResult(selected, len(pages), tier, "native", suffix, identity)
+            return replace(result, usage=usage.report(result, requested, started, []))
+        with _pdf_lock, use_pdf_runtime(config), usage.visual_calls() as calls:
             from .access import prepare_pages
 
             source, origins = prepare_pages(source, Path(scratch), split_long_pages)
@@ -476,9 +658,10 @@ def parse(
                     on_vision_progress,
                     identity,
                 )
-            return replace(
+            result = replace(
                 result, file_suffix=suffix or "pdf", document_id=identity, page_sources=origins, source_title=source_title
             )
+            return replace(result, usage=usage.report(result, requested, started, calls))
 
 
 def _needs_layout(page: pymupdf.Page, status: str, units: list[dict]) -> bool:
@@ -499,14 +682,14 @@ def _needs_layout(page: pymupdf.Page, status: str, units: list[dict]) -> bool:
         if box.is_empty:
             return True
         boxes.append(box)
-    if len(boxes) > 120:
+    if len(boxes) > _MAX_SIMPLE_BLOCKS:
         return True
     for i, b in enumerate(boxes):
-        if any(min(b.y1, r.y1) - max(b.y0, r.y0) > 0.3 * min(b.height, r.height) for r in boxes[:i]):
+        if any(min(b.y1, r.y1) - max(b.y0, r.y0) > _MAX_SIMPLE_OVERLAP * min(b.height, r.height) for r in boxes[:i]):
             return True
-    if len(boxes) > 3 and sum(b.width < 0.24 * page.rect.width for b in boxes) > len(boxes) / 3:
+    if len(boxes) > 3 and sum(b.width < _NARROW_BLOCK_RATIO * page.rect.width for b in boxes) > len(boxes) / 3:
         return True
-    return len(page.get_cdrawings()) > 10
+    return len(page.get_cdrawings()) > _MAX_SIMPLE_DRAWINGS
 
 
 def _parse_pages(
@@ -517,7 +700,7 @@ def _parse_pages(
     ocr_mode: str,
     image_analysis: bool,
     formula_enable: bool,
-    vision: VisionReader | None,
+    vision: RegionReader | None,
     batch_size: int,
     layout_pages: str,
     preserve_styles: bool = False,
@@ -535,28 +718,48 @@ def _parse_pages(
     if image_analysis and not pdf.needs_pass and pdf.xref_get_key(-1, "Encrypt")[0] == "null":
         for first, last in ranges:
             _repair(pdf, first, last - first + 1, for_reader=False)
-    automatic_layout = layout_pages.strip().lower() == "auto" or (
-        not layout_pages.strip() and tier == "flash" and ocr_mode == "auto"
-    )
+    selection = layout_pages.strip().lower()
+    auto = tier == "auto"
+    automatic_layout = selection == "auto" or (not selection and (auto or tier == "flash" and ocr_mode == "auto"))
+    base_regions: dict[int, list[Region]] = {}
+    review_regions: dict[int, list[Region]] = {}
+    layout = None
     layout_ranges = _ranges("" if automatic_layout else layout_pages, total)
     runtime = load_pdf_runtime()
     assets = runtime.local_model_dir
     cache = _session.get()
     models = cache if cache is not None else {}
-    has_layout = bool(assets and all((Path(assets) / f).is_file() for f in ("layout.onnx", "layout.yml")))
-    if tier in {"basic", "standard", "advanced"} and not has_layout:
-        raise ValueError("This tier requires layout.onnx and layout.yml in local.modelDirectory")
-    if tier in {"standard", "advanced"} and vision is None:
-        if ("vision", runtime) not in models:
-            models["vision", runtime] = VisionReader(Path(assets) / "vision", device=runtime.vision_device)
-        vision = models["vision", runtime]
+    has_layout = bool(assets and all((Path(assets) / f).is_file() for f in LAYOUT_FILES))
+    # Flash can use an OCR-only installation. Explicit layout requests still
+    # require the model, and Basic validates the configured directory.
+    needs_vision = tier in {"standard", "advanced"}
+    layout_required = needs_vision or (tier == "basic" and bool(assets)) or (selection and not automatic_layout)
+    if layout_required and not has_layout:
+        raise ValueError(message("error.this_tier_requires_layout_onnx_and"))
+    terra_enabled = runtime.terra_enabled and image_analysis and tier != "flash"
+    review_only = (vision is None and terra_enabled) or isinstance(vision, TerraReader)
+    page_context = isinstance(vision, TerraReader) and vision.page_context
+
+    def get_reader() -> RegionReader:
+        if vision is not None:
+            return vision
+        if not terra_enabled:
+            raise ValueError(message("error.terra_disabled"))
+        return TerraReader()
+
+    if needs_vision and image_analysis and not review_only:
+        vision = get_reader()
+    fallback = (auto or tier == "basic") and ocr_mode == "auto" and image_analysis
+    reader_available = vision is not None or terra_enabled
+    deferred = fallback and reader_available
+    page_vision = None if auto or fallback or review_only else vision
     for start, end in ((i, min(i + batch_size - 1, b)) for a, b in ranges for i in range(a, b + 1, batch_size)):
         if ocr_mode == "ocr":
             from .recovery import extract_local
 
             result = extract_local(source, list(range(start, end + 1)), force_ocr=True)
         elif ocr_mode == "auto":
-            result = extract_pdf_document(source, start_page=start, max_pages=end - start + 1)
+            result = extract_with_recovery(source, start_page=start, max_pages=end - start + 1, retry_failed=page_context)
         else:
             result = extract_pdf(source, start_page=start, max_pages=end - start + 1, allow_ocr=False)
         if not result["ok"]:
@@ -568,37 +771,46 @@ def _parse_pages(
         for row in result["coverage"]["pages"]:
             number = row["page"]
             page = pdf[number - 1]
-            plan = processing.get(number, {"route": "forced_ocr" if ocr_mode == "ocr" else "native"})
-            use_layout = (
-                has_layout
-                and plan["route"] != "blank"
-                and any(a <= number <= b for a, b in layout_ranges)
-                and (not automatic_layout or _needs_layout(page, row["status"], by_page.get(number, [])))
-            )
+            plan = routing.start(processing.get(number, {"route": "forced_ocr" if ocr_mode == "ocr" else "native"}), tier)
+            blank = plan["route"] == "blank"
+            status = "blank" if blank else row["status"]
+            units = by_page.get(number, [])
+            selected = not blank and any(a <= number <= b for a, b in layout_ranges)
+            requested_layout = selected and (not automatic_layout or _needs_layout(page, status, units))
+            use_layout = has_layout and requested_layout
+            if auto:
+                reason = routing.basic_reason(plan, status, use_layout)
+                if reason:
+                    routing.advance(plan, reason)
+                if requested_layout and not has_layout:
+                    plan["layout_unavailable"] = True
             regions = []
             if use_layout and assets:
                 if ("layout", runtime) not in models:
                     models["layout", runtime] = Layout(Path(assets))
                 layout = models["layout", runtime]
                 regions = layout.detailed(page) if tier == "advanced" else layout.regions(page)
-            if image_analysis:
+                if auto and deferred:
+                    base_regions[number] = regions
+            plan["layout_calls"] = (1 + TILE_COUNT if tier == "advanced" else 1) if use_layout else 0
+            analyze_images = image_analysis and not blank
+            if analyze_images:
                 plots[number] = detect_plots(page)
                 regions = plot_regions(regions, plots[number])
-            pages.append(
-                _page_result(
-                    page, by_page.get(number, []), row["status"], image_analysis, regions, vision, formula_enable
-                )
-            )
+            review_tables = deferred and (auto or status == "needs_ocr") or review_only and needs_vision
+            if analyze_images and review_tables and not any(u["extractionMethod"].startswith("realsoft-sideways") for u in units):
+                review_regions[number] = regions
+            pages.append(_page_result(page, units, status, analyze_images, regions, page_vision, formula_enable))
             pages[-1] = replace(pages[-1], processing={**plan, "layout": use_layout})
             if preserve_styles:
                 pages[-1] = native_styles(page, pages[-1])
-            if image_analysis:
+            if analyze_images:
                 verify_panels(page, pages[-1], pages[-2] if len(pages) > 1 else None)
             if on_progress:
                 on_progress(len(pages), selected_count)
     for i, page in enumerate(pages):
         for j, chart in enumerate(page.blocks):
-            if not isinstance(chart, Image) or chart.role != "chart":
+            if not isinstance(chart, Image) or chart.role != "chart" or not chart.bbox:
                 continue
             tables = [
                 t
@@ -609,48 +821,52 @@ def _parse_pages(
             matches = [
                 plot
                 for plot in plots.get(page.page_idx + 1, [])
-                if (plot.box & pymupdf.Rect(chart.bbox)).get_area() > 0.8 * plot.box.get_area()
+                if (plot.box & pymupdf.Rect(chart.bbox)).get_area() > _CONTAINED_AREA_RATIO * plot.box.get_area()
             ]
             rows, sources, details = [], [], {}
             if len(matches) == 1:
                 plot = matches[0]
                 plot.reconcile(tables)
                 rows, sources, details = plot.exact, plot.sources, plot.metadata()
-            if not rows and vision and tier != "advanced" and not details.get("series"):
-                rows = _cells(vision.recognize(chart.data, "chart"))
             page.blocks[j] = replace(chart, visual_rows=rows, source_tables=sources, chart_data=details)
         reconcile_pie_frames(page)
-    result = ParseResult(mark_running_text(pages), total, tier, ocr_mode, document_id=document_id)
-    if tier == "advanced" and image_analysis and vision is not None:
-        # Defer retries until cross-page tables, chart sources and arithmetic
-        # have been checked. Avoid a second call for vision-only tables.
-        evidence = result.pre_ingest(extract_sentences=False, extract_table_facts=False, build_index=False)
-        locators = [
-            t["locator"] for t in [*evidence.tables, *evidence.figures]
-            if t.get("requires_review") and t["role"] in {"table", "chart"}
-            and ":vision-table:" not in t["locator"]
-        ]
-        if locators:
-            reviews = evidence.vision_candidates(vision, locators=locators, limit=len(locators),
-                                                 on_progress=on_vision_progress)
-            # Bind suggestions to the region, leaving navigation to the export.
-            for review in reviews:
-                review.pop("citation", None)
-            result = replace(result, vision_reviews=tuple(reviews))
-    return result
+    pages = mark_running_text(pages)
+    if (not needs_vision or review_only) and ocr_mode != "ocr":
+        # Figures may refer to a table on an adjacent page by its original locator.
+        cited = frozenset(ref for p in pages for image in p.images for ref in image.source_tables)
+        pages = [recover_printed_page(pdf[p.page_idx], p, image_analysis, cited=cited) for p in pages]
+    if image_analysis:
+        pages = [add_qr_codes(pdf[p.page_idx], p) for p in pages]
+        _enrich_visual_regions(pdf, pages, native_text=ocr_mode != "ocr", vision=page_vision if tier != "advanced" else None)
+        for page in pages:
+            number = page.page_idx + 1
+            if regions := review_regions.get(number):
+                _add_unread_table_previews(pdf[number - 1], page, regions)
+    # Check all extracted matrices before filtering for visual review.
+    references = frozenset(ref for p in pages for image in p.images for ref in image.source_tables)
+    pages = [validate_page(pdf[p.page_idx], p, image_analysis, cited=references) for p in pages]
+    result = ParseResult(pages, total, tier, ocr_mode, document_id=document_id)
+    if not image_analysis:
+        return result
+    return routing.review_pages(
+        result, pdf, layout, base_regions, get_reader, fallback=fallback, available=reader_available,
+        review_only=review_only, page_context=page_context,
+        on_progress=on_vision_progress,
+    )
 
 
 class DocumentParser:
-    """Reuse local layout and visual models across files until close()."""
+    """Reuse the local layout model across files until close()."""
 
     def __init__(self, **options: Any) -> None:
+        validate_tier(options.get("tier", defaults.DEFAULT_TIER))
         self._options = options
         self._models: dict | None = {}
 
     def parse(self, path: Source, **overrides: Any) -> ParseResult:
         with _pdf_lock:
             if self._models is None:
-                raise RuntimeError("Closed document parser")
+                raise RuntimeError(message("error.closed_document_parser"))
             token = _session.set(self._models)
             try:
                 return parse(path, **{**self._options, **overrides})
@@ -667,7 +883,7 @@ class DocumentParser:
 
     def __enter__(self) -> DocumentParser:
         if self._models is None:
-            raise RuntimeError("Closed document parser")
+            raise RuntimeError(message("error.closed_document_parser"))
         return self
 
     def __exit__(self, *args: Any) -> None:
@@ -708,7 +924,7 @@ def _reading_flow(blocks: list[Block]) -> list[Block]:
                 and result[-1].kind == "text"
                 and result[-1].bbox
                 and block.bbox
-                and abs(result[-1].bbox[3] - block.bbox[1]) < 18
+                and abs(result[-1].bbox[3] - block.bbox[1]) < _MAX_PARAGRAPH_GAP
                 and re.search(r"\d+ *- *ي$", result[-1].text)
                 and re.match(r"^[ء-ي]{2,10}\n", block.text)
             ):
@@ -735,7 +951,7 @@ def _reading_flow(blocks: list[Block]) -> list[Block]:
                 and re.search(r"[\u0621-\u064a]", previous.text)
             ):
                 a, b = previous.bbox, block.bbox
-                if -8 <= b[1] - a[3] <= 5 and abs(b[2] - a[2]) <= 24 and b[0] >= a[0] - 4:
+                if -_MAX_LINE_OVERLAP <= b[1] - a[3] <= _MAX_LINE_GAP and abs(b[2] - a[2]) <= _RIGHT_EDGE_TOLERANCE and b[0] >= a[0] - _LEFT_EDGE_TOLERANCE:
                     result[-1] = replace(
                         previous,
                         text=previous.text + " " + block.text,
@@ -773,16 +989,16 @@ def _reading_flow(blocks: list[Block]) -> list[Block]:
             and line.kind == "text"
             and line.bbox
             and table.bbox
-            and table.bbox[1] <= line.bbox[1] < table.bbox[1] + 0.25 * (table.bbox[3] - table.bbox[1])
-            and len(line.text) < 150
-            and re.search(r"\b(?:Mn\.|R\.\s*O\b|ر\.\s*ع\b|الوزن\b|الوحدة\b|Units?\b)", line.text, re.I)
+            and table.bbox[1] <= line.bbox[1] < table.bbox[1] + _TABLE_HEADER_FRACTION * (table.bbox[3] - table.bbox[1])
+            and len(line.text) < _TABLE_UNIT_LINE_LIMIT
+            and (re.search(VOCABULARY["currency_pattern"], line.text, re.I) or MENTION.search(line.text))
         ):
             result[i], result[i + 1] = replace(line, role="unit"), table
     charts = [(i, b) for i, b in enumerate(result) if b.role == "chart" and b.bbox]
     if len(charts) > 1 and any(re.search(r"[\u0621-\u064a]", b.text) for _, b in charts):
         rows = []
         for _, item in sorted(charts, key=lambda pair: pair[1].bbox[1]):
-            if not rows or item.bbox[1] - rows[-1][0].bbox[1] > 0.20 * (item.bbox[3] - item.bbox[1]):
+            if not rows or item.bbox[1] - rows[-1][0].bbox[1] > _PLOT_ROW_TOLERANCE * (item.bbox[3] - item.bbox[1]):
                 rows.append([])
             rows[-1].append(item)
         ordered = [item for row in rows for item in sorted(row, key=lambda b: -b.bbox[0])]

@@ -6,16 +6,16 @@ import hashlib
 import sqlite3
 import time
 from contextlib import closing
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Iterator
 
-from . import __version__
+from . import __version__, defaults
 from .book import normalize_for_search
-from .documents import FORMATS
-from .engine import parse
+from .engine import parse, validate_tier
+from .formats import INPUTS, RAG_FORMATS
 from .pdf import ParseResult
-
-INPUTS = FORMATS | set("pdf png jpg jpeg webp gif bmp tiff tif jp2".split())
+from .resources import message
 
 
 class Library:
@@ -44,13 +44,14 @@ class Library:
                     db.execute("INSERT OR REPLACE INTO index_metadata VALUES ('search_key','2')")
 
     def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path, timeout=defaults.DB_TIMEOUT_SECONDS)
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
     def index(
-        self, path: str | Path, *, tier: str = "flash", config: Path | None = None, force: bool = False
+        self, path: str | Path, *, tier: defaults.ParsingTier = defaults.DEFAULT_TIER, config: Path | None = None, force: bool = False
     ) -> dict[str, Any]:
+        validate_tier(tier)
         src = Path(path)
         with src.open("rb") as stream:
             identity = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -70,7 +71,7 @@ class Library:
                 return {"ref": ref, "cached": True}
         d = parse(src, tier=tier, config=config)
         if d.document_id != identity:
-            raise ValueError("Document changed while being indexed")
+            raise ValueError(message("error.document_changed_while_being_indexed"))
         payload = d.render("zip")
         with closing(self._connect()) as db, db:
             db.execute("DELETE FROM documents WHERE ref=?", (ref,))
@@ -92,7 +93,7 @@ class Library:
         with closing(self._connect()) as db:
             row = db.execute("SELECT bundle FROM documents WHERE ref=?", (locator.partition("/page:")[0],)).fetchone()
             if not row:
-                raise ValueError("Document is not indexed")
+                raise ValueError(message("error.document_is_not_indexed"))
             return ParseResult.from_zip(row[0])
 
     def documents(self) -> list[dict]:
@@ -100,10 +101,10 @@ class Library:
             db.row_factory = sqlite3.Row
             return [dict(row) for row in db.execute("SELECT ref,name,version,pages FROM documents ORDER BY name,ref")]
 
-    def search(self, query: str, *, limit: int = 30, offset: int = 0) -> list[dict]:
+    def search(self, query: str, *, limit: int = defaults.SEARCH_RESULTS, offset: int = 0) -> list[dict]:
         key = normalize_for_search(query)
         if not key or limit < 1 or offset < 0:
-            raise ValueError("Invalid search or continuation")
+            raise ValueError(message("error.invalid_search_or_continuation"))
         with closing(self._connect()) as db:
             rows = db.execute(
                 """SELECT ref,name,page,ordinal,kind,body FROM blocks JOIN documents USING(ref)
@@ -122,7 +123,7 @@ class Library:
 
     def scan(self, directory: Path, *, interval: float = 0, **options: Any) -> Iterator[dict]:
         if interval < 0:
-            raise ValueError("Invalid watch interval")
+            raise ValueError(message("error.invalid_watch_interval"))
         seen: dict[Path, tuple[int, int]] = {}
         while True:
             for path in sorted(directory.iterdir()):
@@ -146,16 +147,22 @@ class Library:
 class Client:
     """Client for an explicitly configured document service. No automatic redirects."""
 
-    def __init__(self, endpoint: str = "http://127.0.0.1:8765", *, timeout: float = 300, token: str = "") -> None:
+    def __init__(
+        self,
+        endpoint: str = defaults.LOCAL_ENDPOINT,
+        *,
+        timeout: float = defaults.CLIENT_TIMEOUT_SECONDS,
+        token: str = "",
+    ) -> None:
         from urllib.parse import urlsplit
 
         parsed = urlsplit(endpoint)
         if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or timeout <= 0:
-            raise ValueError("Invalid service endpoint")
+            raise ValueError(message("error.invalid_service_endpoint"))
         if parsed.scheme != "https" and not (
             parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
         ):
-            raise ValueError("Use HTTPS for non-local endpoints")
+            raise ValueError(message("error.use_https_for_non_local_endpoints"))
         self._endpoint = parsed
         self._token = token
         self.timeout = timeout
@@ -175,9 +182,10 @@ class Client:
         try:
             connection.request(method, url.path.rstrip("/") + path + ("?" + query if query else ""), body, headers)
             response = connection.getresponse()
-            if not 200 <= response.status < 300:
+            if not HTTPStatus.OK <= response.status < HTTPStatus.MULTIPLE_CHOICES:
                 raise RuntimeError(
-                    f"Document service returned HTTP {response.status} " + response.read(1024).decode(errors="replace")
+                    message("error.document_service_returned_http_status", status=response.status)
+                    + response.read(defaults.ERROR_BODY_BYTES).decode(errors="replace")
                 )
             return response.read()
         finally:
@@ -188,7 +196,7 @@ class Client:
         import re
 
         if not re.fullmatch("[A-Za-z0-9_-]+", key):
-            raise ValueError("Invalid task identifier")
+            raise ValueError(message("error.invalid_task_identifier"))
         return "/tasks/" + key
 
     def submit(
@@ -197,12 +205,13 @@ class Client:
         *,
         suffix: str = "",
         pages: str = "",
-        tier: str = "flash",
+        tier: defaults.ParsingTier = defaults.DEFAULT_TIER,
         ocr_mode: str = "auto",
         split: bool = False,
     ) -> str:
         import json
 
+        validate_tier(tier)
         if not isinstance(source, bytes):
             path = Path(source)
             suffix = suffix or path.suffix
@@ -225,9 +234,11 @@ class Client:
 
         return json.loads(self._request("GET", self._path(key)))
 
-    def wait(self, key: str, *, timeout: float = 300, interval: float = 0.5) -> dict:
+    def wait(
+        self, key: str, *, timeout: float = defaults.CLIENT_TIMEOUT_SECONDS, interval: float = defaults.POLL_SECONDS
+    ) -> dict:
         if interval <= 0 or timeout <= 0:
-            raise ValueError("Invalid wait interval or timeout")
+            raise ValueError(message("error.invalid_wait_interval_or_timeout"))
         deadline = time.monotonic() + timeout
         while True:
             state = self.status(key)
@@ -237,7 +248,7 @@ class Client:
                 raise RuntimeError(state["error"])
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Document task has not finished")
+                raise TimeoutError(message("error.document_task_has_not_finished"))
             time.sleep(min(interval, remaining))
 
     def read(self, key: str, **selection: Any) -> dict:
@@ -245,13 +256,20 @@ class Client:
 
         return json.loads(self._request("GET", self._path(key) + "/read", **selection))
 
-    def image(self, key: str, locator: str, *, dpi: int = 144) -> bytes:
+    def image(self, key: str, locator: str, *, dpi: int = defaults.CROP_DPI) -> bytes:
         return self._request("GET", self._path(key) + "/image", locator=locator, dpi=dpi)
 
-    def download(self, key: str, format: str = "zip", *, layout: str = "reflow",
-                 separator: str | None = None, detailed: bool = True) -> bytes:
+    def download(
+        self,
+        key: str,
+        format: str = "zip",
+        *,
+        layout: str = "reflow",
+        separator: str | None = None,
+        detailed: bool = True,
+    ) -> bytes:
         params = {"format": format, "layout": layout}
-        if format.lower().replace("-", "_") in {"rag_md", "rag_markdown", "rag_md_review"}:
+        if format.lower().replace("-", "_") in RAG_FORMATS:
             params["detailed"] = str(detailed).lower()
             if separator is not None:
                 params["separator"] = separator

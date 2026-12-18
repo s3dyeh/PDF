@@ -51,14 +51,18 @@ def check_points(source: Path, matched: dict, tables: list[dict]) -> list[dict]:
 def compare(source: Path, baseline: Path, previous: Path, out: Path) -> None:
     version = benchmark_version()
     full = ParseResult.from_zip((baseline / "book.zip").read_bytes())
-    prior = ParseResult.from_zip((previous / "flash/parsed.zip").read_bytes())
+    # A saved reference may predate the current set of selectable tiers.
+    reference = previous / TIERS[0]
+    if not reference.is_dir():
+        reference = previous / "flash"
+    prior = ParseResult.from_zip((reference / "parsed.zip").read_bytes())
     if full.document_id != SHA256 or prior.document_id != SHA256 or len(full.pages) != 386:
         raise ValueError("Wrong reference archive")
-    old = json.loads((previous / "flash/reviewed.json").read_text("utf8"))
+    old = json.loads((reference / "reviewed.json").read_text("utf8"))
     cohort = [f for f in old["figures"] if f["role"] == "chart" and f.get("requires_review")]
     if len(cohort) != 11 or {f["page"] for f in cohort} != set(PAGES):
         raise ValueError("Expected eleven previous review charts")
-    old_pages = json.loads((previous / "flash/run.json").read_text("utf8"))["targets"]
+    old_pages = json.loads((reference / "run.json").read_text("utf8"))["targets"]
     replacement = {p.page_idx: p for p in prior.pages if p.page_idx + 1 in old_pages}
     control = replace(full, pages=[replacement.get(p.page_idx, p) for p in full.pages])
     summary = {"sha256": SHA256, "target_pages": PAGES, "parsed_pages": CONTEXT, "benchmark": version, "tiers": {}}
@@ -129,7 +133,7 @@ def compare(source: Path, baseline: Path, previous: Path, out: Path) -> None:
         raise ValueError("Inconsistent configuration or fixtures")
     summary["differences"] = [
         key
-        for key, a in pairs["flash"].items()
+        for key, a in pairs[TIERS[0]].items()
         if any(
             a[k] != pairs["advanced"][key][k]
             for k in ("id", "visual_rows", "chart_data", "verification", "requires_review")

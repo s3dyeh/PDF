@@ -86,6 +86,7 @@ class PreIngestionDocument:
     semantic: Record = field(default_factory=dict)
     text_reviews: list[Record] = field(default_factory=list)
     text_merge: list[Record] = field(default_factory=list)
+    visual_reviews: list[Record] = field(default_factory=list)
 
     @property
     def usage(self) -> Record:
@@ -103,6 +104,7 @@ class PreIngestionDocument:
             "semantic": self.semantic,
             "quality_report": self.quality_report,
             **({"text_reviews": self.text_reviews} if self.text_reviews else {}),
+            **({"visual_reviews": self.visual_reviews} if self.visual_reviews else {}),
         }
 
     def retrieval_dict(self) -> Record:
@@ -259,6 +261,8 @@ class PreIngestionDocument:
         collections = {name: getattr(self, name) for name in _COLLECTIONS}
         if self.text_reviews:
             collections["text_reviews"] = self.text_reviews
+        if self.visual_reviews:
+            collections["visual_reviews"] = self.visual_reviews
         collections["retrieval_passages"] = self.retrieval_passages()
         collections.update({f"graph_{name}": rows for name, rows in self.knowledge_graph.items()})
         for name, records in collections.items():
@@ -1641,6 +1645,7 @@ def prepare(
     report["graph_relations"] = dict(Counter(edge["type"] for edge in out.knowledge_graph["edges"]))
     if doc.vision_reviews:
         out.text_reviews = [dict(r) for r in doc.vision_reviews if r.get("task") == "text"]
+        out.visual_reviews = [dict(r) for r in doc.vision_reviews if r.get("task") != "text"]
         if out.text_reviews:
             report["text_reviews"] = dict(Counter(r["status"] for r in out.text_reviews))
         reviews = {r["locator"]: r for r in doc.vision_reviews}

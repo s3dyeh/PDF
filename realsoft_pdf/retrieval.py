@@ -367,6 +367,9 @@ def retrieval_export(doc: PreIngestionDocument) -> Record:
                 offsets[o["measure_id"]].append(len(observations))
                 observations.append(o)
         analytics.update(observations=observations, measure_index=dict(offsets))
+    # Retain source grids and all model readings, including candidates that did not
+    # pass release checks. The RAG stores this appendix as evidence for review.
+    visual_audit = {"tables": doc.tables, "figures": doc.figures, "reviews": doc.visual_reviews}
     return {
         **_pick(data, "schema", "schema_version", "document"),
         "profile": "retrieval",
@@ -377,4 +380,5 @@ def retrieval_export(doc: PreIngestionDocument) -> Record:
         "analytics": analytics,
         "knowledge_graph": _graph(doc.knowledge_graph, fact_ids, tids),
         **({"text_review_audit": {"reviews": doc.text_reviews, "decisions": index.text_merge}} if doc.text_reviews else {}),
+        **({"visual_evidence_audit": visual_audit} if any(visual_audit.values()) else {}),
     }

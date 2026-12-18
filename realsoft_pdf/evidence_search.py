@@ -105,34 +105,39 @@ def _rank(hits: list[tuple[int, Record]]) -> list[Record]:
     return [hit for _, hit in sorted(hits, key=lambda pair: pair[0], reverse=True)]
 
 
-def _candidates(out: PreIngestionDocument, terms: set[str]) -> Iterator[tuple[Record, list[Record]]]:
-    """Use the original row as a cheap filter before inspecting its individual measures."""
+def _rows(out: PreIngestionDocument) -> Iterator[tuple[Record, list[Record]]]:
     rows = defaultdict(list)
     for f in out.table_facts:
         if "embedding_text" in f:
             rows[f["passage_id"]].append(f)
     for p in out.retrieval_passages():
         facts = rows.get(p["id"], [])
-        missing = terms - _tokens(p["normalized_text"])
-        if missing:
-            # The row already contains the literal labels. Only generated aliases
-            # and section titles can supply additional terms.
-            extra = set(p["section_path"])
-            extra.update(p.get("retrieval_context", []))
-            if "qr_code" in p:
-                extra.add(p["embedding_text"])
-            for f in facts:
-                for name in ("unit_ar", "unit_en", "data_status", "currency", "normalized_value", "embedding_text_en"):
-                    if name in f:
-                        extra.add(f[name])
-                if "data_status" in f:
-                    extra.add(_STATUS_AR[f["data_status"]])
-                    extra.add(VOCABULARY["status_prefix"])
-                if "year" in f:
-                    extra.add(str(f["year"]))
-            if not missing <= _tokens(normalize_for_search(" ".join(extra))):
-                continue
         yield p, facts
+
+
+def _row_terms(p: Record, facts: list[Record]) -> set[str]:
+    # The row already contains the literal labels. Only generated aliases
+    # and section titles can supply additional terms.
+    extra = set(p["section_path"])
+    extra.update(p.get("retrieval_context", []))
+    if "qr_code" in p:
+        extra.add(p["embedding_text"])
+    for f in facts:
+        for name in ("unit_ar", "unit_en", "data_status", "currency", "normalized_value", "embedding_text_en"):
+            if name in f:
+                extra.add(f[name])
+        if "data_status" in f:
+            extra.add(_STATUS_AR[f["data_status"]])
+            extra.add(VOCABULARY["status_prefix"])
+        if "year" in f:
+            extra.add(str(f["year"]))
+    return _tokens(p["normalized_text"]) | _tokens(normalize_for_search(" ".join(extra)))
+
+
+def _candidates(out: PreIngestionDocument, terms: set[str]) -> Iterator[tuple[Record, list[Record]]]:
+    for p, facts in _rows(out):
+        if terms <= _row_terms(p, facts):
+            yield p, facts
 
 
 def _matching_cells(p: Record, facts: list[Record], key: str, terms: set[str]) -> Iterator[tuple[int, Record]]:
@@ -163,15 +168,39 @@ def _matching_cells(p: Record, facts: list[Record], key: str, terms: set[str]) -
             yield score, f
 
 
-def search_facts(out: PreIngestionDocument, query: str) -> list[Record]:
-    """Match all content words against a single numeric fact and its nonnumeric context."""
+def _find_cells(candidates, query: str) -> list[Record]:
     key = normalize_for_search(query)
     terms = _query(key)
     if not terms:
         return []
     return _rank(
-        [match for p, facts in _candidates(out, terms) if facts for match in _matching_cells(p, facts, key, terms)]
+        [match for p, facts in candidates(terms) if facts for match in _matching_cells(p, facts, key, terms)]
     )
+
+
+def search_facts(out: PreIngestionDocument, query: str) -> list[Record]:
+    """Match all content words against a single numeric fact and its nonnumeric context."""
+    return _find_cells(lambda terms: _candidates(out, terms), query)
+
+
+class FactSearch:
+    """Reusable word postings for one read-only export. Verify each candidate cell as usual."""
+
+    def __init__(self, out: PreIngestionDocument):
+        self.rows = [(p, facts) for p, facts in _rows(out) if facts]
+        self.postings = defaultdict(set)
+        for i, (p, facts) in enumerate(self.rows):
+            for word in _row_terms(p, facts):
+                self.postings[word].add(i)
+
+    def _candidates(self, terms):
+        groups = sorted((self.postings.get(word, set()) for word in terms), key=len)
+        if groups and groups[0]:
+            for i in sorted(set.intersection(*groups)):
+                yield self.rows[i]
+
+    def __call__(self, query: str) -> list[Record]:
+        return _find_cells(self._candidates, query)
 
 
 def search_passages(out: PreIngestionDocument, query: str) -> list[Record]:

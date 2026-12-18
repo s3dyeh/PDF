@@ -15,6 +15,7 @@ from .page_review import review_exclusions, review_page
 from .pdf import Formula, Page, _crop
 from .terra import TerraReader
 from .vision import _latex
+from .visual_pages import apply_visual_page, confirm_visual_panels, request_visual_page
 
 if TYPE_CHECKING:
     from .pdf import ParseResult
@@ -156,11 +157,26 @@ def _whole_page_reviews(
     on_progress: Callable[[int, int], None] | None,
 ) -> ParseResult:
     reviews = []
-    selected = {item["page"] for item in targets.values()} | formula_pages | text_pages
+    visual_pages = {n for n, p in pages.items() if p.processing.get("visual_page_review", {}).get("required")}
+    selected = {item["page"] for item in targets.values()} | formula_pages | text_pages | visual_pages
     for index, number in enumerate(sorted(selected)):
         if on_progress:
             on_progress(index, len(selected))
         page = pages[number]
+        if number in visual_pages:
+            if result.tier == "auto" and page.processing["tier"] == "basic":
+                advance(page.processing, "unbound_graphical_observations")
+            review = request_visual_page(pdf[number - 1], page, reader)
+            if review["status"] == "incomplete" and review.get("reason") == "request_failed":
+                retry = request_visual_page(pdf[number - 1], page, reader)
+                retry["previous_attempt"] = review
+                review = retry
+            review = confirm_visual_panels(pdf[number - 1], page, review, reader)
+            pages[number], found = apply_visual_page(pdf[number - 1], page, review)
+            reviews.extend(found)
+            if review["status"] == "candidate":
+                pages[number].processing.pop("blocked_reason", None)
+                continue
         items = [item for item in targets.values() if item["page"] == number]
         exclusions = review_exclusions(page, items, [f for f in evidence.figures if f["page"] == number and f["role"] == "chart"],
                                        [t for t in evidence.tables if t["page"] == number])
@@ -208,16 +224,18 @@ def review_pages(
         if p.status == "blank":
             continue
         unresolved = p.status == "needs_ocr"
+        visual_unresolved = bool(p.processing.get("visual_page_review", {}).get("required"))
         if auto and not deferred:
-            if unresolved or unread_formulas(p) or any(t.requires_review for t in p.tables):
+            if unresolved or visual_unresolved or unread_formulas(p) or any(t.requires_review for t in p.tables):
                 p.processing["blocked_reason"] = "vision_unavailable" if fallback else "automatic_ocr_disabled"
             continue
-        if explicit_review or deferred and (unresolved or auto and p.processing["tier"] == "basic"):
+        if explicit_review or deferred and (unresolved or page_context and visual_unresolved or auto and p.processing["tier"] == "basic"):
             candidates[p.page_idx + 1] = p
     if not candidates:
         return result
     text_pages = {n for n, p in candidates.items() if page_context and result.parse_mode in {"auto", "ocr"} and p.status == "needs_ocr"}
-    if auto and not text_pages and not any(has_visual_target(p) for p in candidates.values()):
+    visual_pages = {n for n, p in candidates.items() if page_context and p.processing.get("visual_page_review", {}).get("required")}
+    if auto and not text_pages and not visual_pages and not any(has_visual_target(p) for p in candidates.values()):
         for p in candidates.values():
             if p.status == "needs_ocr":
                 p.processing["blocked_reason"] = "no_supported_visual_region"
@@ -238,12 +256,12 @@ def review_pages(
         for n, p in candidates.items():
             if p.status == "needs_ocr" and n not in selected_pages:
                 p.processing["blocked_reason"] = "no_supported_visual_region"
-    if not selected_pages and not text_pages:
+    if not selected_pages and not text_pages and not visual_pages:
         return result
     try:
         reader = get_reader()
     except (OSError, RuntimeError, ValueError) as exc:
-        for n in selected_pages | text_pages:
+        for n in selected_pages | text_pages | visual_pages:
             candidates[n].processing.update(
                 vision_fallback_error=type(exc).__name__, blocked_reason="vision_unavailable"
             )

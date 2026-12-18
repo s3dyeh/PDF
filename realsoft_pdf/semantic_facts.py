@@ -53,6 +53,9 @@ def _unit(text: str) -> Unit | None:
         text = MENTION.sub(" ", text)
     text = normalize_for_search(text).replace(".", "").replace(marker, f" {marker} ").strip()
     text = re.sub(VOCABULARY["unit_prefix_pattern"], "", text)
+    # The bilingual strip may spell out the multiplier on only one side.
+    if not currencies and re.fullmatch(r"(?:مل[يی]ون قدم مكعب\s+)?(?:mnscf|mmscf)", text):
+        return Unit("scf", 1_000_000)
     matches = {m.lastgroup[1:] for m in _PATTERN.finditer(text)}
     codes = {key for key in matches if not key.isdigit()} | currencies
     scales = {int(key) for key in matches if key.isdigit()}
@@ -185,6 +188,29 @@ def _notes(passages: list[Record]) -> dict[str, dict[str, list[tuple[str, str]]]
     return notes
 
 
+def _parenthesized_units(text: str) -> set[Unit]:
+    # Keep the printed thousands marker intact. Bare 000 outside a
+    # parenthesized unit may be an identifier.
+    units = set()
+    for part in re.findall(r"\(([^()]+)\)", text):
+        marked = re.sub(r"^000(?=\s|$)", VOCABULARY["thousands_marker"], part.strip())
+        if unit := _unit(marked):
+            units.add(unit)
+    return units
+
+
+def _section_unit(fact: Record) -> Unit | None:
+    """Only inherit a matching unit on both margins of the nearest heading."""
+    labels = fact.get("section_labels", [])
+    if not labels:
+        return None
+    nearest = max(h["row"] for h in labels)
+    units = [_parenthesized_units(h["value"]) for h in labels if h["row"] == nearest]
+    if len(units) == 2 and len(units[0]) == 1 and units[0] == units[1]:
+        return next(iter(units[0]))
+    return None
+
+
 def _measurement(fact: Record, labels: list[str], context_units: dict[Unit, str]) -> None:
     choices: dict[Unit, str] = {}
     for source, texts in (("column", fact["column_path"]), ("row", labels)):
@@ -194,9 +220,8 @@ def _measurement(fact: Record, labels: list[str], context_units: dict[Unit, str]
                 continue
             if _MIXED_CURRENCY.search(text):
                 return
-            for part in re.findall(r"\(([^()]+)\)", text):
-                if unit := _unit(part):
-                    choices[unit] = source
+            for unit in _parenthesized_units(text):
+                choices[unit] = source
     if fact["value"].strip().endswith(("%", "٪")):
         choices = {Unit("percent", 1): "cell"}
     elif fact.get("unit") in {"%", "٪"} or any(s.lstrip().startswith(("%", "٪")) for s in labels):
@@ -207,8 +232,28 @@ def _measurement(fact: Record, labels: list[str], context_units: dict[Unit, str]
         if re.search(VOCABULARY["rate_pattern"], normalize_for_search(" ".join([*labels, *fact["column_path"]]))):
             return
         choices = context_units
+        if not choices and not fact.get("unit") and (unit := _section_unit(fact)):
+            choices = {unit: "section"}
         if not choices and (unit := _unit(fact.get("unit", ""))):
             choices = {unit: "table"}
+    # Combine a row scale with a single printed unit, never two distinct
+    # units or conflicting multipliers. A count heading alone cannot turn
+    # a rate, ratio or index into a count.
+    scales = {u.scale for u in choices if not u.code}
+    if scales:
+        if len(scales) != 1 or re.search(
+            VOCABULARY["rate_pattern"], normalize_for_search(" ".join([*labels, *fact["column_path"]]))
+        ):
+            return
+        scale = next(iter(scales))
+        typed = {u for u in choices if u.code} or set(context_units)
+        if typed:
+            if len(typed) != 1:
+                return
+            base = next(iter(typed))
+            if base.scale not in (1, scale) or base.code == "percent":
+                return
+            choices = {Unit(base.code, scale): choices[Unit("", scale)]}
     if len(choices) != 1:
         return
     unit, source = next(iter(choices.items()))
@@ -219,7 +264,7 @@ def _measurement(fact: Record, labels: list[str], context_units: dict[Unit, str]
     with localcontext() as ctx:
         ctx.prec = defaults.NORMALIZATION_PRECISION
         value = Decimal(fact["numeric_value"]) * unit.scale
-    explicit = source in {"column", "row", "cell"} and unit.code and fact.get("unit") not in {"%", "٪"}
+    explicit = source in {"column", "row", "cell"} and (unit.code or unit.scale != 1) and fact.get("unit") not in {"%", "٪"}
     if kind == "currency" or explicit:
         fact["unit"] = unit.label("ar")
     else:
@@ -278,7 +323,7 @@ def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Recor
         labels = _labels(fact)
         # One inferred edge must not suppress the opposite language when
         # both labels survived on this exact row.
-        if p["id"] in paired and (
+        if p["id"] in paired and not any("source_line" in x for x in fact.get("row_labels", [])) and (
             not labels or fact.get("entity_column") in inferred[fact["table_id"]]
             or any(
                 f["column"] == fact.get("entity_column") and f["row"] == fact.get("entity_row")
@@ -291,8 +336,13 @@ def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Recor
                 {"row": f["row"], "column": f["column"], "value": f["value"]} for f in paired[p["id"]]
             ]
         _subjects(fact, labels)
-        if len(labels) == 1 and re.fullmatch(r"\s*\d+\s*(?:[-–]\s*\d+|\+)\s*", labels[0]):
+        if labels and all(re.fullmatch(r"\s*\d+\s*(?:[-–]\s*\d+|\+)\s*", x) for x in labels):
             fact.update(subject_ar=labels[0], subject_en=labels[0])
+        # Overprinted text can duplicate every glyph on both edges.
+        if len(labels) == 2 and all(re.fullmatch(r"(?:(\w)\1){4,}", s) for s in labels):
+            pair = [s[::2] for s in labels]
+            if {s.casefold() for s in pair} in ({"total", "الجملة"}, {"total", "الإجمالي"}):
+                _subjects(fact, pair)
         locators = [*p.get("context_locators", []), p.get("unit_locator")]
         locations = [(p["page"], loc) for loc in locators]
         locations.extend(inside[fact["table_id"]])

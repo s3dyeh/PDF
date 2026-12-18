@@ -22,6 +22,43 @@ def _response(rows: dict, *, status: str = "completed") -> httpx.Response:
     )
 
 
+def test_extracted_infographic_triggers_whole_page_reader_with_no_detected_tables(monkeypatch):
+    from realsoft_pdf import routing
+    from realsoft_pdf.positioned_visual import PositionedVisual
+    from realsoft_pdf.visual_pages import visual_review_reason
+
+    with pymupdf.open() as pdf:
+        native = pdf.new_page(width=400, height=500)
+        for i in range(27):
+            native.draw_rect((10, 15 + i * 3, 25, 17 + i * 3), color=(0, 0, 1))
+        for x, y, label in [(60, 100, "Network stations"), (60, 150, "First"), (60, 210, "Second"),
+                             (240, 150, "100"), (240, 210, "200"), (60, 270, "Third"),
+                             (240, 270, "300"), (60, 320, "Printed values")]:
+            native.insert_text((x, y), label, fontsize=14)
+        page = Page(0, "Network stations", "extracted", [Block(1, "title", (45, 80, 200, 105), "Network stations")],
+                    400, 500, processing={"route": "native", "tier": "basic", "tier_path": ["flash", "basic"], "tier_reasons": []})
+        reason = visual_review_reason(native, page, PositionedVisual(native))
+        assert reason and reason["required"]
+        page.processing["visual_page_review"] = reason
+        doc = ParseResult([page], 1, "auto", "auto", document_id="a" * 64)
+        assert not doc.pre_ingest().visual_targets()
+        reader = TerraReader(api_key="test", page_context=True)
+        response = {"headings": ["Network stations"], "text": [], "uncertain": [], "panels": [
+            {"kind": "chart", "title": "Network stations", "bbox": [40, 230, 900, 620],
+             "headers": ["Category", "Value"], "rows": [["First", "100"], ["Second", "200"], ["Third", "300"]], "notes": []}]}
+        call = Mock(return_value=response)
+        monkeypatch.setattr(reader, "review_visual_page", call)
+        result = routing.review_pages(doc, pdf, None, {}, lambda: reader, fallback=True, available=True,
+                                      review_only=True, page_context=True, on_progress=None)
+        assert call.call_count == 1
+        image = pymupdf.Pixmap(call.call_args.args[0])
+        assert abs(image.width / image.height - native.rect.width / native.rect.height) < 0.01
+        assert result.pages[0].processing["tier"] == "standard"
+        assert result.pages[0].processing["visual_page_review"]["status"] == "verified"
+        assert result.tables[0].cells[-1] == ["Third", "300"] and not result.tables[0].requires_review
+        assert {r["task"] for r in result.vision_reviews} == {"visual_page", "chart"}
+
+
 @pytest.mark.parametrize("tier", ["auto", "basic", "standard", "advanced"])
 def test_terra_reviews_selected_crops_without_releasing_cells(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str,

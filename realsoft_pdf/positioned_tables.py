@@ -29,7 +29,13 @@ def _printed_value(text: str) -> bool:
 def packed_body(cells: list[list[str]]) -> bool:
     counts = []
     for row in cells:
-        for cell in row:
+        for j, cell in enumerate(row):
+            # A spaced dash is a valid missing-value marker, but between
+            # endpoints on a numeric table's margin it may denote one band.
+            if (len(row) >= 4 and j in (0, len(row) - 1)
+                    and re.fullmatch(r"\s*\d+\s*[-–−]\s*\d+\s*", cell)
+                    and sum(_printed_value(s) for s in row[1:-1]) >= 2):
+                continue
             parts = cell.split()
             count = sum(_printed_value(v) for v in parts)
             if count >= max(3, len(parts) * 0.5):

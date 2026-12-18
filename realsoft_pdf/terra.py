@@ -145,6 +145,33 @@ class TerraReader:
         return self.request("page_review", instruction + json.dumps(targets, ensure_ascii=False), schema, image,
                             max_tokens=min(20000, 3800 + 1700 * len(targets) + 4500 * has_text))
 
+    def review_visual_page(self, image: bytes) -> dict:
+        """Discover all statistical panels on a complete infographic page."""
+        panel = object_schema(
+            kind={"type": "string", "enum": ["cards", "table", "chart"]}, title=_STRING,
+            bbox={"type": "array", "items": {"type": "integer"}}, headers=_STRINGS,
+            rows={"type": "array", "items": _STRINGS}, notes=_STRINGS,
+        )
+        schema = object_schema(headings=_STRINGS, panels={"type": "array", "items": panel}, text=_STRINGS, uncertain=_STRINGS)
+        instruction = (
+            "Read this ENTIRE printed page in its original language. Discover every distinct statistical card group, "
+            "table, infographic and chart, even if its labels are graphical or its numeric labels are not selectable PDF text. "
+            "Return all visible page headings, all distinct panels, and other meaningful printed text, notes and footnotes. "
+            "Ignore decorative backgrounds, logos as statistical data, and unprinted/invisible values. "
+            "Each panel must have its own printed title or a short literal scope from its labels, and a tight bounding box "
+            "around the complete panel in left/top/right/bottom normalized 0–1000 coordinates. "
+            "For a group of KPI cards use columns indicator, value, unit, period, comparison, written in the page language. "
+            "Keep the printed magnitude (e.g. 443.3 thousand, 6.6 million) and percent sign; place the magnitude/unit in "
+            "the unit column and numeric literal in the value column. Copy previous-period and change statements explicitly "
+            "in comparison, with the correct card. For charts and tables preserve category, series, and every printed value "
+            "in a rectangular grid, using physical column associations. Preserve row hierarchy and footnote markers. "
+            "For groups of icons with values, pair each icon label with its own value using actual visual position; for "
+            "ranked country lists include direction, country, rank and printed count. Never estimate or compute a missing value. "
+            "Do not duplicate a panel or repeat its data in the separate text field. Mark unreadable or ambiguous material "
+            "in uncertain. Return empty panels on non-statistical pages."
+        )
+        return self.request("visual_page_review", instruction, schema, image, max_tokens=12000)
+
     def recognize(self, data: bytes, task: Task) -> Reading:
         """Return a rectangular grid or LaTeX only when the transcription is complete."""
         if self.page_context:

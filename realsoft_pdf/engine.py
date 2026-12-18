@@ -37,6 +37,7 @@ from .table_completeness import validate_page
 from .terra import TerraReader
 from .vision import RegionReader, _cells, _latex
 from .visual import reconcile_pie_frames, verify_panels
+from .visual_pages import visual_review_reason
 
 _MIN_REGION_COVERAGE = 0.65
 _CONTAINED_AREA_RATIO = 0.8
@@ -123,6 +124,8 @@ def _enrich_visual_regions(
                     page.blocks[i] = replace(chart, visual_rows=rows)
         if visual is not None:
             _add_statistic_cards(native, page, visual)
+            if reason := visual_review_reason(native, page, visual):
+                page.processing["visual_page_review"] = reason
         if page.status == "needs_ocr" and _needs_source_snapshot(native, page):
             source = _figure(native, native.rect, 1)
             page.blocks.append(replace(

@@ -893,6 +893,17 @@ source. It prefers the workspace's Gradio environment, then the PDF
 library's `.venv`, then Python on PATH. With no arguments it prints an
 available loopback URL. Pass `--port 7862` to select a specific port.
 
+For standalone Gradio testing, copy `.env.example` to `.env` next to
+`start-gradio.cmd` and set `OPENAI_API_KEY`. The local interface reads it
+again for each extraction. Refresh the page to see the current mode.
+With a key, automatic extraction can send **whole pages** that still need
+review to OpenAI Terra after local processing. API charges may apply.
+The result shows request counts, failures and page numbers. With a blank
+key, default extraction stays local. An explicit `terra.enabled: false`
+disables this integration. An explicit `true` also permits a key from
+the process environment. Hosted Gradio, injected readers, RAG and the
+parser API do not load this file.
+
 Gradio honors `--config` and an existing runtime configuration first.
 Otherwise it looks for `config/pdf-parsers.json` in the PDF checkout,
 then reads the sibling `../RealKnowledgeHub-FastAPI/config/pdf-parsers.json`

@@ -12,7 +12,7 @@ from .book import search_key
 from .digits import numeric_literal
 from .nationalities import complementary_groups, population
 from .resources import VOCABULARY, YEAR_PATTERN
-from .semantic_facts import monetary_unit
+from .semantic_facts import _unit, monetary_unit
 
 _MONTHS = tuple(VOCABULARY["months"])
 Record = dict[str, Any]
@@ -105,7 +105,11 @@ def table_context(lines: list[str], paths: list[list[str]]) -> Record:
     ):
         result["reference_year"] = years.pop()
     headers = frozenset(VOCABULARY["unit_headers"])
-    units = [line for line in lines if search_key(line).strip(".") in headers or monetary_unit(line)]
+    units = [
+        line for line in lines
+        if search_key(line).strip(".") in headers or monetary_unit(line)
+        or ((unit := _unit(line)) and unit.code and unit.scale > 1)
+    ]
     if len(units) == 1:
         result["unit_label"] = units[0].strip()
     return result

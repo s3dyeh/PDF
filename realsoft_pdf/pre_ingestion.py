@@ -45,6 +45,9 @@ from .statistical_checks import (
 )
 from .table_metadata import table_profiles
 from .table_quality import CONFIDENCE_POLICY, TableQuality, assess_tables
+from .table_sections import (
+    complete_year_spans, currency_sections, range_dimensions, repair_headers, section_paths, wrapped_sections,
+)
 
 _ID_DIGEST_LENGTH = 32
 _MAX_CAPTION_LENGTH = 450
@@ -362,11 +365,15 @@ def _header_range(table: Table, full_rows: set[int]) -> tuple[int, int]:
 
 
 def _headers(table: Table, start: int, end: int) -> list[list[str]]:
-    """Prefer parser-proven paths. Expand only explicit merges in physical header rows."""
+    """Complete a leaf-only path only when an explicit header span supplies its parents."""
     width = max(map(len, table.cells), default=0)
     rows = [row + [""] * (width - len(row)) for row in table.cells[:end]]
+    grouped = set()
     for r, c, height, span in table.cell_spans:
         if 0 <= r < len(rows) and 0 <= c < width:
+            if (start <= r < end - 1 and 1 < span < width and c + span <= width
+                    and rows[r][c].strip() and not any(rows[r][c + 1:c + span])):
+                grouped.update(range(c, c + span))
             for row in rows[r : r + height]:
                 for col in range(c, min(c + span, width)):
                     if not row[col]:
@@ -378,9 +385,10 @@ def _headers(table: Table, start: int, end: int) -> list[list[str]]:
             if not start and end == table.header_row_count and i < len(table.column_header_paths)
             else []
         )
-        labels = [label.strip() for label in path if label.strip()] or [
-            row[i].strip() for row in rows[start:] if row[i].strip()
-        ]
+        physical = list(dict.fromkeys(row[i].strip() for row in rows[start:] if row[i].strip()))
+        labels = [label.strip() for label in path if label.strip()] or physical
+        if i in grouped and len(physical) > len(labels) and physical[-len(labels):] == labels:
+            labels = physical
         paths.append(list(dict.fromkeys(labels)))
     return paths
 
@@ -579,7 +587,8 @@ def _table(
         and all(not v or any(ch.isalpha() for ch in v) for v in table.cells[end])
     ):
         end += 1
-    paths = _headers(table, start, end)
+    source_paths = _headers(table, start, end)
+    paths = repair_headers(source_paths)
     # When a code and its name always share one physical body cell,
     # preserve both headings on that label. A row with distinct cells
     # must keep its two original columns.
@@ -785,6 +794,8 @@ def _table(
         "review_reasons": reasons,
         "passage_ids": [],
     }
+    if paths is not source_paths:
+        info["source_column_paths"] = source_paths
     if part:
         info["part"] = part
     if hierarchy and hierarchy.metadata:
@@ -1018,7 +1029,10 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
     labels = [" / ".join(path) for path in paths]
     if plan.years_at_edges:
         labels[1] = labels[-2] = "Year"
+        complete_year_spans(info, plan.inherited)
     year_columns = info["year_columns"]
+    card_columns = {path[0]: i for i, path in enumerate(normalized) if len(path) == 1} if ":visual-panel:" in source["locator"] else {}
+    card_grid = {"المؤشر", "القيمة", "الوحدة", "الفترة", "المقارنة"} <= card_columns.keys()
     headings_set = {path[-1].rstrip(".") for path in normalized if path}
     identifiers = set(info.get("identifier_columns", []))
     if headings_set & {"contents", "المحتويات", "chapter - index", "دليل الفصول"}:
@@ -1028,6 +1042,8 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
         )
     if headings_set & {"explanation of symbols", "تفسير الرموز"}:
         identifiers.update(j for j, path in enumerate(normalized) if path and path[-1] in {"symbol", "الرمز"})
+    if ":visual-panel:" in source["locator"]:
+        identifiers.update(j for j, path in enumerate(normalized) if path and path[-1] in {"الترتيب", "rank"})
     if identifiers:
         info["identifier_columns"] = sorted(identifiers)
     # A stacked panel can repeat its period headings with different side labels.
@@ -1040,6 +1056,9 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
     # A mirrored age key describes a row. A school-age table may also
     # contain overlapping subtotals, so this does not establish additivity.
     fact_dimensions = plan.dimensions
+    if range_dimensions(cells, len(paths)):
+        fact_dimensions = sorted(set(plan.dimensions) | {0, end_col})
+        info["label_columns"] = sorted(set(info["label_columns"]) | {0, end_col})
     if end_col >= 2 and {normalized[0], normalized[-1]} == {("age",), ("العمر",)}:
         pairs = [(row[0], row[-1]) for row in cells if len(row) == len(paths) and row[0].strip().isdigit()]
         if len(pairs) >= 2 and all(search_key(a) == search_key(b) for a, b in pairs):
@@ -1078,6 +1097,11 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
     repeated = Counter(headings.values())
     scoped = _repeated_sections(info, plan.dimensions)
     scoped.update(_inline_totals(info, plan.dimensions))
+    scoped.update(currency_sections(info))
+    nested = section_paths(info)
+    wrapped, subjects = wrapped_sections(info, nested)
+    scoped.update(wrapped)
+    edge = max((j for j in range(len(paths)) if j not in info["spacer_columns"]), default=0)
     wide = wide_label_origins(info)
     cycles = _section_periods(info, plan.dimensions)
     panel = _changed_measure(info)
@@ -1137,6 +1161,10 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
             display[c] = cells[origin][c]
             if display[c].strip():
                 entities[c] = (origin, display[c])
+        if r in subjects:
+            entities.update(subjects[r])
+            for j, (_, subject) in subjects[r].items():
+                display[j] = subject
         row_labels = [" / ".join(changed[c]) if c in changed else label for c, label in enumerate(labels)] if changed else labels
         line = " | ".join(
             f"{row_labels[c]}: {v}" if row_labels[c] else v
@@ -1145,14 +1173,22 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
         )
         prefix = [str(period["year"])] if period and r not in periods else []
         ancestors = plan.ancestors.get(r, [])
+        chain = nested.get(r)
+        if chain is None:
+            chain = list(dict.fromkeys(i for i in (parent_row, section_row) if i is not None and i != r))
         for ancestor in ancestors:
             prefix.append(" / ".join(cells[ancestor][c] for c in info["hierarchy"]["label_columns"]))
-        if parent_row is not None and parent_row != section_row:
-            prefix.append(" / ".join(v for v in cells[parent_row] if v.strip()))
-        if section_row is not None and section_row != r:
-            prefix.append(" / ".join(v for v in cells[section_row] if v.strip()))
-        if r in scoped:
+        section_labels = scoped.get(r)
+        if section_labels:
             prefix.append(" ".join(s["value"] for s in scoped[r]))
+        elif chain:
+            section_labels = []
+            for i in chain:
+                # A subtotal contributes its edge labels, never its numeric values.
+                refs = [{"row": i, "column": j, "value": cells[i][j]}
+                        for j in (0, edge) if j < len(cells[i]) and cells[i][j].strip()]
+                section_labels.extend(refs)
+                prefix.append(" / ".join(s["value"] for s in refs))
         text = "\n".join([*plan.context, *prefix, line])
         row_context = {"ancestor_rows": ancestors} if ancestors else {}
         pid = out._passage(
@@ -1172,6 +1208,15 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
             out.passages[-1]["row_context"] = [*plan.context, *prefix]
         if held or not facts:
             continue
+        if card_grid:
+            indicator = row[card_columns["المؤشر"]]
+            value = row[card_columns["القيمة"]]
+            unit = row[card_columns["الوحدة"]]
+            printed_period = row[card_columns["الفترة"]]
+            comparison = row[card_columns["المقارنة"]]
+            if comparison or literal_number(value) is None:
+                details = [indicator, printed_period, comparison or " ".join(filter(None, (value, unit)))]
+                out._passage(source, " · ".join(filter(None, details)), role="text", kind="text", visual_card_row=r)
         for c, value in enumerate(row):
             if not value.strip() or c in excluded:
                 continue
@@ -1188,22 +1233,29 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
                 fields["identifier"] = True
             elif number is not None and c not in fact_dimensions and c not in year_columns:
                 fields.update(column_context(active_path) if c in changed else attributes[c], numeric_value=str(number))
+                if card_grid and c == card_columns["القيمة"]:
+                    if printed_unit := row[card_columns["الوحدة"]].strip():
+                        fields["unit"] = printed_unit
+                    explicit_years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", row[card_columns["الفترة"]]))
+                    if len(explicit_years) == 1:
+                        fields["year"] = int(next(iter(explicit_years)))
+                if r in subjects:
+                    for label in fields.get("row_labels", []):
+                        if label["column"] in subjects[r]:
+                            label["source_line"] = 1
                 if c in changed:
                     fields["source_column_path"] = paths[c]
                     fields["measure_row"] = panel[0]
                 if note := info.get("numberNotes", {}).get(f"{r}:{c}"):
                     fields["value_note"] = note
-                if r in scoped:
-                    fields["section_row"] = scoped[r][0]["row"]
-                    fields["section_labels"] = scoped[r]
+                if section_labels:
+                    fields["section_labels"] = section_labels
+                    levels = list(dict.fromkeys(s["row"] for s in section_labels))
+                    fields["section_row"] = levels[-1]
+                    if len(levels) > 1:
+                        fields["parent_section_row"] = levels[-2]
                 if box := value_boxes.get(f"{r}:{c}"):
                     fields["value_bbox"] = box
-                    if section_row is not None:
-                        fields["section_labels"] = [
-                            {"row": i, "column": j, "value": cells[i][j]}
-                            for i in dict.fromkeys((parent_row, section_row)) if i in headings
-                            for j in (0, end_col)
-                        ]
                 if any(label.strip() in {"%", "٪"} for _, label in entities.values()):
                     fields["unit"] = "%"
                 if "unit_label" in info and "unit" not in fields and c not in changed:
@@ -1216,16 +1268,6 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
                     if normalized[col] and normalized[col][0] in frozenset(VOCABULARY["age_headers"]):
                         fields["age_group"] = label
                         break
-                if section_row is not None:
-                    fields["section_row"] = section_row
-                    if "section_labels" not in fields:
-                        fields["section_labels"] = [
-                            {"row": i, "column": j, "value": cells[i][j]}
-                            for i in dict.fromkeys((parent_row, section_row)) if i is not None
-                            for j in (0, end_col) if j < len(cells[i]) and cells[i][j].strip()
-                        ]
-                    if parent_row is not None and parent_row != section_row:
-                        fields["parent_section_row"] = parent_row
             if (canonical := number_text(value)) != value:
                 fields["ascii_value"] = canonical
             out._attach(
@@ -1674,7 +1716,10 @@ def prepare(
     )
     partial = len(pages) != total
     rows = [row for t in out.tables for row in t["row_quality"]]
-    review = unresolved or flagged or charts or report["rejected_triples"] or orphans or not out.passages
+    visual_pages = [p.page_idx + 1 for p in doc.pages if p.processing.get("visual_page_review", {}).get("required")]
+    if visual_pages:
+        out.document["visual_pages_requiring_review"] = visual_pages
+    review = unresolved or flagged or charts or visual_pages or report["rejected_triples"] or orphans or not out.passages
     report.update(
         confidence_policy=CONFIDENCE_POLICY.copy(),
         page_routes=dict(Counter(p.processing["route"] for p in doc.pages if "route" in p.processing)),
@@ -1701,6 +1746,7 @@ def prepare(
         extracted_pages=sum(p.status in {"extracted", "ocr_extracted"} for p in doc.pages),
         blank_pages=[p.page_idx + 1 for p in doc.pages if p.status == "blank"],
         unresolved_pages=unresolved,
+        visual_pages_requiring_review=visual_pages,
         tables_requiring_review=len(flagged),
         table_review_reasons=dict(Counter(reason for t in out.tables for reason in t["review_reasons"])),
         retrieval_passages=sum(1 for _ in out.retrieval_passages()),

@@ -365,6 +365,8 @@ class Page:
             parts.insert(0, f"## {ui('ui.page_start')} {number}{printed}")
         if add_markers:
             parts.insert(0, f"<!-- page {number} -->")
+        if self.processing.get("visual_page_review", {}).get("required"):
+            parts.append(f'> {ui("ui.visual_page_requires_review")}.')
         for block in layout_items(self, include_margins=add_markers):
             if isinstance(block, ParallelText):
                 parts.append(block.markdown())
@@ -408,6 +410,8 @@ class Page:
             elif block.role == "caption":
                 parts.append("**" + escape(number_text(block.text), quote=False).replace("\n", "<br>") + "**")
             else:
+                if isinstance(block, Table) and block.requires_review and ":visual-panel:" in block.locator:
+                    parts.append(f'> {ui("ui.vision_extracted_table_awaiting_review")}.')
                 parts.append(block.markdown())
         if page_breaks:
             parts.append(f"**{ui('ui.page_end')} {number}**")

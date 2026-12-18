@@ -20,7 +20,9 @@ from .rag_markdown import SEPARATOR
 from .resources import UI_LANGUAGE, catalog, message, ui
 from .rtl import bidi_html
 from .runtime import config_path
+from .terra import TerraReader
 from .usage import summary as usage_summary
+from .vision import RegionReader
 
 _SESSION_LIFETIME_SECONDS = 3600
 _UPLOAD_HEIGHT = 142
@@ -30,6 +32,7 @@ _NAVIGATION_MIN_WIDTH = 72
 _PAGE_MIN_WIDTH = 85
 _SOURCE_LINES = 20
 _MAX_SOURCE_LINES = 35
+_DEFAULT_READER = object()
 
 _FORMATS = {key: ui("format." + key) for key in READER_FORMATS}
 _CSS = Path(__file__).with_suffix(".css").read_text(encoding="utf-8")
@@ -82,10 +85,14 @@ def _preview(doc: ParseResult, number: str) -> tuple[str, str]:
         parts.append(f'<p class="notice">{ui("ui.this_page_needs_ocr")}.</p>')
     elif page.status == "blank":
         parts.append(f"<p>{ui('ui.this_page_is_blank')}.</p>")
+    if page.processing.get("visual_page_review", {}).get("required"):
+        parts.append(f'<p class="notice">{ui("ui.visual_page_requires_review")}.</p>')
     for b in layout_items(page):
         if isinstance(b, ParallelText):
             parts.append(b.html())
         elif isinstance(b, Table):
+            if b.requires_review and ":visual-panel:" in b.locator:
+                parts.append(f'<p class="notice">{ui("ui.vision_extracted_table_awaiting_review")}.</p>')
             parts.append('<div class="grid">' + b.html() + "</div>")
         elif isinstance(b, (Image, Formula)) and b.data:
             mime = "jpeg" if b.data.startswith(b"\xff\xd8") else "png"
@@ -149,7 +156,32 @@ def _gradio_config(config: Path | None) -> Path | None:
     return None
 
 
-def create_ui(config: Path | None = None, book: Path | list[Path] | None = None, *, hosted: bool = False) -> Any:
+def _checkout_env() -> Path | None:
+    root = Path(__file__).resolve().parents[1]
+    # Never search the launch directory, upload directory or site-packages for credentials.
+    return root / ".env" if (root / "pyproject.toml").is_file() else None
+
+
+def _local_reader(env_file: Path | None, enabled: bool | None) -> TerraReader | None:
+    """A fresh reader for each local Gradio job. Never modify the process environment."""
+    if enabled is False:
+        return None
+    key = ""
+    if env_file and env_file.is_file():
+        from dotenv import dotenv_values
+
+        values = dotenv_values(env_file, encoding="utf-8-sig", interpolate=False)
+        key = (values.get("OPENAI_API_KEY") or "").strip()
+    if enabled is True and not key:
+        # Preserve explicit opt-in via --config and an environment variable.
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+    return TerraReader(api_key=key, page_context=True) if key else None
+
+
+def create_ui(
+    config: Path | None = None, book: Path | list[Path] | None = None, *,
+    hosted: bool = False, vision: RegionReader | None | object = _DEFAULT_READER,
+) -> Any:
     os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
     try:
         import gradio as gr
@@ -159,7 +191,16 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
     if any(not path.is_file() for path in books):
         raise ValueError(message("error.missing_saved_book"))
     config = _gradio_config(config)
-    parser = DocumentParser(config=config)
+    # An embedding consumer owns its reader, including an explicit None.
+    standalone = not hosted and vision is _DEFAULT_READER
+    env_file = _checkout_env() if standalone else None
+    enabled = None
+    if standalone and config and config.is_file():
+        enabled = json.loads(config.read_text(encoding="utf-8-sig")).get("terra", {}).get("enabled")
+        if enabled is not None and type(enabled) is not bool:
+            raise ValueError(message("error.terra_enabled_boolean"))
+    injected = vision is not _DEFAULT_READER and vision is not None
+    parser = DocumentParser(config=config, **({"vision": vision} if injected else {}))
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="realsoft-gradio")
 
     @lru_cache(maxsize=1)
@@ -233,14 +274,25 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                 f'<div class="status">{ui("ui.uploaded")} <bdi>{name}</bdi> · {ui("ui.select_extract_content_to_begin")}.</div>'
             )
             return
+        reader = _local_reader(env_file, enabled) if standalone else None
+        if standalone and enabled is True and reader is None:
+            yield empty(f'<div class="status error">{ui("error.terra_api_key")}.</div>')
+            return
         stop = Event()
         counts = (0, 0)
+        vision_counts = (0, 0)
 
         def update(done: int, total: int) -> None:
             nonlocal counts
             if stop.is_set():
                 raise CancelledError()
             counts = done, total
+
+        def update_vision(done: int, total: int) -> None:
+            nonlocal vision_counts
+            if stop.is_set():
+                raise CancelledError()
+            vision_counts = done, total
 
         def process() -> ParseResult:
             if stop.is_set():
@@ -253,6 +305,8 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                 split_long_pages=False,
                 preserve_styles=True,
                 on_progress=update,
+                on_vision_progress=update_vision,
+                **({"vision": reader} if reader else {}),
             )
 
         initial = empty(
@@ -271,6 +325,9 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                 label = ui("ui.waiting_for_the_previous_request") if not task.running() else ui("ui.opening_document")
                 if total:
                     label = ui("ui.progress", current=done, count=total) if done < total else ui("ui.preparing_result")
+                if vision_counts[1]:
+                    done, total = vision_counts
+                    label = ui("ui.terra_review_progress", current=done, count=total)
                 elapsed = int(time.monotonic() - start)
                 bar = f'value="{done}" max="{total}"' if total else ""
                 yield {
@@ -280,7 +337,18 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
             doc = task.result()
             if stop.is_set():
                 raise CancelledError()
-            yield ready(doc, source.name)
+            result = ready(doc, source.name)
+            if standalone or isinstance(vision, TerraReader):
+                stats = doc.usage.get("vlm", {})
+                if stats.get("calls"):
+                    detail = ui("ui.terra_calls", count=stats["calls"], failed=stats["failed_calls"],
+                                pages=", ".join(map(str, stats["pages"])))
+                elif reader or isinstance(vision, TerraReader):
+                    detail = ui("ui.terra_no_calls")
+                else:
+                    detail = ui("ui.terra_local_only")
+                result[status] = f'<div class="status">{escape(detail)}</div>'
+            yield result
         except CancelledError:
             yield empty(f'<div class="status">{ui("ui.request_cancelled_you_can_run_extraction")}.</div>')
         except Exception as exc:
@@ -345,7 +413,7 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
             <div id="brand" dir="ltr"><span class="mark" aria-hidden="true"></span>
             <span>S3dyeh <em>PDF</em></span></div>
             <h1>{ui("ui.document_reader")}</h1>
-            <span class="local">{ui("ui.server_processing") if hosted else ui("ui.local_processing")}</span>
+            <span class="local">{ui("ui.server_processing") if hosted else ui("ui.automatic_processing")}</span>
             <span class="version" dir="ltr">v{escape(__version__)}</span></header>""",
             elem_id="mast",
         )
@@ -353,6 +421,12 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
             with gr.Column(elem_id="sidebar", min_width=0):
                 with gr.Column(elem_id="setup", min_width=0):
                     gr.HTML(f'<h2 class="panel-title">{ui("ui.document_setup")}</h2>')
+                    if standalone:
+                        def review_mode() -> str:
+                            active_reader = _local_reader(env_file, enabled)
+                            return ui("ui.terra_available") if active_reader else ui("ui.terra_local_only")
+
+                        mode = gr.HTML(review_mode(), elem_id="terra-mode")
                     upload = gr.File(
                         label=ui("ui.upload_document"),
                         show_label=False,
@@ -369,6 +443,11 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
                         elem_id="range",
                     )
                     run = gr.Button(ui("ui.extract_content"), variant="primary", elem_id="run")
+                    if standalone:
+                        gr.on(
+                            triggers=[app.load, upload.upload, run.click], fn=review_mode, outputs=mode,
+                            queue=False, api_visibility="private", show_progress="hidden",
+                        )
                     cancel = gr.Button(ui("ui.cancel_extraction"), visible=False, elem_id="cancel")
                     selector = (
                         gr.Dropdown(
@@ -522,16 +601,19 @@ def create_ui(config: Path | None = None, book: Path | list[Path] | None = None,
 
 
 def launch(
-    port: int | None = defaults.UI_PORT, config: Path | None = None, book: Path | list[Path] | None = None
+    port: int | None = defaults.UI_PORT, config: Path | None = None, book: Path | list[Path] | None = None, *,
+    vision: RegionReader | None | object = _DEFAULT_READER,
 ) -> None:
-    app = create_ui(config, book)
+    app = create_ui(config, book, **({"vision": vision} if vision is not _DEFAULT_READER else {}))
     import gradio as gr
 
     Path(app.GRADIO_CACHE).mkdir(parents=True, exist_ok=True)
+    env_file = _checkout_env()
     app.queue(default_concurrency_limit=1).launch(
         server_name="127.0.0.1",
         server_port=port,
         share=False,
+        blocked_paths=[str(env_file)] if env_file else [],
         footer_links=[],
         css=_CSS,
         theme=gr.themes.Soft(

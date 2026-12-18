@@ -109,6 +109,61 @@ def test_gradio_uses_automatic_reading(tmp_path: Path, monkeypatch: pytest.Monke
         parser.parse.reset_mock()
 
 
+def test_local_gradio_reloads_only_checkout_key_per_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    gr = pytest.importorskip("gradio")
+    pytest.importorskip("dotenv")
+    from realsoft_pdf import TerraReader, gradio_ui
+
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / "pyproject.toml").touch()
+    monkeypatch.setattr(gradio_ui, "__file__", str(root / "realsoft_pdf" / "gradio_ui.py"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=wrong-directory", encoding="utf8")
+    monkeypatch.setenv("OPENAI_API_KEY", "other-consumer")
+    parser = Mock()
+    parser.parse.return_value = ParseResult([Page(0, "", "extracted", [])], 1)
+    monkeypatch.setattr(gradio_ui, "DocumentParser", Mock(return_value=parser))
+    app = gradio_ui.create_ui()
+    fn = next(dep for dep in app.fns.values() if dep.api_name == "extract")
+    status = next(c for c in fn.outputs if c.elem_id == "job-status")
+
+    def run() -> str:
+        result = list(fn.fn("sample.pdf", "", True, gr.EventData(fn.inputs[0], {})))[-1]
+        return result[status]
+
+    assert gradio_ui.ui("ui.terra_local_only") in run()
+    assert "vision" not in parser.parse.call_args.kwargs
+    env = root / ".env"
+    for key in ("first-credential", "rotated-credential"):
+        env.write_text(f'OPENAI_API_KEY="{key}" # local\n', encoding="utf-8-sig")
+        assert gradio_ui.ui("ui.terra_no_calls") in run()
+        reader = parser.parse.call_args.kwargs["vision"]
+        assert isinstance(reader, TerraReader) and reader.page_context and reader._key == key
+        assert os.environ["OPENAI_API_KEY"] == "other-consumer"
+        assert key not in str(app.config)
+    assert gradio_ui._local_reader(env, False) is None
+    env.write_text("OPENAI_API_KEY=   ", encoding="utf8")
+    assert gradio_ui.ui("ui.terra_local_only") in run()
+    assert "vision" not in parser.parse.call_args.kwargs
+
+
+def test_gradio_leaves_credentials_to_host_and_injected_consumers(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("gradio")
+    from realsoft_pdf import TerraReader, gradio_ui
+
+    lookup = Mock(side_effect=AssertionError("Must not look up the checkout key"))
+    monkeypatch.setattr(gradio_ui, "_checkout_env", lookup)
+    gradio_ui.create_ui(hosted=True)
+    gradio_ui.create_ui(vision=None)
+    gradio_ui.create_ui(vision=TerraReader(api_key="injected", page_context=True))
+    lookup.assert_not_called()
+
+
 def test_selected_page_progress_and_cancellation() -> None:
     with pymupdf.open() as source:
         for idx in range(4):

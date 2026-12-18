@@ -1649,6 +1649,12 @@ def prepare(
         if out.text_reviews:
             report["text_reviews"] = dict(Counter(r["status"] for r in out.text_reviews))
         reviews = {r["locator"]: r for r in doc.vision_reviews}
+        verified = {r["verified_grid"]["locator"]: r for r in doc.vision_reviews if r.get("verified_grid")}
+        for table in out.tables:
+            review = verified.get(table["locator"])
+            if review and review["verified_grid"].get("cells") == table["cells"]:
+                table["source_recovery"] = {"task": review["verified_grid"].get("source_kind", review["task"]), "source_locator": review["locator"],
+                    "model": review.get("model"), "method": review["verified_grid"].get("method")}
         outcomes = Counter()
         for item in [*out.tables, *out.figures]:
             if item.get("requires_review") and item["locator"] in reviews:

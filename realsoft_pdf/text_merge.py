@@ -22,8 +22,11 @@ def _key(*parts: object) -> str:
 
 
 def _box(item: Record) -> Rect | None:
+    bounds = item.get("bbox")
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
+        return None
     try:
-        box = Rect(item["bbox"])
+        box = Rect(bounds)
         if not box.is_empty and not box.is_infinite:
             return box
     except (KeyError, TypeError, ValueError):
@@ -92,6 +95,52 @@ def _distinct_line(old: str, new: str, local_box: Rect, box: Rect) -> bool:
     if _coverage(local_box, box) >= 0.5 or sum(any(c.isalpha() for c in w) for w in new.split()) < 3:
         return False
     return SequenceMatcher(None, _letters(old), _letters(new), autojunk=False).ratio() < 0.4
+
+
+def _reconcile_verified(passages: list[Record], audit: list[Record], reviews: list[Record], document: Record) -> None:
+    """Apply independently page-checked dispositions to previously withheld readings.
+
+    The model's original segment and reason remain in the audit. A replacement
+    requires the exact prior passage text, so a stale review cannot overwrite it.
+    """
+    resolutions = {r["id"]: r for review in reviews for r in review.get("verified_reconciliations", [])}
+    by_id = {p["id"]: p for p in passages}
+    for decision in audit:
+        correction = resolutions.get(decision.get("id"))
+        if not correction or decision["status"] != "withheld":
+            continue
+        if correction.get("image_sha256") != decision.get("image_sha256") or not correction.get("source_context"):
+            continue
+        action = correction.get("action")
+        page = decision["page"]
+        target = by_id.get(correction.get("passage_id"))
+        if action == "replace":
+            if not target or target.get("table_id") or target.get("page", target["source_page"]) != page or target["text"] != correction.get("previous"):
+                continue
+            target["text"] = correction["text"]
+        elif action == "add":
+            origins = document.get("page_sources", [])
+            source_page = origins[page - 1][0] if 0 < page <= len(origins) else page
+            context = next((p for p in passages if p["source_page"] == source_page), {})
+            prefix = f"doc:{document['id']}/tier:{document['tier']}/" if document.get("tier") else ""
+            target = {"id": "p_" + decision["id"], "evidence_id": decision["id"], "page": page,
+                      "source_page": source_page, "locator": decision["review_locator"] + ":" + decision["id"],
+                      "citation": prefix + f"page:{page}", "section_path": context.get("section_path", []),
+                      "bbox": decision["bbox"], "kind": "text", "role": "text", "text": correction["text"]}
+            passages.append(target)
+            by_id[target["id"]] = target
+        elif action == "related":
+            if not target or target.get("page", target["source_page"]) != page or not _contains(target["text"], decision["text"]):
+                continue
+        elif action != "context":
+            continue
+        decision.update(status="reviewed_" + action, reconciliation=correction)
+        if action != "context":
+            decision["passage_id"] = target["id"]
+            target.setdefault("text_recovery", []).append({"id": decision["id"], "model": decision["model"],
+                "bbox": decision["bbox"], "method": decision["status"], "review_locator": decision["review_locator"],
+                "reading_status": "page_verified", "image_sha256": decision["image_sha256"]})
+            target["normalized_text"] = normalize_for_search(target["text"])
 
 
 def merge_released_text(passages: list[Record], sources: list[Record], reviews: list[Record], document: Record) -> tuple[list[Record], list[Record]]:
@@ -229,4 +278,6 @@ def merge_released_text(passages: list[Record], sources: list[Record], reviews: 
             p["text"] += "\n" + label + ": " + " | ".join(parts)
         if p.get("text_recovery"):
             p["normalized_text"] = normalize_for_search(p["text"])
-    return sorted([*passages, *added], key=lambda p: p.get("page", p["source_page"])), audit
+    released = [*passages, *added]
+    _reconcile_verified(released, audit, reviews, document)
+    return sorted(released, key=lambda p: p.get("page", p["source_page"])), audit

@@ -337,7 +337,7 @@ def retrieval_export(doc: PreIngestionDocument) -> Record:
             continue
         meta = _pick(t.get("retrieval_metadata", {}), "ref", "dataset_id")
         meta["title"] = table_title(t)
-        tables.append(dict(_pick(t, "id", "source_page", "citation", "column_paths"), retrieval_metadata=meta))
+        tables.append(dict(_pick(t, "id", "source_page", "citation", "column_paths", "source_recovery"), retrieval_metadata=meta))
     facts = [
         {
             k: v

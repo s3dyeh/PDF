@@ -468,7 +468,17 @@ def validate_page(native: pymupdf.Page, page: Page, images: bool, *, cited: froz
     for i, table in enumerate(blocks):
         if not isinstance(table, Table):
             continue
+        from .positioned_tables import detached_percent, repeated_year_columns
+
+        if words and table.locator not in cited:
+            table = blocks[i] = detached_percent(table, words)
+        previous = page.processing.get("table_completeness", {}).get(table.locator, {})
+        if table.value_boxes and previous.get("method") in {"panel_consensus", "paired_border_segments"}:
+            results[table.locator] = previous
+            continue
         record = results[table.locator] = {"status": "inconclusive"}
+        if previous.get("verified_repairs"):
+            record["verified_repairs"] = previous["verified_repairs"]
         if not table.bbox or not table.cells:
             continue
         box = Rect(table.bbox) & native.rect
@@ -488,6 +498,14 @@ def validate_page(native: pymupdf.Page, page: Page, images: bool, *, cited: froz
             if packed_body(table.cells[table.header_row_count:]):
                 status = "collapsed_columns"
         record["status"] = status
+        if status == "collapsed_columns" and table.locator not in cited and (
+            not table.requires_review or previous.get("status") == "collapsed_columns"
+        ):
+            rebuilt = repeated_year_columns(table, words)
+            if rebuilt is not None:
+                blocks[i] = rebuilt
+                record.update(status="recovered", method="repeated_year_columns", label_column=0)
+                continue
         if grid:
             record.update(method=grid.method, source_rows=len(grid.rows) - 1, source_columns=len(grid.rows[0]))
         if status in {"conflict", "ruling_gap", "missing_band", "collapsed_rows", "collapsed_columns"}:
@@ -528,7 +546,9 @@ def validate_page(native: pymupdf.Page, page: Page, images: bool, *, cited: froz
             original_text=table.original_text or table.text,
             preview=_crop(native, bounds).tobytes("png") if images else b"",
         )
-    return replace(
+    from .panel_recovery import recover_panels
+
+    validated = replace(
         page,
         blocks=blocks,
         processing={**page.processing, "table_completeness": results},
@@ -536,3 +556,6 @@ def validate_page(native: pymupdf.Page, page: Page, images: bool, *, cited: froz
         if any(r["status"] == "recovered" for r in results.values())
         else page.text,
     )
+    from .segmented_tables import recover_segmented
+
+    return recover_segmented(native, recover_panels(native, validated, images, cited=cited), cited)

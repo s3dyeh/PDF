@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from . import defaults
@@ -42,7 +42,11 @@ def _description(fact: Record, lang: str, *, subject: bool) -> str:
         labels = [s.strip() for s in re.split(r"\n| / ", measure) if s.strip()]
         selected = [s for s in labels if re.search("[ء-ي]" if ar else "[a-zA-Z]", s) or not re.search("[a-zA-Zء-ي]", s)]
         parts.extend(selected or labels)
-    if year := fact.get("year"):
+    if period := fact.get("period_label"):
+        if subject and not ar:
+            parts = [fact["indicator"]]
+        parts.append(period)
+    elif year := fact.get("year"):
         parts.append(catalog(lang)["evidence.year"].format(year=year))
     label = " ".join(dict.fromkeys(s for s in parts if s and s not in {"%", "٪"}))
     value = fact["value"].strip()
@@ -72,7 +76,7 @@ def prepare_search_text(out: PreIngestionDocument) -> None:
         if f.get("subject_en") and not f.get("subject_ar"):
             lang = "en"
         f["embedding_text"] = _description(f, lang, subject=True) + "."
-        if f.get("subject_en") and lang == "ar":
+        if (f.get("subject_en") or f.get("indicator")) and lang == "ar":
             f["embedding_text_en"] = _description(f, "en", subject=True) + "."
         rows[f["passage_id"]].append(f)
     released = {p["id"]: p for p in out.retrieval_passages()}
@@ -94,7 +98,8 @@ def prepare_search_text(out: PreIngestionDocument) -> None:
 
 
 def _tokens(key: str) -> set[str]:
-    return {word.replace(",", "") for word in _TOKEN.findall(key)}
+    aliases = VOCABULARY["search_term_aliases"]
+    return {aliases.get(word, word.replace(",", "")) for word in _TOKEN.findall(key)}
 
 
 def _query(key: str) -> set[str]:
@@ -140,11 +145,21 @@ def _candidates(out: PreIngestionDocument, terms: set[str]) -> Iterator[tuple[Re
             yield p, facts
 
 
+def _period_scope(text: str) -> str:
+    """Distinguish a single month's flow from a cumulative figure ending in that month."""
+    monthly = re.search(r"\b(?:خلال شهر|during (?:the )?month)\b", text)
+    cumulative = re.search(r"\b(?:حتى نهاية|until the end of|year to date)\b", text)
+    if bool(monthly) == bool(cumulative):
+        return ""
+    return "monthly" if monthly else "cumulative"
+
+
 def _matching_cells(p: Record, facts: list[Record], key: str, terms: set[str]) -> Iterator[tuple[int, Record]]:
     years = {int(w) for w in terms if re.fullmatch(YEAR_PATTERN, w)}
     titles = [s for s in p.get("retrieval_context", p["row_context"]) if not _unit(s) and not _scoped_units(s)]
     context = normalize_for_search(" ".join([*p["section_path"], *titles]))
     context_words = {w for w in _tokens(context) if w.isalpha()}
+    scope = _period_scope(key)
     for f in facts:
         if years and "year" in f and years != {f["year"]}:
             continue
@@ -164,11 +179,15 @@ def _matching_cells(p: Record, facts: list[Record], key: str, terms: set[str]) -
         )
         words = _tokens(text)
         if terms <= words | context_words:
+            if scope and (printed := _period_scope(context + " " + text)) and printed != scope:
+                continue
             score = defaults.EXACT_CELL_SCORE * (key in text) + defaults.MATCHED_TERM_SCORE * len(terms & words)
             yield score, f
 
 
-def _find_cells(candidates, query: str) -> list[Record]:
+def _find_cells(
+    candidates: Callable[[set[str]], Iterator[tuple[Record, list[Record]]]], query: str
+) -> list[Record]:
     key = normalize_for_search(query)
     terms = _query(key)
     if not terms:
@@ -186,14 +205,14 @@ def search_facts(out: PreIngestionDocument, query: str) -> list[Record]:
 class FactSearch:
     """Reusable word postings for one read-only export. Verify each candidate cell as usual."""
 
-    def __init__(self, out: PreIngestionDocument):
+    def __init__(self, out: PreIngestionDocument) -> None:
         self.rows = [(p, facts) for p, facts in _rows(out) if facts]
-        self.postings = defaultdict(set)
+        self.postings: dict[str, set[int]] = defaultdict(set)
         for i, (p, facts) in enumerate(self.rows):
             for word in _row_terms(p, facts):
                 self.postings[word].add(i)
 
-    def _candidates(self, terms):
+    def _candidates(self, terms: set[str]) -> Iterator[tuple[Record, list[Record]]]:
         groups = sorted((self.postings.get(word, set()) for word in terms), key=len)
         if groups and groups[0]:
             for i in sorted(set.intersection(*groups)):

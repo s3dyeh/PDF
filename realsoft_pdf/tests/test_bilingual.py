@@ -116,6 +116,25 @@ def test_parallel_markdown_preserves_gaps_and_escaping() -> None:
     assert list(layout_items(page)) == blocks
 
 
+@pytest.mark.parametrize("period", ["الفترة", "Period"])
+def test_unused_card_fields_are_hidden_only_in_reading_views(period: str) -> None:
+    from realsoft_pdf import Table
+
+    headers = ["المؤشر", "القيمة", "الوحدة", period, "المقارنة"]
+    rows = [headers, ["التضخم", "3.2", "%", "  ", "العام السابق"]]
+    table = Table(2, "page:2:visual-panel:1", None, "", rows, 1, [[h] for h in headers], "rates.csv")
+    assert table.markdown().splitlines() == [
+        "| المؤشر | القيمة | الوحدة | المقارنة |",
+        "| --- | --- | --- | --- |",
+        "| التضخم | 3.2 | % | العام السابق |",
+    ]
+    assert period not in table.html() and table.html().count("<td") == 8
+    assert table.to_dict()["cells"][0][3] == period and table.cells[1][4] == "العام السابق"
+    rows.append(["النقل", "0", "%", "يوليو 2026", ""])
+    assert period in table.markdown() and period in table.html()
+    assert "| النقل | 0 | % | يوليو 2026 |  |" in table.markdown()
+
+
 def test_chart_markdown_with_and_without_assets() -> None:
     from realsoft_pdf import Image, Page, ParseResult
 
@@ -134,10 +153,37 @@ def test_chart_markdown_with_and_without_assets() -> None:
     doc = ParseResult([Page(0, "", "extracted", [chart])], 1)
     md = doc.render("md")
     assert "### الصادرات · 2025" in md and "| 2025 | 30.4% |" in md
-    assert "![رسم بياني · صفحة 1][figure-1]" in md and "[figure-1]: data:image/png;base64,YWJj" in md
-    assert "(images/example.png)" in doc.markdown()
+    assert md == doc.markdown() == doc.render("markdown")
+    assert "![" not in md and "data:image" not in md and "images/example.png" not in md
+    embedded = doc.render("md", embed_images=True)
+    assert "![رسم بياني · صفحة 1][figure-1]" in embedded and "[figure-1]: data:image/png;base64,YWJj" in embedded
     assert "(assets/images/example.png)" in doc.render("markdown", asset_base_url="assets")
     assert "نهاية الصفحة 1" in md
+
+
+def test_image_free_markdown_keeps_extracted_content_and_separate_zip_assets() -> None:
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from realsoft_pdf import Formula, Image, Page, ParseResult
+
+    blocks = [
+        Image(1, "preview", None, "", "preview.jpg", 50, 50, b"abc", role="page_preview"),
+        Image(1, "scan", None, "مسقط ٣٫٤٪", "scan.png", 40, 40, b"xyz"),
+        Image(1, "cards", None, "", "cards.png", 40, 40, b"xyz", role="infographic",
+              visual_rows=[["Region", "Rate"], ["Dhofar", "2.1%"]]),
+        Formula(1, "missing", None, "", "missing.png", b"image"),
+        Formula(1, "formula", None, "x + y"),
+    ]
+    doc = ParseResult([Page(0, "", "extracted", blocks)], 1)
+    md = doc.render("markdown")
+    assert "مسقط 3.4%" in md and "| Dhofar | 2.1% |" in md and "$$\nx + y\n$$" in md
+    assert all(token not in md for token in ("![", "images/", "data:image", "<img", "base64,"))
+    with ZipFile(BytesIO(doc.render("zip"))) as archive:
+        assert archive.read("markdown.md").decode() == md
+        assert archive.read("images/preview.jpg") == b"abc"
+        assert archive.read("images/missing.png") == b"image"
+        assert "images/scan.png" in archive.read("book.html").decode()
 
 
 def test_split_note_text() -> None:

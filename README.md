@@ -68,7 +68,7 @@ Page blocks have bounding boxes in visible PDF points from the top left. The JSO
 
 When Arabic and English paragraphs line up in parallel columns, Markdown, HTML and Gradio place them side by side. The source blocks and locators remain separate. A missing translation leaves an empty cell. Parenthesized or raised year notes in PDF tables use superscript notation such as 2025⁽¹⁾.
 
-Standalone `result.render("md")` includes images as data references. Some viewers block data URLs. For those viewers, unpack the ZIP and open `markdown.md` alongside its `images/` directory. Chart sections include the available data tables and label estimates separately. Text detected within a figure stays in its image block for search.
+Markdown exports omit images and image links by default, including `markdown.md` in a ZIP. Chart sections retain available tables and label estimates separately. Extracted figure text remains readable when no grid is available. The ZIP keeps the original image assets separately. Python callers can explicitly request images with `result.render("md", embed_images=True)` or provide an `asset_base_url` for links.
 
 Use an empty destination or pass a writer with a `write(relative_path, data)` method accepting bytes. The export contains `markdown.md`, `middle_json.json` (DocVortex middle schema 2.0), `structured_content.json`, individual CSV files under `tables/`, and figures and table previews under `images/` when available. Use `image_analysis=False` to skip images and previews. CSV keeps physical cells, including blanks below merged headings. Markdown combines multi-row labels. Review OCR-derived numbers against the table preview.
 
@@ -76,7 +76,7 @@ For tables with verified merged cells, `table.cell_spans` records the zero-based
 
 ## Standalone Markdown for RAG
 
-Choose **RAG MD** in Gradio or request `format=rag_md` in the local HTTP viewer. Upload the resulting UTF-8 file alone. The text contains page references, labelled rows, headings, units, notes and available verified chart data. It has no embedded images or dependency on an assets directory. The regular Markdown export remains available for reading with images.
+Choose **RAG MD** in Gradio or request `format=rag_md` in the local HTTP viewer. Upload the resulting UTF-8 file alone. The text contains page references, labelled rows, headings, units, notes and available verified chart data. It has no embedded images or dependency on an assets directory.
 
 Select **RAG MD** to edit the separator and comparison appendix checkbox in Gradio. Both web viewers start in focused mode. Both modes put the original values, local relationships and available changes together in each row. Enable the checkbox for additional relationship, comparison and time series sections. Python, CLI and direct HTTP calls retain the detailed export by default.
 
@@ -297,6 +297,22 @@ The analytics schema describes these relationships.
 The graph connects facts to metrics and members using `measures` and `has_dimension`. It connects verified figures to tables and uniquely resolved cells using `derived_from` and `depicts_fact`. A shared label is a search hint. It does not establish that two entities or measurements are equivalent. Check the caption, units and scope before combining independent datasets. The library does not automatically sum rows or join unrelated tables.
 
 `semantic.mentions` uses sentence-relative character offsets. Explicit lists and optional generator triples provide candidate relationships with claim IDs and sentence references. The graph records their provenance. Their proposed predicates stay in `semantic.candidate_edges` until reviewed. This process does not require a model or a network connection.
+
+### Optional model review for unfamiliar table layouts
+
+The parser checks bilingual monthly and quarterly tables against the original numeric baselines. It can separate repeated header panels, restore an amount packed into a label and rebuild section bands. The source text is retained. In pre-ingestion, numbered headings, indentation and printed subgroups supply row paths.
+
+Use `table_resolver` for the remaining ambiguities. This callback is separate from `generate`, which extracts triples. The default has no layout model. A supplied resolver receives a JSON decision request on the last line of a text prompt. Return a JSON string with the same `id` and a `choices` array of zero-based option indices. An empty list declines the request. The prompt includes header and row labels, options and a digest of the source grid. Labels may contain sensitive text. Choose an appropriate runtime for your documents.
+
+```python
+def ingest_with_review(doc, generate_json):
+    evidence = doc.pre_ingest(table_resolver=generate_json, max_table_reviews=4)
+    return evidence, evidence.quality_report["layout_review"]
+```
+
+The model selects a grouping of repeated column headings or a range under a printed parent. It cannot supply measurements or arbitrary labels. Local checks reject stale IDs, invalid indices, overlapping alternatives and links that cross withheld rows. The library retains the existing interpretation on exceptions or abstention. Set a request timeout in your generator. The default budget is eight calls per document. Use zero to disable calls. Inspect `layout_review` on each affected evidence table for selected options and applied row indices. A structural check cannot guarantee semantic accuracy.
+
+For visual decisions, `TerraReader().table_resolver(doc, source)` provides a callback that verifies the source and sends the matching table crop together with the request. This sends document content to OpenAI and can incur charges. The CLI equivalent is `realsoft-pdf pre-ingest book.pdf evidence --config pdf-parsers.json --layout-reviews 4`. It requires the existing Terra configuration and API key. The limit applies to layout decisions during pre-ingestion. Recognition and crop review during parsing have separate settings.
 
 ### Local knowledge graph
 
@@ -825,7 +841,7 @@ Use the same selection and parse settings when continuing. Citations use the inp
 
 | Render target | Result |
 | --- | --- |
-| markdown, html, latex | Unicode text. HTML embeds images and chart data. Standalone Markdown embeds image data by default. Bundled Markdown and LaTeX refer to the exported images folder |
+| markdown, html, latex | Unicode text. HTML embeds images and chart data. Markdown omits images by default. LaTeX refers to the exported images folder |
 | docx, epub | Editable RTL Word document or an EPUB 3 archive in reading order |
 | pdf | With an unsplit matching PDF source, retains selected original pages and repairs supported text mappings. Without a source, or with `layout="reflow"`, generates new pages with embedded fonts. Tables with previews use images in reflow |
 | middle_json, structured_content | Dictionaries |

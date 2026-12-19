@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from decimal import Decimal, localcontext
 from functools import lru_cache
 from typing import Any, NamedTuple
@@ -26,6 +27,7 @@ _PATTERN = re.compile(
 )
 _MARK = re.compile(r"⁽([⁰¹²³⁴⁵⁶⁷⁸⁹]+)⁾|\((\d{1,2})\)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+)|(\*{1,2})")
 _STATUS = UNIT_RULES["status_patterns"]
+_CONTEXT = {key: re.compile(pattern) for key, pattern in UNIT_RULES["context"].items()}
 
 
 class Unit(NamedTuple):
@@ -111,13 +113,22 @@ def _label_text(text: str) -> str:
     return re.sub(r"^[IVX]+\.\s+", "", text.strip()).rstrip(" :-–")
 
 
+def _row_unit(text: str) -> Unit | None:
+    """Keep countable nouns as subjects in rows such as Visitors (000)."""
+    unit = _unit(text)
+    if unit and unit.code in {"visitor", "passenger", "flight"}:
+        if unit.scale == 1 or VOCABULARY["thousands_marker"] in text:
+            return None
+    return unit
+
+
 def _subjects(fact: Record, labels: list[str]) -> None:
     for lang, script in (("ar", "[ء-ي]"), ("en", "[a-zA-Z]")):
         values = []
         for label in labels:
             for line in label.splitlines():
                 clean = _label_text(line)
-                if re.search(script, clean) and not _unit(clean):
+                if re.search(script, clean) and not _row_unit(clean):
                     values.append(clean)
         if values:
             fact[f"subject_{lang}"] = " / ".join(dict.fromkeys(values))
@@ -188,52 +199,158 @@ def _notes(passages: list[Record]) -> dict[str, dict[str, list[tuple[str, str]]]
     return notes
 
 
-def _parenthesized_units(text: str) -> set[Unit]:
+def _parenthesized_units(text: str, parse_unit: Callable[[str], Unit | None] = _row_unit) -> set[Unit]:
     # Keep the printed thousands marker intact. Bare 000 outside a
     # parenthesized unit may be an identifier.
     units = set()
     for part in re.findall(r"\(([^()]+)\)", text):
         marked = re.sub(r"^000(?=\s|$)", VOCABULARY["thousands_marker"], part.strip())
-        if unit := _unit(marked):
+        if unit := parse_unit(marked):
             units.add(unit)
     return units
 
 
-def _section_unit(fact: Record) -> Unit | None:
-    """Only inherit a matching unit on both margins of the nearest heading."""
+def _section_labels(fact: Record) -> list[str]:
     labels = fact.get("section_labels", [])
-    if not labels:
-        return None
-    nearest = max(h["row"] for h in labels)
-    units = [_parenthesized_units(h["value"]) for h in labels if h["row"] == nearest]
+    nearest = max((h["row"] for h in labels), default=None)
+    return [h["value"] for h in labels if h["row"] == nearest]
+
+
+def _section_unit(labels: list[str]) -> Unit | None:
+    """Only inherit a matching unit on both margins of the nearest heading."""
+    units = [_parenthesized_units(label) for label in labels]
     if len(units) == 2 and len(units[0]) == 1 and units[0] == units[1]:
         return next(iter(units[0]))
     return None
 
 
-def _measurement(fact: Record, labels: list[str], context_units: dict[Unit, str]) -> None:
+def _temperature_unit(text: str) -> Unit | None:
+    """A lone C or م can be a grade or a length. Require a temperature label."""
+    if _CONTEXT["temperature"].search(normalize_for_search(text)) and re.search(
+        r"\(\s*[°ْ]?\s*[cCم]\s*[°ْ]?\s*[)(]", text
+    ):
+        return Unit("celsius", 1)
+    return None
+
+
+def _month_strip(paths: list[list[str]], caption: str) -> tuple[set[int], Unit] | None:
+    """A single unit printed across a consecutive month axis, with both edges labelled."""
+    from .positioned_tables import month_axis
+
+    months = month_axis(paths)
+    if not months:
+        return None
+    found = {}
+    for i in months:
+        units = set()
+        for label in paths[i]:
+            units.update(_parenthesized_units(label, _unit))
+            if unit := _temperature_unit(caption + " " + label):
+                units.add(unit)
+        if units:
+            found[i] = units
+    if min(months) not in found or max(months) not in found:
+        return None
+    combined = set().union(*found.values())
+    if len(combined) != 1:
+        return None
+    unit = next(iter(combined))
+    if unit.code not in {"celsius", "knot", "hPa", "mm", "percent", "hour"}:
+        return None
+    return set(months), unit
+
+
+def _heading_unit(fact: Record, labels: list[str], section: str, caption: str) -> tuple[Unit, str] | None:
+    """Use a statistical definition only in a plain period column with no printed unit."""
+    path = " ".join(fact["column_path"])
+    if not re.fullmatch(YEAR_PATTERN, normalize_for_search(_MARK.sub("", path)).strip()):
+        return None
+    row = normalize_for_search(" ".join(labels))
+    if not row or _CONTEXT["rate_change"].search(row) or re.search(r"%|٪", row):
+        return None
+    if _CONTEXT["life"].search(row) and _CONTEXT["year"].search(row):
+        return Unit("year", 1), "row"
+    for scope, text in (("row", row), ("section", section)):
+        if _CONTEXT["fertility"].search(text) and re.search(_ALIASES["births_per_woman"], text):
+            return Unit("births_per_woman", 1), scope
+        # Some reports print GW/H for annual electrical energy. Exclude power ramps.
+        if _CONTEXT["energy_notation"].search(text) and _CONTEXT["electricity"].search(text):
+            if not (
+                _CONTEXT["rate_change"].search(text)
+                or _CONTEXT["count"].search(row)
+                or (scope == "section" and _CONTEXT["per"].search(row))
+            ):
+                return Unit("GWh", 1), scope
+    if _CONTEXT["price_index"].search(section) and _CONTEXT["base_year"].search(section):
+        if not re.search(r"%|\b(?:rate|ratio|معدل|نسبة)\b", row):
+            return Unit("index_points", 1), "section"
+    numeric = Decimal(fact["numeric_value"])
+    if _CONTEXT["occupancy"].search(caption) and not _CONTEXT["rate_change"].search(caption):
+        if 1 < numeric <= 100 and not _CONTEXT["count"].search(row):
+            return Unit("percent", 1), "caption"
+    if numeric >= 0 and numeric == numeric.to_integral_value() and not _CONTEXT["per"].search(row):
+        if _CONTEXT["count"].search(row) and not MENTION.search(row):
+            return Unit("count", 1), "row"
+        title = re.sub(r"^\s*\d+\s*[-–.]\s*\d+\s+", "", caption)
+        if (
+            _CONTEXT["count"].search(title)
+            and not _CONTEXT["per"].search(title)
+            and not _CONTEXT["rate_change"].search(title)
+            and not MENTION.search(title)
+            and not re.search(r"\b(?:value|volume|amount|cost|average|قيمة|القيمة|تكلفة|حجم)\b", title)
+            and not re.search(r"(?<!\w)" + _SCALE_WORD + r"(?!\w)", title)
+            and not _parenthesized_units(title)
+        ):
+            return Unit("count", 1), "caption"
+        if _CONTEXT["notification"].search(caption) and _CONTEXT["case_group"].search(section):
+            return Unit("count", 1), "caption"
+    return None
+
+
+def _measurement(
+    fact: Record, labels: list[str], context_units: dict[Unit, str], caption: str = "",
+    strip_unit: Unit | None = None,
+) -> None:
     choices: dict[Unit, str] = {}
-    for source, texts in (("column", fact["column_path"]), ("row", labels)):
+    for source, texts, parse_unit in (("column", fact["column_path"], _unit), ("row", labels, _row_unit)):
         for text in texts:
-            if unit := _unit(text):
+            if unit := parse_unit(text):
                 choices[unit] = source
                 continue
             if _MIXED_CURRENCY.search(text):
                 return
-            for unit in _parenthesized_units(text):
+            for unit in _parenthesized_units(text, parse_unit):
                 choices[unit] = source
+    if unit := _temperature_unit(" ".join(labels)):
+        choices[unit] = "row"
+    if not choices and strip_unit and not context_units and not fact.get("unit"):
+        choices[strip_unit] = "month_header"
+        fact["unit_inferred"] = True
+    if not choices and _CONTEXT["duration"].search(caption) and any(
+        re.search(r"[/\\]\s*(?:hours?|ساعات)\s*$", line, re.I)
+        for label in fact["column_path"] for line in label.splitlines()
+    ) and all(u == Unit("count", 1) for u in context_units):
+        choices[Unit("hour", 1)] = "column"
     if fact["value"].strip().endswith(("%", "٪")):
         choices = {Unit("percent", 1): "cell"}
     elif fact.get("unit") in {"%", "٪"} or any(s.lstrip().startswith(("%", "٪")) for s in labels):
         choices = {
             Unit("percent", 1): "column" if "%" in normalize_for_search(" ".join(fact["column_path"])) else "row"
         }
-    elif not choices:
+    elif not choices and not context_units and not fact.get("unit"):
+        headings = _section_labels(fact)
+        if unit := _section_unit(headings):
+            if re.search(VOCABULARY["rate_pattern"], normalize_for_search(" ".join(labels))):
+                return
+            choices = {unit: "section"}
+        elif inferred := _heading_unit(fact, labels, normalize_for_search(" ".join(headings)), caption):
+            unit, source = inferred
+            choices = {unit: source}
+            fact["unit_inferred"] = True
+    if not choices:
         if re.search(VOCABULARY["rate_pattern"], normalize_for_search(" ".join([*labels, *fact["column_path"]]))):
             return
         choices = context_units
-        if not choices and not fact.get("unit") and (unit := _section_unit(fact)):
-            choices = {unit: "section"}
         if not choices and (unit := _unit(fact.get("unit", ""))):
             choices = {unit: "table"}
     # Combine a row scale with a single printed unit, never two distinct
@@ -283,10 +400,22 @@ def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Recor
     released = {p["id"]: p for p in passages if not p.get("requires_review")}
     paired = _paired_subjects(facts, {t["id"]: len(t["column_paths"]) for t in tables})
     inferred = {t["id"]: t.get("inferred_label_columns", []) for t in tables}
+    captions = {
+        t["id"]: normalize_for_search(" ".join(t.get("caption_text") or t.get("section_path", [])[-1:]))
+        for t in tables
+    }
     units = {}
     scoped = {}
+    strips = {}
     inside = defaultdict(list)
     for table in tables:
+        tid = table["id"]
+        previous = (table.get("part") or {}).get("previous_table_id")
+        if previous in captions:
+            captions[tid] = captions[previous]
+        if strip := _month_strip(table["column_paths"], captions[tid]):
+            columns, unit = strip
+            strips.update({(tid, col): unit for col in columns})
         # An in-grid unit may occupy a separate merged row above the body.
         # Only use labels that also survived in released row context.
         row = next((released[pid] for pid in table["passage_ids"] if pid in released), None)
@@ -335,6 +464,14 @@ def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Recor
             fact["row_labels"] = [
                 {"row": f["row"], "column": f["column"], "value": f["value"]} for f in paired[p["id"]]
             ]
+        # Some grid readers prepend the section to every stub. Keep it in
+        # section_labels, without duplicating its unit in the measured subject.
+        if fact.get("section_labels"):
+            headings = _section_labels(fact)
+            for i, label in enumerate(labels):
+                parent, _, leaf = label.partition(" · ")
+                if leaf.strip() and parent in headings:
+                    labels[i] = leaf
         _subjects(fact, labels)
         if labels and all(re.fullmatch(r"\s*\d+\s*(?:[-–]\s*\d+|\+)\s*", x) for x in labels):
             fact.update(subject_ar=labels[0], subject_en=labels[0])
@@ -353,7 +490,10 @@ def enrich_facts(passages: list[Record], facts: list[Record], tables: list[Recor
                 unit: key[1] for key in locations for scope, unit in scoped.get(key, {}).items() if scope in scopes
             }
             context_units = specific or context_units
-        _measurement(fact, labels, {} if "measure_row" in fact else context_units)
+        _measurement(
+            fact, labels, {} if "measure_row" in fact else context_units, captions.get(fact["table_id"], ""),
+            strips.get((fact["table_id"], fact["column"])),
+        )
         markers = _markers(" ".join(fact["column_path"]))
         if len(markers) == 1:
             marker = markers.pop()

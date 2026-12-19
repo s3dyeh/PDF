@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -52,7 +53,10 @@ def extract_pdf_document(path: Path, max_pages: int | None = None, start_page: i
     return result
 
 
-def extract_with_recovery(path: Path, max_pages: int | None = None, start_page: int = 1, *, retry_failed: bool = False) -> dict[str, Any]:
+def extract_with_recovery(
+    path: Path, max_pages: int | None = None, start_page: int = 1, *,
+    retry_failed: bool = False, native_series: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
     """Recover text only. The caller handles symbols once, after layout and OCR."""
     deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
     native = extract_pdf(path, max_pages=max_pages, start_page=start_page)
@@ -63,6 +67,8 @@ def extract_with_recovery(path: Path, max_pages: int | None = None, start_page: 
     # Full-page recovery cannot resolve a conflicting crop without bypassing
     # its independent reads. Leave those pages visible to the caller.
     pending = [n for n in unresolved if plans.get(n, {}).get("route") not in {"blank", "mixed"}]
+    if native_series:
+        pending = [n for n in pending if plans.get(n, {}).get("route") != "damaged_text" or not native_series(n)]
     if not pending:
         return native
     result = native

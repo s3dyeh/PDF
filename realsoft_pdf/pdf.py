@@ -193,14 +193,22 @@ class Table(Block):
     def preview_path(self) -> str:
         return "images/" + Path(self.filename).stem + ".png"
 
+    def _empty_display_columns(self) -> set[int]:
+        """Hide unused fields of generated panels without changing source cell coordinates."""
+        if self.cell_spans or self.header_row_count != 1 or len(self.cells) < 2:
+            return set()
+        populated = {c for row in self.cells[1:] for c, value in enumerate(row) if value.strip()}
+        return set(range(len(self.cells[0]))) - populated if populated else set()
+
     def html(self) -> str:
+        hidden = self._empty_display_columns()
         spans = {(r, c): (h, w) for r, c, h, w in self.cell_spans}
         covered = set()
         rows = []
         for i, row in enumerate(self.cells):
             cells = []
             for j, text in enumerate(row):
-                if (i, j) in covered:
+                if j in hidden or (i, j) in covered:
                     continue
                 height, width = spans.get((i, j), (1, 1))
                 attrs = f' rowspan="{height}"' if height > 1 else ""
@@ -234,7 +242,10 @@ class Table(Block):
             else "\n".join(r[col] for r in headers if col < len(r) and r[col])
             for col in range(width)
         ]
-        return _md_grid([labels, *self.cells[self.header_row_count :]])
+        rows = [labels, *self.cells[self.header_row_count :]]
+        if hidden := self._empty_display_columns():
+            rows = [[value for c, value in enumerate(row) if c not in hidden] for row in rows]
+        return _md_grid(rows)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -270,6 +281,9 @@ class Image(Block):
         if self.role == "map":
             return self.chart_data.get("method") != "legend_and_table"
         if self.role != "chart":
+            return False
+        if (self.chart_data.get("method") == "axis_only"
+                and self.chart_data.get("verified_ticks") and not self.chart_data.get("series")):
             return False
         return not self.chart_data.get("series") or any(s.get("requires_review") for s in self.chart_data["series"])
 
@@ -394,8 +408,17 @@ class Page:
                     mime = "jpeg" if block.data.startswith(b"\xff\xd8") else "png"
                     assets[ref] = f"data:image/{mime};base64," + b64encode(block.data).decode("ascii")
                     parts.append(f"![{alt}][{ref}]")
-                else:
+                elif asset_base_url:
                     parts.append(f"![{alt}]({_source('images/' + block.filename, asset_base_url)})")
+                elif isinstance(block, Image) and block.text.strip() and not block.visual_rows:
+                    # Preserve text that would otherwise only be readable in the image.
+                    text = number_text(block.text).strip()
+                    if chart and not block.chart_data.get("title"):
+                        text = "\n".join(lines[1:]).strip()
+                    if text:
+                        parts.append(escape(text, quote=False))
+                elif block.role == "source_page":
+                    parts.append(f"> {label}")
                 if chart:
                     if block.requires_review:
                         parts.append(f'> {ui("ui.check_the_chart_values_against_the")}.')
@@ -622,10 +645,12 @@ class ParseResult:
         extract_table_facts: bool = True,
         extract_triples: bool | None = None,
         generate: Callable[[str], str] | None = None,
+        table_resolver: Callable[[str], str] | None = None,
+        max_table_reviews: int = 8,
         build_index: bool = True,
         build_graph: bool = True,
     ) -> PreIngestionDocument:
-        """Prepare aligned evidence locally. Supply a JSON text generator to enable triples."""
+        """Build evidence. Optional table_resolver selects source-backed layout options only."""
         from .pre_ingestion import prepare
 
         if not extract_passages:
@@ -644,6 +669,8 @@ class ParseResult:
             build_index,
             max_chunk_tokens,
             build_graph,
+            table_resolver=table_resolver,
+            max_table_reviews=max_table_reviews,
         )
 
     def window(
@@ -754,7 +781,7 @@ class ParseResult:
         page_breaks: bool | None = None,
         embed_images: bool = False,
     ) -> str:
-        """Use relative assets in bundles and optional data references in single-file exports."""
+        """Omit images unless a caller explicitly requests embedding or an asset base URL."""
         if page_breaks is None:
             page_breaks = (
                 self.total_pages > 1

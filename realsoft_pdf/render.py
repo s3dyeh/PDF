@@ -388,7 +388,6 @@ def render(result: ParseResult, target: str, **options: Any) -> Any:
     """Render a single format. Use zip for a complete portable bundle."""
     key = normalize_format(target)
     if key in {"md", "markdown"}:
-        options.setdefault("embed_images", True)
         return result.markdown(**options)
     if key in {"json", "middle_json"}:
         return result.to_dict()

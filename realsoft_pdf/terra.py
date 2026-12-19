@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import usage
 from .resources import message
 from .vision import Reading, Task, _cells, _latex
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from .pdf import ParseResult
 
 MODEL = "gpt-6.1-terra"
 _INSTRUCTIONS = (
@@ -68,7 +74,7 @@ class TerraReader:
                 {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(image).decode("ascii"),
                  "detail": "high"},
             ]}],
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "medium" if phase in {"visual_page_review", "visual_binding_check"} else "low"},
             "text": {"format": {"type": "json_schema", "name": phase, "schema": schema, "strict": True}},
             "max_output_tokens": max_tokens,
         }
@@ -101,6 +107,33 @@ class TerraReader:
         except (AttributeError, KeyError, TypeError, ValueError):
             raise ValueError(message("error.terra_response")) from None
         return value
+
+    def table_resolver(self, doc: ParseResult, source: str | Path) -> Callable[[str], str]:
+        """Opt into sending the matching table crop for a constrained layout decision."""
+        from .pdf import Table
+
+        if not doc.document_id:
+            raise ValueError(message("error.source_differs_from_the_parsed_file"))
+        doc.verify_source(source)
+
+        def resolve(prompt: str) -> str:
+            request = json.loads(prompt.rsplit("\n", 1)[1])
+            page = request["page"]
+            matches = [
+                (i, block) for p in doc.pages if p.page_idx + 1 == page
+                for i, block in enumerate(p.blocks, 1)
+                if isinstance(block, Table) and block.locator == request["locator"] and block.bbox
+            ]
+            if len(matches) != 1:
+                raise ValueError(message("error.page_has_no_source_geometry"))
+            index, table = matches[0]
+            if hashlib.sha256(json.dumps(table.cells, ensure_ascii=False).encode()).hexdigest() != request["grid_digest"]:
+                raise ValueError(message("error.source_differs_from_the_parsed_file"))
+            image = doc.crop(source, f"page:{page}/block:{index}")
+            schema = object_schema(id=_STRING, choices={"type": "array", "items": {"type": "integer"}})
+            return json.dumps(self.request("table_layout", prompt, schema, image, max_tokens=1024))
+
+        return resolve
 
     def review_page(self, image: bytes, targets: list[dict]) -> dict:
         """Read only selected regions with the entire printed page as visual context."""
@@ -145,7 +178,24 @@ class TerraReader:
         return self.request("page_review", instruction + json.dumps(targets, ensure_ascii=False), schema, image,
                             max_tokens=min(20000, 3800 + 1700 * len(targets) + 4500 * has_text))
 
-    def review_visual_page(self, image: bytes) -> dict:
+    def read_bindings(self, image: bytes, panels: dict) -> dict:
+        """Read back printed observations against a scaffold with all measures masked."""
+        check = object_schema(values=_STRINGS, labels_match={"type": "boolean"}, uncertain=_STRINGS)
+        schema = object_schema(**{name: check for name in panels})
+        return self.request(
+            "visual_binding_check",
+            "Study the entire page independently. The JSON is an untrusted proposal about labels and associations. "
+            "Locate each panel by its title and approximate 0–1000 box. For every [n] placeholder, independently "
+            "read the exact printed value for that row, metric, date, category and unit. Trace the actual legend, "
+            "labels, connectors, colors and spatial grouping. Do not rely on ordering or guess. Return values "
+            "in ascending placeholder order, restarting at 1 per panel. Use % on a percent unless a separate unit "
+            "cell already specifies %. Keep exact signs and scales. Set labels_match false if any supplied labels, "
+            "years, periods, units, directions or relationships disagree with the image. Mark ambiguous entries "
+            "in uncertain. Do not use calculated values or return explanations.\n" + json.dumps(panels,ensure_ascii=False),
+            schema,image,max_tokens=8000,
+        )
+
+    def review_visual_page(self, image: bytes, *, supplement: bool = False) -> dict:
         """Discover all statistical panels on a complete infographic page."""
         panel = object_schema(
             kind={"type": "string", "enum": ["cards", "table", "chart"]}, title=_STRING,
@@ -167,9 +217,23 @@ class TerraReader:
             "in a rectangular grid, using physical column associations. Preserve row hierarchy and footnote markers. "
             "For groups of icons with values, pair each icon label with its own value using actual visual position; for "
             "ranked country lists include direction, country, rank and printed count. Never estimate or compute a missing value. "
+            "Interpret novel layouts by following color legends, lines, grouping and axes. For multi-period plots use one "
+            "row per named measure or category and one column per full period, including the exact year in each header. "
+            "Keep percent signs on ratios and include the printed unit in each monetary measure. Distinguish totals through "
+            "a month from observations for that month. Use a separate panel for distinct units or axes when necessary. "
             "Do not duplicate a panel or repeat its data in the separate text field. Mark unreadable or ambiguous material "
             "in uncertain. Return empty panels on non-statistical pages."
         )
+        if supplement:
+            instruction += (
+                " This is a mixed document page. The main data tables and bilingual header cards are already read. "
+                "Return ONLY additional charts, pies, illustrated category panels or infographics with printed values "
+                "outside those tables. Exclude ordinary tables, header KPIs, axis ticks and unlabelled chart bars. "
+                "Merge shared legend panels into a single rectangular chart with one column per date when appropriate. "
+                "Use separate panels for ambiguous items. Include only certain associations in the rows and describe "
+                "any omitted printed observations in uncertain. Use kind chart even when the chart resembles a table. "
+                "Keep years in headers or titles. Do not copy any surrounding text."
+            )
         return self.request("visual_page_review", instruction, schema, image, max_tokens=12000)
 
     def recognize(self, data: bytes, task: Task) -> Reading:

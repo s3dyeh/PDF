@@ -2,22 +2,149 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import replace
-import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .book import search_key
 from .digits import numeric_literal
 from .resources import VOCABULARY
 from .semantic_facts import _unit
-from .statistical_checks import year
+from .statistical_checks import literal_number, year
 from .tables import PdfGrid, StatisticalGrid, _PositionedWord, _ruled_value
+
+if TYPE_CHECKING:
+    from .pdf import Table
 
 _MONTHS = set(VOCABULARY["months_short"]) | set(VOCABULARY["months"])
 _MONTH_ORDER = {label: i for names in (VOCABULARY["months_short"], VOCABULARY["months"]) for i, label in enumerate(names)}
 _EPSILON = 1.0
 _MALFORMED_DECIMAL = re.compile(r"[+−-]?\d+[.,٫٬]{2,}\d+")
 _PRINTED_NUMBER = re.compile(r"[+−-]?\d[\d.,٫٬]*[%٪]?")
+
+
+def month_axis(paths: list[list[str]]) -> list[int]:
+    """Return a single contiguous run of distinct month columns."""
+    months = {}
+    for i, path in enumerate(paths):
+        labels = {
+            _MONTH_ORDER[token] for s in path for token in re.findall(r"[a-z]+", s.casefold()) if token in _MONTH_ORDER
+        }
+        if len(labels) == 1:
+            months[i] = next(iter(labels))
+    if len(months) < 3 or max(months) - min(months) + 1 != len(months):
+        return []
+    order = list(months.values())
+    if any(abs(b - a) != 1 for a, b in zip(order, order[1:])) or len(set(order)) != len(order):
+        return []
+    return list(months)
+
+
+def detached_percent(table: Table, words: list[_PositionedWord]) -> Table:
+    """Retain a paired percentage strip between a month axis and its first data row."""
+    paths = table.column_header_paths
+    if not paths or not table.bbox or table.requires_review:
+        return table
+    cols = month_axis(paths)
+    if not cols or any(_unit(v) for c in cols for v in paths[c]):
+        return table
+    left, top, right, bottom = table.bbox
+    inside = [w for w in words if left < w.x < right and top < w.y < bottom]
+    months = sorted((w for w in inside if _period(w.text) == "month"), key=lambda w: w.x)
+    if len(months) != len(cols) or max(w.y for w in months) - min(w.y for w in months) > 3:
+        return table
+    if any(w.text not in paths[c] for w, c in zip(months, cols, strict=True)):
+        return table
+    y = max(w.y for w in months)
+    first = min((w.y for w in inside if w.y > y and literal_number(w.text) is not None), default=None)
+    if first is None:
+        return table
+    strip = sorted((w for w in inside if y < w.y < first - 2), key=lambda w: w.x)
+    if len(strip) != 2 or abs(strip[0].y - strip[1].y) > 2:
+        return table
+    annotated = [p.copy() for p in paths]
+    for w, edge in zip(strip, (0, -1), strict=True):
+        if w.text not in {"(%)", "(٪)"} or abs(w.x - months[edge].x) > (months[-1].x - months[0].x) / (len(cols) - 1):
+            return table
+        annotated[cols[edge]].append(w.text)
+    return replace(table, column_header_paths=annotated)
+
+
+def repeated_year_columns(table: Table, words: list[_PositionedWord]) -> Table | None:
+    """Unpack repeated annual groups only if positions, literals and all printed totals agree."""
+    if table.header_row_count != 2 or len(table.cells) < 6 or not table.bbox or table.value_boxes or table.number_notes:
+        return None
+    head, dates, *body = table.cells
+    if len(head) < 4 or any(len(row) != len(head) for row in table.cells):
+        return None
+    groups = [v for v in head[1:-1] if v.strip()]
+    years = " ".join(dates[1:-1]).split()
+    if len(groups) < 2 or len(years) % len(groups) or not len(head) - 2 < len(years) <= 32:
+        return None
+    size = len(years) // len(groups)
+    if size < 2 or len(set(groups)) != len(groups) or len(set(years)) != size or not all(map(year, years)):
+        return None
+    if years[:size] * len(groups) != years or any(v.strip() for v in (dates[0], dates[-1])):
+        return None
+    has_unit = not any(body[0][1:]) and _unit(body[0][0]) is not None
+    data = body[int(has_unit) :]
+    if search_key(data[-1][0]) not in VOCABULARY["totals"]:
+        return None
+    rows = []
+    for row in data:
+        values = " ".join(row[1:-1]).split()
+        if not row[0] or not row[-1] or len(values) != len(years) or any(literal_number(s) is None for s in values):
+            return None
+        rows.append(values)
+    for column in zip(*rows, strict=True):
+        if sum(map(literal_number, column[:-1])) != literal_number(column[-1]):
+            return None
+    left, top, right, bottom = table.bbox
+    inside = [w for w in words if left < w.x < right and top < w.y < bottom]
+    numbers = sorted((w for w in inside if literal_number(w.text) is not None), key=lambda w: w.y)
+    width = len(years)
+    if len(numbers) != (len(data) + 1) * width:
+        return None
+    xs = sorted(w.x for w in numbers[:width])
+    gap = min(b - a for a, b in zip(xs, xs[1:]))
+    if gap < 5:
+        return None
+    # Axis titles must be centred on the corresponding groups in the native text layer.
+    for i, label in enumerate(groups):
+        center = (xs[i * size] + xs[(i + 1) * size - 1]) / 2
+        ink = {search_key(w.text) for w in inside if w.y < numbers[0].y and abs(w.x - center) < gap * size / 2}
+        if not set(search_key(label).split()) <= ink:
+            return None
+    for i, expected in enumerate([years, *rows]):
+        band = sorted(numbers[i * width : (i + 1) * width], key=lambda w: w.x)
+        if max(w.y for w in band) - min(w.y for w in band) > 2:
+            return None
+        if any(abs(w.x - x) > gap / 4 or w.text != v for x, w, v in zip(xs, band, expected, strict=True)):
+            return None
+        if i:
+            label = data[i - 1][0]
+            ink = sorted((w for w in inside if w.x < xs[0] - gap / 2 and abs(w.y - band[0].y) <= 3), key=lambda w: w.x)
+            if search_key(" ".join(w.text for w in ink)) != search_key(label):
+                return None
+    paths = [[head[0]], *[[groups[j // size], v] for j, v in enumerate(years)], [head[-1]]]
+    cells = [[head[0], *[groups[j // size] if not j % size else "" for j in range(width)], head[-1]], ["", *years, ""]]
+    if has_unit:
+        cells.append([body[0][0], *([""] * (width + 1))])
+    cells.extend([row[0], *vals, row[-1]] for row, vals in zip(data, rows, strict=True))
+    spans = [[0, 0, 2, 1], [0, width + 1, 2, 1], *[[0, i * size + 1, 1, size] for i in range(len(groups))]]
+    if has_unit:
+        spans.append([2, 0, 1, width + 2])
+    return replace(
+        table,
+        cells=cells,
+        column_header_paths=paths,
+        cell_spans=spans,
+        cell_styles={},
+        text="\n".join(" | ".join(r) for r in cells),
+        original_text=table.original_text or table.text,
+        requires_review=False,
+    )
 
 
 def _printed_value(text: str) -> bool:
@@ -274,7 +401,8 @@ def recover_positioned_grids(grids: list[PdfGrid], units: dict[int, dict[str, An
         if not packed_body(cells) or len(cells) != len(grid.cells):
             continue
         width = len(cells[0])
-        if any(len(row) != width for row in cells):
+        if (any(len(row) != width for row in cells) or len(grid.row_cells) != len(cells)
+                or any(len(row) != width for row in grid.row_cells)):
             continue
         axes = []
         for r, row in enumerate(cells):

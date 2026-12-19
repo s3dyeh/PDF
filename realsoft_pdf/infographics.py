@@ -140,7 +140,8 @@ def printed_comparisons(page: pymupdf.Page) -> list[PrintedComparison]:
         return []
     labels = [span for span in spans if all(char.isalpha() or char.isspace() for char in span.text)]
     result = []
-    for first, second in _bar_pairs(bars):
+    pairs = _bar_pairs(bars)
+    for first, second in pairs:
         top, year_a, value_a = first
         bottom, year_b, value_b = second
         (later, value_later), (earlier, value_earlier) = sorted(
@@ -174,10 +175,21 @@ def printed_comparisons(page: pymupdf.Page) -> list[PrintedComparison]:
             label for label in labels if top.y0 <= _middle(label.box) <= bottom.y1 + 36
             and 4 <= direction * (label.box.x0 - rate.box.x1 if direction > 0 else label.box.x1 - rate.box.x0) <= 94
         ), key=lambda label: label.box.y0)
+        band = top | bottom
+        peers = [a | b for (a, *_), (b, *_) in pairs if abs(_middle(a | b) - _middle(band)) <= 8]
+        if len(peers) > 1:
+            # A label between two bars can be on the far side of the next
+            # flag. Use a one-to-one assignment across the complete band.
+            peers.sort(key=lambda b: b.x0)
+            captions = sorted((s for s in labels if band.y0 < _middle(s.box) < band.y1), key=lambda s: s.box.x0)
+            if len(captions) == len(peers):
+                aligned = list(zip(peers, captions, strict=True))
+                if (all(4 <= b.x0 - s.box.x1 <= 115 for b, s in aligned)
+                        or all(4 <= s.box.x0 - b.x1 <= 115 for b, s in aligned)):
+                    names = [captions[peers.index(band)]]
         if not names:
             # A flag and its text label can sit on the end opposite the
             # change badge. Pair only a label that intersects the bar band.
-            band = top | bottom
             names = [label for label in labels if band.y0 < _middle(label.box) < band.y1 and (
                 4 <= band.x0 - label.box.x1 <= 115 if direction > 0 else 4 <= label.box.x0 - band.x1 <= 115
             )]

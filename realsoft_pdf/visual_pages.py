@@ -6,6 +6,7 @@ import hashlib
 import re
 from collections import Counter
 from dataclasses import replace
+from decimal import Decimal
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -14,8 +15,12 @@ import pymupdf
 from . import usage
 from .book import search_key
 from .pdf import Block, Image, Page, Table
-from .positioned_visual import PositionedVisual
+from .positioned_visual import PositionedVisual, Span
+from .resources import VOCABULARY, catalog
+from .semantic_facts import monetary_unit
 from .statistical_checks import literal_number
+from .terra import TerraReader
+from .visual_comparisons import ComparisonVerifier
 
 Record = dict[str, Any]
 Rect = pymupdf.Rect
@@ -23,7 +28,7 @@ _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 _NUMBER = re.compile(r"(?<!\d)[+-]?\s*\d+(?:,\d{3})*(?:\.\d+)?(?!\d)")
 
 
-def _numeric(text: str):
+def _numeric(text: str) -> Decimal | None:
     value = text.strip().lstrip("▲▼▬↑↓ ").strip().replace("- ", "-").replace("+ ", "+")
     return literal_number(value.strip("()"))
 
@@ -44,14 +49,28 @@ def visual_review_reason(native: pymupdf.Page, page: Page, visual: PositionedVis
     return None
 
 
+def _valid_headers(kind: str, headers: list[str], rows: list[list[str]]) -> bool:
+    blank = [i for i, header in enumerate(headers) if not header.strip()]
+    if not blank:
+        return True
+    # A printed row-label column can have an empty corner above it. Keep
+    # the physical column and require labelled numeric series on its side.
+    if kind != "table" or len(blank) != 1 or blank[0] not in (0, len(headers) - 1) or len(rows) < 2:
+        return False
+    label = blank[0]
+    return all(any(ch.isalpha() for ch in row[label])
+               and any(literal_number(v) is not None for c, v in enumerate(row) if c != label) for row in rows)
+
+
 def _panel_valid(panel: Record) -> bool:
     box, headers, rows = panel.get("bbox"), panel.get("headers"), panel.get("rows")
     return (panel.get("kind") in {"cards", "table", "chart"} and isinstance(panel.get("title"), str)
             and bool(panel["title"].strip()) and isinstance(box, list) and len(box) == 4
             and all(type(v) is int and 0 <= v <= 1000 for v in box) and box[0] < box[2] and box[1] < box[3]
-            and isinstance(headers, list) and len(headers) >= 2 and all(isinstance(v, str) and v.strip() for v in headers)
+            and isinstance(headers, list) and len(headers) >= 2 and all(isinstance(v, str) for v in headers)
             and isinstance(rows, list) and bool(rows) and all(isinstance(row, list) and len(row) == len(headers)
-                and all(isinstance(v, str) for v in row) for row in rows))
+                and all(isinstance(v, str) for v in row) for row in rows)
+            and _valid_headers(panel["kind"], headers, rows))
 
 
 def _box(panel: Record, page: Rect) -> Rect:
@@ -71,7 +90,7 @@ def _label_matches(expected: set[str], words: set[str]) -> bool:
                                       for b in words) for a in expected) >= max(1, (len(expected) * 2 + 2) // 3)
 
 
-def _verified_cards(panel: Record, local) -> bool:
+def _verified_cards(panel: Record, local: list[Span]) -> bool:
     """Associate card labels and comparison values with their own positioned primary value."""
     if panel["headers"][:5] != ["المؤشر", "القيمة", "الوحدة", "الفترة", "المقارنة"]:
         return False
@@ -85,7 +104,6 @@ def _verified_cards(panel: Record, local) -> bool:
     if len({tuple(s.box) for s in anchors}) != len(anchors):
         return False
     for i, (label, value, unit, period, comparison) in enumerate(panel["rows"]):
-        anchor = anchors[i]
         # Values in side-by-side cards share baselines; values in stacked cards
         # share x. Assign the text by its nearest primary value on both axes.
         members = [s for s in local if min(range(len(anchors)), key=lambda j: (1.5 * (s.x - anchors[j].x)) ** 2 + (s.y - anchors[j].y) ** 2) == i]
@@ -103,12 +121,32 @@ def _verified_cards(panel: Record, local) -> bool:
     return True
 
 
-def verified_native_grid(native: pymupdf.Page, panel: Record, spans) -> bool:
+def verified_native_grid(native: pymupdf.Page, panel: Record, spans: list[Span]) -> bool:
     """Only release regular rows independently matched to positioned native labels and values."""
     box = _box(panel, native.rect) + (-8, -8, 8, 8)
     local = [s for s in spans if box.contains(pymupdf.Point(s.x, s.y))]
+    # A single dial often prints its label above the number, on a different baseline.
+    if len(panel["rows"]) == 1 and panel["kind"] == "chart":
+        row = panel["rows"][0]
+        if len(row) == 2 or len(row) == 5 and row[2:] == ["%", "", ""]:
+            value = literal_number(row[1])
+            numbers = [s.number for s in local if s.number is not None]
+            if (value is not None and numbers == [value] and ("%" in row[1] or row[2:3] == ["%"])
+                    and any("%" in s.text for s in local)
+                    and _label_matches(_tokens(row[0]), _tokens(" ".join(s.text for s in local)))):
+                return True
     if panel["kind"] == "cards":
         return _verified_cards(panel, local)
+    # For an untitled label column, verify each value under its printed
+    # heading. A row-level bag of numbers would also accept swapped columns.
+    series = {}
+    if any(not h.strip() for h in panel["headers"]):
+        for c, header in enumerate(panel["headers"]):
+            if header.strip():
+                candidates = [s for s in local if search_key(s.text) == search_key(header)]
+                if len(candidates) != 1:
+                    return False
+                series[c] = candidates[0]
     previous_y = -1.0
     for row in panel["rows"]:
         numbers = [_numeric(cell) for cell in row if _numeric(cell) is not None]
@@ -119,6 +157,12 @@ def verified_native_grid(native: pymupdf.Page, panel: Record, spans) -> bool:
         matches = []
         for anchor in candidates:
             band = [s for s in local if abs(s.y - anchor.y) <= max(12, anchor.size)]
+            if series and not all(
+                any(s.y > heading.y and abs(s.x - heading.x) <= max(12, s.size)
+                    and s.number is not None and s.number == literal_number(row[c]) for s in band)
+                for c, heading in series.items()
+            ):
+                continue
             values = [_numeric(s.text) for s in band]
             words = _tokens(" ".join(s.text for s in band))
             if all(values.count(v) >= numbers.count(v) for v in set(numbers)) and len(labels & words) >= max(1, (len(labels) + 1) // 2):
@@ -148,7 +192,7 @@ def _verified_existing_table(native: pymupdf.Page, page: Page, panel: Record) ->
     return False
 
 
-def _native_panel_values(native: pymupdf.Page, panel: Record, spans) -> bool:
+def _native_panel_values(native: pymupdf.Page, panel: Record, spans: list[Span]) -> bool:
     """Independently confirm the printed observations, even when axis labels are outlines."""
     box = _box(panel, native.rect) + (-8, -8, 8, 8)
     available = Counter(_numeric(s.text) for s in spans if box.contains(pymupdf.Point(s.x, s.y)) and _numeric(s.text) is not None)
@@ -163,12 +207,28 @@ def _same_panel(a: Record, b: Record, page: Rect) -> bool:
     first, second = _box(a, page), _box(b, page)
     if (first & second).get_area() < 0.75 * min(first.get_area(), second.get_area()):
         return False
-    def key(row):
+    # Two independent readings of a labelled share diagram may use
+    # different bilingual headers or read the icons in a different order.
+    if len(a["headers"]) == 2 and len(a["rows"]) >= 3 and a["kind"] == "chart":
+        def shares(panel: Record) -> dict[Decimal, set[str]]:
+            pairs = {}
+            for label, value in panel["rows"]:
+                number = _numeric(value)
+                if not value.endswith("%") or number is None or not 0 <= number <= 100 or number in pairs:
+                    return {}
+                pairs[number] = {search_key(part) for part in label.split("/") if part.strip()}
+            return pairs
+        x, y = shares(a), shares(b)
+        if x and x.keys() == y.keys() and abs(sum(x) - 100) <= 1 and all(x[k] & y[k] for k in x):
+            return True
+    if [search_key(h) for h in a["headers"]] != [search_key(h) for h in b["headers"]]:
+        return False
+    def key(row: list[str]) -> tuple[str, ...]:
         return tuple(str(number) if (number := _numeric(value)) is not None else search_key(value) for value in row)
     return Counter(map(key, a["rows"])) == Counter(map(key, b["rows"]))
 
 
-def request_visual_page(native: pymupdf.Page, page: Page, reader) -> Record:
+def request_visual_page(native: pymupdf.Page, page: Page, reader: TerraReader) -> Record:
     """Call the configured consumer's reader once with the complete page, retaining the response."""
     zoom = min(2.5, 2600 / max(native.rect.width, native.rect.height))
     image = native.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), colorspace=pymupdf.csRGB, alpha=False).tobytes("png")
@@ -188,14 +248,41 @@ def request_visual_page(native: pymupdf.Page, page: Page, reader) -> Record:
     return {**record, "status": "partial" if response.get("uncertain") else "candidate", "result": response}
 
 
-def confirm_visual_panels(native: pymupdf.Page, page: Page, record: Record, reader) -> Record:
+def _verified_panels(native: pymupdf.Page, page: Page, panels: list[Record]) -> tuple[dict[int, Record], set[int]]:
+    visual = PositionedVisual(native)
+    verifier = ComparisonVerifier(visual)
+    accepted = {}
+    conflicts = set()
+    for i, panel in enumerate(panels):
+        box = _box(panel, native.rect) + (-8, -8, 8, 8)
+        comparison = verifier.check(panel, box)
+        if comparison:
+            accepted[i] = comparison
+        elif verifier.applies(panel):
+            # A second model reading must never override contradictory legend evidence.
+            conflicts.add(i)
+        elif verified_native_grid(native, panel, visual.spans) or _verified_existing_table(native, page, panel):
+            accepted[i] = panel
+    return accepted, conflicts
+
+
+def confirm_visual_panels(native: pymupdf.Page, page: Page, record: Record, reader: TerraReader) -> Record:
     """Retry only a page with native numbers but unresolved graphical labels or units."""
     if record.get("status") != "candidate":
         return record
     panels = record["result"]["panels"]
     spans = PositionedVisual(native).spans
+    verified, conflicts = _verified_panels(native, page, panels)
+    if isinstance(reader, TerraReader) and reader.page_context:
+        from .visual_bindings import verify_bindings
+
+        check = verify_bindings(native, reader, panels, [
+            i for i in range(len(panels)) if i not in verified and i not in conflicts
+        ])
+        if check:
+            return {**record, "panel_confirmation": check, "confirmed_panels": check["confirmed_panels"]}
     pending = [i for i, panel in enumerate(panels) if panel["kind"] in {"chart", "cards"}
-               and not verified_native_grid(native, panel, spans) and _native_panel_values(native, panel, spans)]
+               and i not in verified and i not in conflicts and _native_panel_values(native, panel, spans)]
     if not pending:
         return record
     confirmation = request_visual_page(native, page, reader)
@@ -209,12 +296,35 @@ def confirm_visual_panels(native: pymupdf.Page, page: Page, record: Record, read
 
 def _grid(panel: Record, page_headings: list[str], reference_year: int | None = None) -> tuple[list[list[str]], list[list[str]]]:
     headers = panel["headers"].copy()
+    # Keep the original blank corner in the review record. Give its verified
+    # row labels a dimension name for Markdown and retrieval.
+    for i, header in enumerate(headers):
+        if not header.strip():
+            headers[i] = (VOCABULARY["category_header_ar"] if re.search("[ء-ي]", panel["title"])
+                          else catalog("en")["evidence.category_bilingual"])
     rows = [row.copy() for row in panel["rows"]]
+    if [h.casefold() for h in headers] == ["indicator", "value", "unit", "period", "comparison"]:
+        for row in rows:
+            if row[2] == "%" and literal_number(row[1]) is not None and not row[1].endswith("%"):
+                row[1] += "%"
     paths = [[h] for h in headers]
-    periods = set(_YEAR.findall(panel["title"] + " " + " ".join(page_headings)))
+    period_text = " ".join([panel["title"], *page_headings, *panel.get("notes", [])])
+    periods = set(_YEAR.findall(period_text))
+    quarters = set(re.findall(r"الربع\s+(?:الأول|الثاني|الثالث|الرابع)|\bQ[1-4]\b", period_text, re.I))
+    # Units printed on a stub header describe the observations, not their labels.
+    stub = re.fullmatch(r"(.+?)\s*\(([^()]+)\)", headers[0])
+    if stub and monetary_unit(stub[2]) and all(_YEAR.search(h) for h in headers[1:]):
+        headers[0] = stub[1]
+        paths[0] = [stub[1]]
+        for row in rows:
+            if row[0] and not monetary_unit(row[0]):
+                row[0] += " (" + stub[2] + ")"
     if not periods and reference_year:
         periods.add(str(reference_year))
     for c, header in enumerate(headers):
+        years = _YEAR.findall(header)
+        if len(years)==1 and re.search(r"الربع|quarter|\bQ[1-4]",header,re.I):
+            paths[c] = [years[0],header.replace(years[0],"").strip(" -/()")]
         if header in {"الفترة", "السنة", "Period", "Year"}:
             for row in rows:
                 if re.fullmatch(r"(?:عام\s*)?(?:19|20)\d{2}\s*م?", row[c]):
@@ -225,9 +335,9 @@ def _grid(panel: Record, page_headings: list[str], reference_year: int | None = 
         if "نسبة التغير" in header and "%" not in header:
             headers[c] += " (%)"
             paths[c] = [headers[c]]
-        if c and header not in {"الفترة", "السنة", "الترتيب", "Rank"} and len(periods) == 1 and panel["kind"] != "cards" and not _YEAR.findall(header):
+        if c and not any(_YEAR.search(h) for h in headers) and header not in {"الفترة", "السنة", "العام", "الترتيب", "Rank"} and len(periods) == 1 and panel["kind"] != "cards" and not _YEAR.findall(header):
             if all(_numeric(row[c]) is not None for row in rows):
-                paths[c] = [next(iter(periods)), headers[c]]
+                paths[c] = [next(iter(periods)), *sorted(quarters if len(quarters)==1 else ()), headers[c]]
         for row in rows:
             if _numeric(row[c]) is not None and (row[c][:1] in "▲▼▬↑↓" or re.match(r"^[+-]\s+\d", row[c])):
                 row[c] = row[c].lstrip("▲▼▬↑↓ ").strip().replace("- ", "-").replace("+ ", "+")
@@ -236,21 +346,82 @@ def _grid(panel: Record, page_headings: list[str], reference_year: int | None = 
     return [headers, *rows], paths
 
 
+def _observations(table: Table) -> dict[tuple[int, int], tuple[str, Decimal, bool]]:
+    """Match columns and transposed year rows without treating a year as an observation."""
+    if not table.cells or not table.header_row_count:
+        return {}
+    header = table.cells[table.header_row_count - 1]
+    years = {c for c, v in enumerate(header) if v.strip().casefold() in {"year", "السنة", "العام"}}
+    result = {}
+    for r, row in enumerate(table.cells[table.header_row_count:], table.header_row_count):
+        period = next((row[c] for c in years if c < len(row) and _YEAR.fullmatch(row[c])), "")
+        for c, cell in enumerate(row):
+            number = literal_number(cell)
+            if c in years or number is None:
+                continue
+            label = header[c].strip() if c < len(header) else ""
+            change = label.casefold() in {"change", "التغير", "reported change magnitude", "مقدار التغير المنشور"}
+            axis = label if _YEAR.fullmatch(label) else period
+            result[r, c] = ("change" if change else axis, abs(number) if change else number,
+                            cell.strip().endswith(("%", "٪")))
+    return result
+
+
+def _keep_local_tables(page: Page, blocks: list[Block]) -> list[Table]:
+    """A withheld panel or omitted row cannot displace reliable local observations."""
+    replacements = [(t, Counter(_observations(t).values())) for t in blocks if isinstance(t, Table) and not t.requires_review]
+    retained = []
+    for table in page.tables:
+        if (table.requires_review or not table.header_row_count or len(table.cells) <= table.header_row_count
+                or len(table.cells[0]) < 2):
+            continue
+        values = _observations(table)
+        if not values:
+            continue
+        covered = set()
+        for t, available in replacements:
+            if not t.bbox or not table.bbox:
+                continue
+            first, second = Rect(t.bbox), Rect(table.bbox)
+            if (first & second).get_area() < 0.5 * min(first.get_area(), second.get_area()):
+                continue
+            for coord, value in values.items():
+                if coord not in covered and available[value] > 0:
+                    covered.add(coord)
+                    available[value] -= 1
+        if not covered:
+            retained.append(table)
+        elif len(covered) < len(values):
+            # Preserve coordinates, labels and years. The complete original
+            # remains in original_blocks, including cells already released.
+            cells = [row.copy() for row in table.cells]
+            for r, c in covered:
+                cells[r][c] = ""
+            retained.append(replace(table, cells=cells, original_text=table.text,
+                                    text="\n".join(" | ".join(row) for row in cells)))
+    return retained
+
+
 def apply_visual_page(native: pymupdf.Page, page: Page, record: Record, *, approved: set[int] | None = None) -> tuple[Page, list[Record]]:
     """Show the reconstructed panels and keep original extraction plus complete visual provenance.
 
     Unverified model panels remain visible for review and are withheld from numeric indexing.
-    A partial response cannot replace native data. Explicit approval is supplied by an
+    A footnote warning does not invalidate independently verified rows. Explicit approval is supplied by an
     independent page reviewer, never taken from the model response.
     """
     result = record.get("result", {})
     panels = result.get("panels", [])
-    if record.get("status") != "candidate" or result.get("uncertain") or not panels or not all(_panel_valid(p) for p in panels):
+    warnings = result.get("uncertain", [])
+    footnote_only = bool(warnings) and all(isinstance(w, str) and re.search(r"حاشية|footnote", w, re.I)
+                                           and not re.search(r"\d", w) for w in warnings)
+    if (record.get("status") not in {"candidate", "partial"} or (warnings or record.get("status") == "partial") and not footnote_only
+            or not panels or not all(_panel_valid(p) for p in panels)):
         return page, [record]
+    verified = {}
     if approved is None:
-        spans = PositionedVisual(native).spans
-        approved = {i for i, panel in enumerate(panels) if verified_native_grid(native, panel, spans) or _verified_existing_table(native, page, panel)}
-        approved.update(record.get("confirmed_panels", []))
+        verified, conflicts = _verified_panels(native, page, panels)
+        approved = set(verified)
+        approved.update(set(record.get("confirmed_panels", [])) - conflicts)
         method = "positioned_native_row_verification"
     else:
         method = "independent_full_page_visual_reading"
@@ -258,11 +429,20 @@ def apply_visual_page(native: pymupdf.Page, page: Page, record: Record, *, appro
     prefix = f"page:{number}:visual-panel"
     headings = [s for s in result.get("headings", []) if isinstance(s, str) and s.strip()]
     blocks = [Block(number, f"{prefix}:heading:{i}", None, text, role="paragraph_title") for i, text in enumerate(headings, 1)]
-    records = [{**record, "status": "verified" if len(approved) == len(panels) else "candidate", "approved_panels": sorted(approved),
+    pending = [{"panel": i, **cell} for i, p in verified.items() for cell in p.get("pending_cells", [])]
+    complete = len(approved) == len(panels) and not pending
+    records = [{**record, "status": "verified" if complete else "candidate", "approved_panels": sorted(approved),
+                "requires_review": not complete or bool(warnings), "pending_cells": pending,
                 "original_blocks": [b.to_dict() for b in page.blocks], "original_text": page.text}]
     for i, panel in enumerate(panels):
+        panel = verified.get(i, panel)
         locator = f"{prefix}:{i + 1}"
         cells, paths = _grid(panel, headings, record.get("reference_year"))
+        units = [note for note in panel.get("notes", []) if monetary_unit(note)]
+        if len(units) == 1:
+            for column, path in enumerate(paths):
+                if _YEAR.fullmatch(cells[0][column]):
+                    path.append(units[0])
         box = tuple(_box(panel, native.rect))
         blocks.append(Block(number, locator + ":title", None, panel["title"], role="caption"))
         blocks.append(Table(number, locator, box, "\n".join(" | ".join(row) for row in cells), cells, 1, paths,
@@ -273,9 +453,14 @@ def apply_visual_page(native: pymupdf.Page, page: Page, record: Record, *, appro
         if i in approved:
             kind = "card" if panel["kind"] == "cards" else panel["kind"]
             panel_method = "repeated_full_page_review_with_native_values" if i in record.get("confirmed_panels", []) else method
+            if "pending_cells" in panel:
+                panel_method = "positioned_color_legend"
             records.append({"locator": locator, "task": kind, "status": "verified", "model": record.get("model"),
                             "page": number, "scope": "page", "image_sha256": record.get("image_sha256"),
                             "verified_grid": {"locator": locator, "source_kind": kind, "method": panel_method, "cells": cells}})
+    retained = _keep_local_tables(page, blocks)
+    records[0]["retained_local_tables"] = [table.locator for table in retained]
+    blocks.extend(retained)
     printed = page.printed_page
     for i, text in enumerate(result.get("text", [])):
         if text.strip().isdigit() and len(text.strip()) <= 3:
@@ -287,5 +472,86 @@ def apply_visual_page(native: pymupdf.Page, page: Page, record: Record, *, appro
     blocks.append(Image(number, f"{prefix}:source", tuple(native.rect), "", f"page-{number:04d}-visual-source.jpg",
                         pix.width, pix.height, pix.tobytes("jpeg", jpg_quality=83), role="page_preview"))
     plan = {**page.processing, "visual_page_review": {**page.processing.get("visual_page_review", {}),
-            "required": len(approved) != len(panels), "status": records[0]["status"], "panels": len(panels), "verified_panels": len(approved)}}
+            "required": not complete, "status": records[0]["status"], "panels": len(panels), "verified_panels": len(approved),
+            "warnings": warnings, "pending_cells": pending}}
     return replace(page, blocks=blocks, text="\n\n".join(b.text for b in blocks if b.text), printed_page=printed, processing=plan), records
+
+
+def supplement_visuals(native: pymupdf.Page, page: Page, reader: TerraReader, targets: list[Record]) -> tuple[Page,list[Record]]:
+    """Keep native grids on mixed pages. Ask only for unbound printed observations."""
+    zoom = min(2.5,2600/max(native.rect.width,native.rect.height))
+    image = native.get_pixmap(matrix=pymupdf.Matrix(zoom,zoom),alpha=False).tobytes("png")
+    number = page.page_idx+1
+    record:Record = {"locator":f"page:{number}:visual-page-review","page":number,"task":"visual_page",
+        "image_sha256":hashlib.sha256(image).hexdigest(),"model":reader.model,"scope":"page","supplement":True,
+        "requires_review":True,"status":"incomplete"}
+    try:
+        response = usage.visual_request("page",number,lambda:reader.review_visual_page(image,supplement=True))
+    except (OSError, RuntimeError, ValueError) as exc:
+        return page,[{**record,"reason":"request_failed","error":type(exc).__name__}]
+    record["result"]=response
+    if not isinstance(response,dict) or not isinstance(response.get("panels"),list):
+        return page,[record]
+    panels=response["panels"]
+    if not panels or not all(isinstance(p,dict) and _panel_valid(p) for p in panels):
+        return page,[{**record,"reason":"no_printed_observations" if not panels else "invalid_panel_grid"}]
+    valid=[]
+    for panel in panels:
+        if panel["kind"]=="table":
+            continue
+        bounds=_box(panel,native.rect)
+        if any((bounds & _box(other,native.rect)).get_area()>.7*bounds.get_area() and
+               panel["rows"]==other["rows"] for other in valid):
+            continue
+        if any(t.bbox and ":native:" in t.locator and (bounds&Rect(t.bbox)).get_area()>.5*bounds.get_area()
+               for t in page.tables):
+            continue
+        valid.append(panel)
+    if not valid:
+        return page,[{**record,"reason":"no_additional_panel"}]
+    from .visual_bindings import verify_bindings
+
+    check=verify_bindings(native,reader,valid,list(range(len(valid))))
+    accepted=set(check.get("confirmed_panels",[]))
+    # Retain conflicting readings for audit. Do not replace a local table by a
+    # model restatement or restore an observation contradicted by the legend.
+    _,conflicts=_verified_panels(native,page,valid)
+    accepted-=conflicts
+    from .vector_evidence import reconcile_unplaced
+
+    for i in sorted(accepted):
+        if response.get("uncertain"):
+            valid[i]=reconcile_unplaced(native,valid[i],_box(valid[i],native.rect))
+        panel=valid[i]
+        if len(panel["headers"])==2 and re.search(r"\brate\b|نسبة",panel["title"],re.I):
+            repeat=check["readings"][f"panel_{i}"]["values"]
+            if len(repeat)==len(panel["rows"]) and all(s.endswith("%") for s in repeat):
+                valid[i]={**panel,"rows":[[row[0],s] for row,s in zip(panel["rows"],repeat,strict=True)]}
+    record.update(status="candidate",confirmed_panels=sorted(accepted),panel_confirmation=check,
+                  result={**response,"panels":valid},original_response=response)
+    if not accepted:
+        return page,[record]
+    # Per-panel checks isolate uncertain siblings. Only release individually
+    # re-read cells with unambiguous labels and complete literal support.
+    clean={**record,"result":{**record["result"],"uncertain":[],"headings":[],"text":[]}}
+    built,logs=apply_visual_page(native,replace(page,blocks=[]),clean,approved=accepted)
+    logs[0].update(original_blocks=[b.to_dict() for b in page.blocks],original_text=page.text,result=record["result"])
+    for r in logs[1:]:
+        panel=valid[int(r["locator"].rsplit(":",1)[1])-1]
+        if panel.get("vector_links"):
+            r["verified_grid"].update(method="native_vector_area_and_legend_with_printed_values", vector_links=panel["vector_links"])
+    verified={r["locator"] for r in logs[1:]}
+    extra=[b for b in built.blocks if any(b.locator==loc or b.locator.startswith(loc+":") for loc in verified)]
+    covered=[Rect(b.bbox) for b in extra if isinstance(b,Table) and b.bbox]
+    remove={a["locator"] for a in targets if a.get("bbox") and
+            (a["role"]=="chart" or "no_data_rows" in a.get("review_reasons",[])) and
+            any((Rect(a["bbox"])&box).get_area()>.48*min(Rect(a["bbox"]).get_area(),box.get_area()) for box in covered)}
+    if len(accepted)==len(valid):
+        remove.update(b.locator for b in page.images if b.role=="chart" and b.bbox and
+                      any((Rect(b.bbox)&box).get_area()>.65*Rect(b.bbox).get_area() for box in covered))
+    blocks=[b for b in page.blocks if b.locator not in remove]+extra
+    plan={**page.processing,"visual_page_review":built.processing["visual_page_review"]}
+    if response.get("uncertain"):
+        plan["visual_page_review"].update(required=True,warnings=response["uncertain"])
+        logs[0].update(status="partial",requires_review=True)
+    return replace(page,blocks=blocks,text="\n\n".join(b.text for b in blocks if b.text),processing=plan),logs

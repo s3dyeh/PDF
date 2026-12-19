@@ -756,13 +756,27 @@ def _parse_pages(
     reader_available = vision is not None or terra_enabled
     deferred = fallback and reader_available
     page_vision = None if auto or fallback or review_only else vision
+    from .annual_series import prepare, recover_series
+
+    prepared = {}
+
+    def native_series(number: int) -> bool:
+        found = prepare(pdf[number - 1])
+        if not found:
+            return False
+        prepared[number] = found
+        return True
+
     for start, end in ((i, min(i + batch_size - 1, b)) for a, b in ranges for i in range(a, b + 1, batch_size)):
         if ocr_mode == "ocr":
             from .recovery import extract_local
 
             result = extract_local(source, list(range(start, end + 1)), force_ocr=True)
         elif ocr_mode == "auto":
-            result = extract_with_recovery(source, start_page=start, max_pages=end - start + 1, retry_failed=page_context)
+            result = extract_with_recovery(
+                source, start_page=start, max_pages=end - start + 1, retry_failed=page_context,
+                native_series=native_series if not needs_vision else None,
+            )
         else:
             result = extract_pdf(source, start_page=start, max_pages=end - start + 1, allow_ocr=False)
         if not result["ok"]:
@@ -848,6 +862,14 @@ def _parse_pages(
     # Check all extracted matrices before filtering for visual review.
     references = frozenset(ref for p in pages for image in p.images for ref in image.source_tables)
     pages = [validate_page(pdf[p.page_idx], p, image_analysis, cited=references) for p in pages]
+    if ocr_mode != "ocr" and not needs_vision:
+        pages = [recover_series(pdf[p.page_idx], p, references, prepared.get(p.page_idx + 1)) for p in pages]
+    if image_analysis and ocr_mode != "ocr" and tier != "flash":
+        from .monthly_tables import recover_statistics
+        from .periodic_layout import recover_periodic
+
+        pages = [recover_statistics(pdf[p.page_idx], p) for p in pages]
+        pages = [recover_periodic(pdf[p.page_idx], p, references) for p in pages]
     result = ParseResult(pages, total, tier, ocr_mode, document_id=document_id)
     if not image_analysis:
         return result

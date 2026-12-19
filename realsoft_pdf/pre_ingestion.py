@@ -25,7 +25,9 @@ from .evidence_search import prepare_search_text, search_facts, search_passages
 from .evidence_text import extract_relations, passages, sentence_spans
 from .hierarchy import continuation_heading, flat_continuation, numbered_hierarchy, table_part
 from .knowledge_graph import Graph, build_knowledge_graph, related_facts
+from .layout_review import LayoutReview, apply_sections
 from .pdf import Block, Formula, Image, Page, ParseResult, QRCode, Table
+from .periodic_layout import refine_periods, split_change_period
 from .rag_markdown import SEPARATOR, rag_markdown
 from .rag_partition import RagChunking
 from .resources import VOCABULARY, YEAR_PATTERN, message
@@ -46,7 +48,12 @@ from .statistical_checks import (
 from .table_metadata import table_profiles
 from .table_quality import CONFIDENCE_POLICY, TableQuality, assess_tables
 from .table_sections import (
-    complete_year_spans, currency_sections, range_dimensions, repair_headers, section_paths, wrapped_sections,
+    complete_year_spans,
+    currency_sections,
+    range_dimensions,
+    repair_headers,
+    section_paths,
+    wrapped_sections,
 )
 
 _ID_DIGEST_LENGTH = 32
@@ -393,22 +400,23 @@ def _headers(table: Table, start: int, end: int) -> list[list[str]]:
     return paths
 
 
+def _heading_script(value: str) -> str:
+    latin = bool(re.search("[A-Za-z]", value))
+    arabic = bool(re.search("[ء-ي]", value))
+    return "ar" if arabic and not latin else "en" if latin and not arabic else ""
+
+
 def _translated_heading(paths: list[list[str]], rows: list[list[str]]) -> None:
     """Split a bilingual heading only for a consistent pair of script-specific columns."""
     if len(paths) != 3 or len(paths[0]) != 1 or paths[1] or len(rows) < 2:
         return
 
-    def script(value: str) -> str:
-        latin = bool(re.search("[A-Za-z]", value))
-        arabic = bool(re.search("[ء-ي]", value))
-        return "ar" if arabic and not latin else "en" if latin and not arabic else ""
-
     labels = paths[0][0].splitlines()
-    if len(labels) != 2 or {script(v) for v in labels} != {"ar", "en"}:
+    if len(labels) != 2 or {_heading_script(v) for v in labels} != {"ar", "en"}:
         return
-    if not all(len(row) == 3 and script(row[0]) == "en" and script(row[1]) == "ar" for row in rows):
+    if not all(len(row) == 3 and _heading_script(row[0]) == "en" and _heading_script(row[1]) == "ar" for row in rows):
         return
-    paths[:2] = [[v] for v in sorted(labels, key=script, reverse=True)]
+    paths[:2] = [[v] for v in sorted(labels, key=_heading_script, reverse=True)]
 
 
 def _paired_measures(paths: list[list[str]]) -> dict[int, int]:
@@ -438,11 +446,14 @@ _DIMENSIONS = frozenset(VOCABULARY["dimensions"])
 _PACKED = re.compile(r"[-+−]?\d[\d,.٬٫]*(?:\s+[-+−]?\d[\d,.٬٫]*){2,}")
 _PAIR = re.compile(r"\d[\d,.٬٫]*\s+\d[\d,.٬٫]*")
 _INVALID_DECIMAL = re.compile(r"[+−-]?\d+[.,٫٬]{2,}\d+")
-_TABLE_NUMBER = re.compile(r"^\s*\d{1,3}\s*[-–]\s*\d{1,3}(?:\s|$)")
+_TABLE_NUMBER = re.compile(r"^\s*\d{1,3}\s*[-–ـ]\s*\d{1,3}(?:\s|$)")
 
 
-def _table_caption_start(blocks: list[Block], left: int) -> int:
-    """Bound untagged caption text by a numbered heading on this page."""
+def _table_caption_start(blocks: list[Block], left: int, table: Table) -> int:
+    """Prefer numbered captions. Accept a tightly centred bilingual pair just above a grid."""
+    lines: list[str] = []
+    fallback = left
+    edge = table.bbox
     for j in range(left - 1, max(-1, left - 6), -1):
         block = blocks[j]
         if block.role in {"header", "page_number"}:
@@ -453,11 +464,20 @@ def _table_caption_start(blocks: list[Block], left: int) -> int:
             or len(block.text) > _MAX_CAPTION_LENGTH
         ):
             break
-        if _TABLE_NUMBER.match(block.text) or continuation_heading(block.text) or (
-            block.role == "caption" and re.fullmatch(r"\s*\d{1,3}\s*[-–]\s*\d{1,3}\s*", block.text)
-        ):
+        if _TABLE_NUMBER.match(block.text) or continuation_heading(block.text):
             return j
-    return left
+        if not edge or not block.bbox or len(lines) >= 2:
+            edge = None
+            continue
+        x0, top, x1, _ = edge
+        a, y, b, end = block.bbox
+        edge = None
+        if abs(a + b - x0 - x1) <= (x1 - x0) * 0.1 and -3 <= top - end <= 2 * (end - y):
+            edge = block.bbox
+            lines.extend(block.text.strip().splitlines())
+            if len(lines) == 2 and {_heading_script(line) for line in lines} == {"ar", "en"}:
+                fallback = j
+    return fallback
 
 
 def _cell_context(path: list[str], dimensions: dict[int, tuple[int, str]], column: int, value: str) -> Record:
@@ -498,6 +518,7 @@ class _TablePlan:
     context: list[str]
     ancestors: dict[int, list[int]]
     years_at_edges: bool
+    pending_layout: tuple[LayoutReview, Table, int, int] | None = None
 
 
 def _descriptive_columns(
@@ -561,6 +582,7 @@ def _table(
     ocr: bool,
     figure_labels: bool,
     units: list[str],
+    reviewer: LayoutReview | None = None,
 ) -> _TablePlan:
     width = max(map(len, table.cells), default=0)
     full_rows = {
@@ -588,7 +610,10 @@ def _table(
     ):
         end += 1
     source_paths = _headers(table, start, end)
-    paths = repair_headers(source_paths)
+    paths = split_change_period(repair_headers(source_paths))
+    review = {}
+    if reviewer and not ocr and not figure_labels:
+        paths, review = reviewer.suggest(table, start, end, paths)
     # When a code and its name always share one physical body cell,
     # preserve both headings on that label. A row with distinct cells
     # must keep its two original columns.
@@ -702,7 +727,15 @@ def _table(
         width >= 6
         and normalized[0] == normalized[1]
         and normalized[-1] == normalized[-2]
-        and all(i in dimensions for i in (0, 1, width - 2, width - 1))
+        and (
+            all(i in dimensions for i in (0, 1, width - 2, width - 1))
+            or (
+                all(any(start <= r < end and c == edge and h == 1 and w == 2
+                        for r, c, h, w in table.cell_spans) for edge in (0, width - 2))
+                and all(sum(len(table.cells[r]) == width and any(ch.isalpha() for ch in table.cells[r][c])
+                            for r in body_rows) >= 2 for c in (0, width - 1))
+            )
+        )
         and len(body_rows) >= 3
         and all(
             len(table.cells[r]) == width
@@ -719,11 +752,17 @@ def _table(
         and all(f"{i}:{j}" in table.value_boxes for i in body_rows for j in range(2, width - 2))
     )
     completeness = source.get("completeness", {})
+    segmented = completeness.get("method") in {"paired_border_segments", "aligned_year_series"}
+    if segmented:
+        dimensions = list(range(completeness["first_value_column"]))
+        label_columns.update(dimensions)
     if completeness.get("status") == "recovered":
         column = completeness["label_column"]
         if 0 <= column < width and column not in dimensions:
             dimensions.append(column)
         label_columns.add(column)
+    if years_at_edges:
+        dimensions = sorted(set(dimensions) | {0, 1, width - 2, width - 1})
     if years_at_edges or coded:
         label_columns.update((0, 1, width - 2, width - 1))
     if any(
@@ -743,6 +782,9 @@ def _table(
         reasons.append("packed_numbers")
     invalid = {(r, c) for r in body_rows for c, v in enumerate(table.cells[r])
                if c not in dimensions and _INVALID_DECIMAL.fullmatch(v.strip())}
+    if segmented:
+        invalid.update((r, c) for r in body_rows for c, v in enumerate(table.cells[r])
+                       if c not in dimensions and re.fullmatch(r"[+-]?\d+(?:\.\d+){2,}", v.strip()))
     if invalid:
         reasons.append("invalid_numeric_cell")
     shared = {(r, c) for r, c, h, w in table.cell_spans if r in body_rows and h > 1 and w == 1
@@ -794,22 +836,28 @@ def _table(
         "review_reasons": reasons,
         "passage_ids": [],
     }
+    if review:
+        info["layout_review"] = review
     if paths is not source_paths:
         info["source_column_paths"] = source_paths
     if part:
         info["part"] = part
     if hierarchy and hierarchy.metadata:
         info["hierarchy"] = hierarchy.metadata
-    if table.value_boxes and width >= 3:
-        # The ordered assignment has two label lanes. Their text may itself
-        # be numeric (age, code). This evidence does not establish additivity.
-        if coded:
+    if segmented:
+        info["assignment_method"] = completeness["method"]
+    elif table.value_boxes and width >= 3:
+        # A single right-hand stub leaves column zero available for measurements.
+        if completeness.get("first_value_column") == 0:
+            dimensions = sorted(set(dimensions) | {width - 1})
+            label_columns.add(width - 1)
+        elif coded:
             info["identifier_columns"] = [0, width - 1]
             dimensions = [1, width - 2]
-            label_columns.update((1, width - 2))
+            label_columns.update((0, 1, width - 2, width - 1))
         else:
             dimensions = sorted(set(dimensions) | {0, width - 1})
-        label_columns.update((0, width - 1))
+            label_columns.update((0, width - 1))
         info["label_columns"] = sorted(label_columns)
         info["assignment_method"] = "minimum_cost_rows"
     out.tables.append(info)
@@ -838,6 +886,7 @@ def _table(
         context,
         hierarchy.ancestors if hierarchy else {},
         years_at_edges,
+        (reviewer, table, start, end) if reviewer and not review and not ocr and not figure_labels else None,
     )
 
 
@@ -1109,6 +1158,13 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
         info["measure_panel"] = {"start_row": panel[0], "columns": {str(k): v for k, v in panel[1].items()}}
     for i, (heading, _) in cycles.items():
         scoped[i] = [{"row": heading, "column": j, "value": cells[heading][j]} for j in (0, end_col)]
+    refine_periods(info, nested, scoped)
+    if plan.pending_layout and not info.get("hierarchy") and not info["requires_review"]:
+        resolver, original, start, end = plan.pending_layout
+        _, audit = resolver.suggest(original, start, end, paths, info=info, nested=nested, scoped=scoped)
+        if audit:
+            info["layout_review"] = audit
+    apply_sections(info, nested, scoped)
     for review in info["row_quality"]:
         r = review["row"]
         row = cells[r]
@@ -1179,8 +1235,17 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
         for ancestor in ancestors:
             prefix.append(" / ".join(cells[ancestor][c] for c in info["hierarchy"]["label_columns"]))
         section_labels = scoped.get(r)
+        if info.get("assignment_method") in {"paired_border_segments", "aligned_year_series"}:
+            provenance = info["completeness"]
+            col = provenance["label_column"]
+            chain = []
+            section_labels = [
+                {"row": i, "column": col, "value": cells[i][col]}
+                for i in provenance["sections"].get(str(r), [])
+                if 0 <= i < r and col < len(cells[i])
+            ]
         if section_labels:
-            prefix.append(" ".join(s["value"] for s in scoped[r]))
+            prefix.append(" ".join(s["value"] for s in section_labels))
         elif chain:
             section_labels = []
             for i in chain:
@@ -1189,6 +1254,14 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
                         for j in (0, edge) if j < len(cells[i]) and cells[i][j].strip()]
                 section_labels.extend(refs)
                 prefix.append(" / ".join(s["value"] for s in refs))
+        if section_period and r not in periods and not held:
+            # A mirrored year on a separate line is the outermost printed
+            # section. Keep its source row as well as the normalized period.
+            origin = section_period["year_row"]
+            section_labels = [
+                {"row": origin, "column": 0, "value": cells[origin][0]},
+                *(s for s in section_labels or [] if origin < s["row"]),
+            ]
         text = "\n".join([*plan.context, *prefix, line])
         row_context = {"ancestor_rows": ancestors} if ancestors else {}
         pid = out._passage(
@@ -1256,6 +1329,8 @@ def _emit_table(out: PreIngestionDocument, plan: _TablePlan, facts: bool) -> Non
                         fields["parent_section_row"] = levels[-2]
                 if box := value_boxes.get(f"{r}:{c}"):
                     fields["value_bbox"] = box
+                elif repair := info.get("completeness", {}).get("verified_repairs", {}).get(f"{r}:{c}"):
+                    fields["value_bbox"] = repair["bbox"]
                 if any(label.strip() in {"%", "٪"} for _, label in entities.values()):
                     fields["unit"] = "%"
                 if "unit_label" in info and "unit" not in fields and c not in changed:
@@ -1340,7 +1415,7 @@ def _fragmented_overlay(page: Page, block: Block) -> bool:
     return len(lines) >= _MIN_FRAGMENTED_LINES and sum(len(line) <= 3 for line in lines) >= _SHORT_LINE_RATIO * len(lines)
 
 
-def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> None:
+def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan], reviewer: LayoutReview | None = None) -> None:
     doc = out._source
     n = page.page_idx + 1
     prefix = f"doc:{doc.document_id}/tier:{doc.tier}/" if doc.document_id else ""
@@ -1348,12 +1423,24 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
     section = [label for label in page.outline if search_key(label) != book]
     blocks = page.blocks or [Block(n, f"page:{n}", None, page.text)]
     positions = Counter(map(_position, blocks))
-    figure_labels = len(page.images) >= 3 and sum(map(_small_label, page.tables)) >= 3
+    # A vector map may be stored as one image with many two-line callouts.
+    # Their first numbers are series values, not column titles.
+    callouts = [
+        t for t in page.tables if _small_label(t)
+        and any(re.search(r"[ء-ي]", v) for v in t.cells[0])
+        and any(re.search(r"[a-zA-Z]", v) for v in t.cells[1])
+        and any(a.strip().isdigit() and b.strip().isdigit()
+                for a, b in zip(*t.cells, strict=False))
+    ]
+    figure_labels = (len(page.images) >= 3 and sum(map(_small_label, page.tables)) >= 3) or (
+        bool(page.images) and len(callouts) >= 5 and len(callouts) * 2 > len(page.tables)
+    )
     for i, block in enumerate(blocks, 1):
         if block.role in {"header", "footer", "page_number"}:
             continue
         if block.role in {"doc_title", "paragraph_title"} and block.text.strip():
-            if block.role == "doc_title" and not out.document.get("title"):
+            if (block.role == "doc_title" and not out.document.get("title")
+                    and (out._source.file_suffix != "pdf" or page.page_idx == 0)):
                 out.document["title"] = block.text.strip()
                 book = search_key(block.text)
             section = [label for label in page.outline if search_key(label) != book]
@@ -1413,7 +1500,7 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
                             left -= 1
                             while left and blocks[left - 1].role in {"header", "footer", "page_number", "caption"}:
                                 left -= 1
-                left = _table_caption_start(blocks, left)
+                left = _table_caption_start(blocks, left, block)
                 leading = [b for b in blocks[left : i - 1] if b.role not in {"header", "footer", "page_number"}]
                 captions = [
                     b.text.strip() for b in leading if b.text.strip() and b.locator != source.get("unit_locator")
@@ -1428,7 +1515,9 @@ def _page(out: PreIngestionDocument, page: Page, plans: list[_TablePlan]) -> Non
                 from_ocr = ":grid:" in block.locator or ":vision-table:" in block.locator
             if check := page.processing.get("table_completeness", {}).get(block.locator):
                 source["completeness"] = check
-            plans.append(_table(out, source, block, from_ocr, figure_labels, unit_lines))
+            if block.locator in page.processing.get("periodic_layout", ()):
+                source["periodic_layout"] = page.processing["periodic_layout"][block.locator]
+            plans.append(_table(out, source, block, from_ocr, figure_labels, unit_lines, reviewer))
         elif isinstance(block, (Image, Formula)):
             fid = "fig_" + source["evidence_id"]
             info = {**block.to_dict(), **source, "id": fid}
@@ -1584,6 +1673,9 @@ def prepare(
     build_index: bool,
     max_chunk_tokens: int = defaults.EVIDENCE_TOKENS,
     build_graph: bool = True,
+    *,
+    table_resolver: Callable[[str], str] | None = None,
+    max_table_reviews: int = 8,
 ) -> PreIngestionDocument:
     from . import __version__
 
@@ -1619,12 +1711,17 @@ def prepare(
         doc,
     )
     report = out.quality_report
+    if type(max_table_reviews) is not int or max_table_reviews < 0:
+        raise ValueError("max_table_reviews must be a nonnegative integer")
+    if table_resolver is not None and not callable(table_resolver):
+        raise TypeError("table_resolver must be callable")
+    reviewer = LayoutReview(table_resolver, max_table_reviews) if table_resolver is not None and extract_table_facts else None
     report.update(rejected_triples=0, triple_review_passages=[])
     unresolved = []
     plans: list[_TablePlan] = []
     for page in doc.pages:
         start, plans_before = len(out.passages), len(plans)
-        _page(out, page, plans)
+        _page(out, page, plans, reviewer)
         has_text = len(out.passages) > start
         if page.status == "ocr_extracted":
             has_text = any(not p.get("requires_review") for p in out.passages[start:])
@@ -1653,9 +1750,17 @@ def prepare(
         _emit_table(out, plan, extract_table_facts)
         cursor = plan.position
     out.passages.extend(other[cursor:])
+    if reviewer:
+        report["layout_review"] = {
+            "calls": max_table_reviews - reviewer.remaining,
+            "outcomes": dict(Counter(t["layout_review"]["status"] for t in out.tables if "layout_review" in t)),
+        }
     _verify_figures(out)
     if extract_table_facts:
         enrich_facts(out.passages, out.table_facts, out.tables)
+        if any(p.processing.get("statistical_audit") for p in doc.pages):
+            from .statistical_audit import apply_audits
+            apply_audits(doc, out)
     for passage in out.retrieval_passages():
         passage["normalized_text"] = normalize_for_search(passage["text"])
     build_chunks(out, _key)

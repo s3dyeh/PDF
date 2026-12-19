@@ -127,7 +127,8 @@ def test_visual_group_and_model_order(sample: Path) -> None:
         ]
         page = _page_result(doc[0], units, "extracted", True, regions)
         assert [b.kind for b in page.blocks] == ["image", "text"]
-        assert page.images[0].text == "Label" and "Label" not in page.markdown()
+        assert page.images[0].text == "Label" and "Label" in page.markdown()
+        assert "![" not in page.markdown()
         assert page.images[0].bbox == tuple(box)
 
 

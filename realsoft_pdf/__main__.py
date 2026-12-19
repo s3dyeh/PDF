@@ -64,6 +64,7 @@ def main() -> None:
     prepare.add_argument("--max-passage-chars", type=_page_number, default=defaults.PASSAGE_CHARACTERS)
     prepare.add_argument("--max-chunk-tokens", type=_page_number, default=defaults.EVIDENCE_TOKENS)
     prepare.add_argument("--no-graph", action="store_true", help=message("cli.no_graph"))
+    prepare.add_argument("--layout-reviews", type=_page_number, default=0, help=message("cli.layout_reviews"))
     read = commands.add_parser("read", help=message("cli.read"))
     read.add_argument("directory", type=Path)
     read.add_argument("--offset", type=int, default=0)
@@ -163,8 +164,19 @@ def main() -> None:
         elif args.operation == "pre-ingest":
             from .engine import parse
 
+            reader = None
+            if args.layout_reviews:
+                from .runtime import load_pdf_runtime
+                from .terra import TerraReader
+
+                with use_pdf_runtime(args.config):
+                    if not load_pdf_runtime().terra_enabled:
+                        raise ValueError(message("error.terra_disabled"))
+                reader = TerraReader()
             doc = parse(args.source, page_range=args.pages, config=args.config, ocr_mode=args.ocr_mode, tier=args.tier)
             evidence = doc.pre_ingest(
+                table_resolver=reader.table_resolver(doc, args.source) if reader else None,
+                max_table_reviews=args.layout_reviews,
                 max_passage_chars=args.max_passage_chars,
                 max_chunk_tokens=args.max_chunk_tokens,
                 build_graph=not args.no_graph,

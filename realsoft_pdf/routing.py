@@ -163,6 +163,18 @@ def _whole_page_reviews(
         if on_progress:
             on_progress(index, len(selected))
         page = pages[number]
+        items = [item for item in targets.values() if item["page"] == number]
+        if (number not in text_pages | formula_pages
+                and any(t["page"] == number and not t.get("requires_review") and len(t.get("cells", [])) >= 6
+                        for t in evidence.tables)
+                and (number in visual_pages or any(t["role"] == "chart" or "no_data_rows" in t.get("review_reasons", [])
+                                                  for t in items))
+                and all(t["role"] == "chart" or "no_data_rows" in t.get("review_reasons", []) for t in items)):
+            from .visual_pages import supplement_visuals
+
+            pages[number], found = supplement_visuals(pdf[number - 1], page, reader, items)
+            reviews.extend(found)
+            continue
         if number in visual_pages:
             if result.tier == "auto" and page.processing["tier"] == "basic":
                 advance(page.processing, "unbound_graphical_observations")
@@ -174,7 +186,7 @@ def _whole_page_reviews(
             review = confirm_visual_panels(pdf[number - 1], page, review, reader)
             pages[number], found = apply_visual_page(pdf[number - 1], page, review)
             reviews.extend(found)
-            if review["status"] == "candidate":
+            if pages[number] is not page:
                 pages[number].processing.pop("blocked_reason", None)
                 continue
         items = [item for item in targets.values() if item["page"] == number]

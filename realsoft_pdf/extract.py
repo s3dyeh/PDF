@@ -21,8 +21,8 @@ from .lists import (
 )
 from .notes import attach_table_note_locators
 from .outline import PdfDocumentOutline
-from .printed_text import covered_percentage_blocks
 from .positioned_tables import packed_body, recover_positioned_grids
+from .printed_text import covered_percentage_blocks
 from .resources import VOCABULARY, YEAR_PATTERN
 from .rtl import restore_arabic_table_order
 from .runtime import load_pdf_runtime
@@ -31,8 +31,8 @@ from .tables import (
     Bounds,
     PdfGrid,
     StatisticalGrid,
-    _PositionedWord,
     _display_words,
+    _PositionedWord,
     align_native_merged_headers,
     align_statistical_bands,
     comparison_card,
@@ -1008,10 +1008,13 @@ def _comparison_context(page: Page, years: set[int], top: float) -> list[str]:
         return []
     index = matching[-1]
     restored = restore_arabic_blocks(page, text_page, headings)
-    return [
-        " ".join(_flow_text("\n".join(restored.get(block[5], [block[4]]))).split())
-        for block in headings[max(0, index - 2) : index + 1]
-    ]
+    context = []
+    for block in headings[max(0, index - 2) : index + 1]:
+        text = " ".join(_flow_text("\n".join(restored.get(block[5], [block[4]]))).split())
+        # Known reversed lam-alef forms in Arabic comparison captions.
+        text = re.sub(r"\b(و?الرح)الت\b", r"\1لات", text)
+        context.append(re.sub(r"\bخالل\b", "خلال", text))
+    return context
 
 
 def _infographic_units(page: Page, next_index: int) -> list[dict]:
@@ -1052,7 +1055,8 @@ def _infographic_fragment(unit: dict, comparisons: list[dict]) -> bool:
         return False
     return any(
         (box & Rect(item["locatorJson"]["bbox"])).get_area() >= 0.8 * box.get_area()
-        and values <= {v for row in item["locatorJson"]["cells"][1:] for v in row}
+        and values <= {token for row in item["locatorJson"]["cells"][1:] for v in row
+                       for token in (v, v.removesuffix("%"))}
         for item in comparisons
     )
 

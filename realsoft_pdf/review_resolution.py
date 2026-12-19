@@ -94,7 +94,42 @@ def repair_native_label_spans(native: pymupdf.Page, page: Page) -> Page:
             return hits[0] if len(hits) == 1 else []
 
         readings = {}
+        packed = {}
         for i, j, h, w in block.cell_spans:
+            row = block.cells[i]
+            if (h == 1 and w >= 3 and i >= block.header_row_count and j == 1 and j + w == len(row) - 1
+                    and re.search("[a-zA-Z]", row[0]) and re.search("[ء-ي]", row[-1])
+                    and not any(row[j+1:j+w])):
+                # A single collapsed numeric band must be detected even when
+                # every other row is rectangular.
+                fragment, _, values = row[j].rpartition("\n")
+                values = values.split()
+                if len(values) == w and (not fragment or re.fullmatch("[ء-ي]", fragment.strip())):
+                    hit = locate(values)
+                    if hit:
+                        peers = [locate(peer[j:j+w]) for peer in block.cells[block.header_row_count:]
+                                 if len(peer) == len(row) and peer is not row]
+                        if sum(bool(peer) and all(abs(a.x-b.x)<4 for a,b in zip(hit,peer,strict=True))
+                               for peer in peers) >= 2:
+                            corrected = list(row)
+                            corrected[j:j+w] = values
+                            if fragment:
+                                from .book import normalize_for_search
+
+                                source = normalize_for_search(native.get_text())
+                                labels = row[-1].splitlines()
+                                possible = [
+                                    k for k, line in enumerate(labels)
+                                    if len(line.split()) >= 3
+                                    and source.count(normalize_for_search(" ".join(line.split()[-3:]) + fragment)) == 1
+                                ]
+                                if len(possible) == 1:
+                                    labels[possible[0]] += fragment
+                                    corrected[-1] = "\n".join(labels)
+                                else:
+                                    continue
+                            packed[i] = (corrected, [i,j,h,w])
+                            continue
             if h != 1 or w != 2 or j < 3 or j + 2 != len(block.cells[i]) or block.cells[i][-1]:
                 continue
             label, separator, value = block.cells[i][j].rpartition("\n")
@@ -113,7 +148,17 @@ def repair_native_label_spans(native: pymupdf.Page, page: Page) -> Page:
                 if peers >= 2:
                     readings[i, j] = hit[-1].text
                     break
-        blocks.append(split_label_spans(block, readings))
+        fixed = split_label_spans(block, readings)
+        if packed:
+            cells = deepcopy(fixed.cells)
+            spans = list(fixed.cell_spans)
+            for i,(row,span) in packed.items():
+                cells[i] = row
+                spans.remove(span)
+            fixed = replace(fixed, cells=cells, cell_spans=spans,
+                            original_text=fixed.original_text or fixed.text,
+                            text="\n".join(" | ".join(row) for row in cells))
+        blocks.append(fixed)
     if all(old is new for old, new in zip(page.blocks, blocks, strict=True)):
         return page
     return replace(page, blocks=blocks, text="\n\n".join(b.text for b in blocks if b.text))

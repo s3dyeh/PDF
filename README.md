@@ -920,6 +920,24 @@ disables this integration. An explicit `true` also permits a key from
 the process environment. Hosted Gradio, injected readers, RAG and the
 parser API do not load this file.
 
+For hosted Gradio and the parser API, whole-page model review requires
+`"terra": {"enabled": true, "pageContext": true}` in the runtime JSON.
+The default for `pageContext` is false. This setting sends full images of
+selected pages to OpenAI, including any unrelated content on those pages.
+Use only for approved documents. Set `OPENAI_API_KEY` in the service
+environment. The isolated Docker deployment has no external route by
+default. Enabling the setting alone does not provide network access.
+
+In automatic mode, full-page review also covers recognized infographics,
+charts without linked source tables, large embedded artwork and candidate
+vector illustrations, even when the text was readable and OCR was unnecessary.
+The model may receive non-statistical artwork during discovery.
+The model reads the page and proposes the row and column bindings.
+For unresolved bindings a separate request can re-read the masked
+cells against the source image. Both requests count as VLM calls.
+The LLM counter covers text processing. The summary lists pages that
+still require visual review. See `usage.details` for per-page reasons.
+
 Gradio honors `--config` and an existing runtime configuration first.
 Otherwise it looks for `config/pdf-parsers.json` in the PDF checkout,
 then reads the sibling `../RealKnowledgeHub-FastAPI/config/pdf-parsers.json`

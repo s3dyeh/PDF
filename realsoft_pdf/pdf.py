@@ -381,6 +381,8 @@ class Page:
             parts.insert(0, f"<!-- page {number} -->")
         if self.processing.get("visual_page_review", {}).get("required"):
             parts.append(f'> {ui("ui.visual_page_requires_review")}.')
+        if self.processing.get("overlay_review") == "pending":
+            parts.append(f'> {ui("ui.overlay_text_requires_review")}.')
         for block in layout_items(self, include_margins=add_markers):
             if isinstance(block, ParallelText):
                 parts.append(block.markdown())

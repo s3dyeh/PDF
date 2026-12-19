@@ -741,14 +741,17 @@ def _parse_pages(
         raise ValueError(message("error.this_tier_requires_layout_onnx_and"))
     terra_enabled = runtime.terra_enabled and image_analysis and tier != "flash"
     review_only = (vision is None and terra_enabled) or isinstance(vision, TerraReader)
-    page_context = isinstance(vision, TerraReader) and vision.page_context
+    page_context = (
+        isinstance(vision, TerraReader) and vision.page_context
+        if vision is not None else terra_enabled and runtime.terra_page_context is True
+    )
 
     def get_reader() -> RegionReader:
         if vision is not None:
             return vision
         if not terra_enabled:
             raise ValueError(message("error.terra_disabled"))
-        return TerraReader()
+        return TerraReader(page_context=True) if page_context else TerraReader()
 
     if needs_vision and image_analysis and not review_only:
         vision = get_reader()
@@ -870,6 +873,11 @@ def _parse_pages(
 
         pages = [recover_statistics(pdf[p.page_idx], p) for p in pages]
         pages = [recover_periodic(pdf[p.page_idx], p, references) for p in pages]
+    if image_analysis and ocr_mode != "ocr" and tier != "flash":
+        from .contents import recover_contents
+        from .review_resolution import repair_native_label_spans
+
+        pages = [repair_native_label_spans(pdf[p.page_idx], recover_contents(pdf[p.page_idx], p)) for p in pages]
     result = ParseResult(pages, total, tier, ocr_mode, document_id=document_id)
     if not image_analysis:
         return result

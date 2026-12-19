@@ -56,16 +56,80 @@ def split_label_spans(table: Table, readings: dict) -> Table:
     )
 
 
+def repair_native_label_spans(native: pymupdf.Page, page: Page) -> Page:
+    """Use the printed row and neighbouring baselines to recover an edge value."""
+    from collections import defaultdict
+
+    from .pdf import Table
+    from .statistical_panels import marks
+
+    if not any(t.cell_spans for t in page.tables):
+        return page
+    positioned = list(marks(native))
+    blocks = []
+    for block in page.blocks:
+        if not isinstance(block, Table) or not block.bbox or not block.cell_spans or block.value_boxes:
+            blocks.append(block)
+            continue
+        x0, y0, x1, y1 = block.bbox
+        lines = defaultdict(list)
+        for mark in sorted(positioned, key=lambda s: s.y):
+            if mark.number is None or not (x0 < mark.x < x1 and y0 < mark.y < y1):
+                continue
+            baseline = next((y for y in lines if abs(y - mark.y) < 1.5), mark.y)
+            lines[baseline].append(mark)
+        rows = [sorted(line, key=lambda s: s.x) for line in lines.values()]
+
+        def locate(values: list[str]) -> list:
+            try:
+                expected = [number(v) for v in values]
+            except ValueError:
+                return []
+            hits = [
+                line[start : start + len(expected)]
+                for line in rows
+                for start in range(len(line) - len(expected) + 1)
+                if [m.number for m in line[start : start + len(expected)]] == expected
+            ]
+            return hits[0] if len(hits) == 1 else []
+
+        readings = {}
+        for i, j, h, w in block.cell_spans:
+            if h != 1 or w != 2 or j < 3 or j + 2 != len(block.cells[i]) or block.cells[i][-1]:
+                continue
+            label, separator, value = block.cells[i][j].rpartition("\n")
+            if not separator or not re.search("[ء-ي]", label):
+                continue
+            hit = locate([*block.cells[i][1:j], value])
+            if not hit:
+                continue
+            peers = 0
+            for row in block.cells[block.header_row_count :]:
+                if len(row) != j + 2 or not re.search("[ء-ي]", row[-1]):
+                    continue
+                peer = locate(row[1 : j + 1])
+                if peer and all(abs(a.x - b.x) < 4 for a, b in zip(hit, peer, strict=True)):
+                    peers += 1
+                if peers >= 2:
+                    readings[i, j] = hit[-1].text
+                    break
+        blocks.append(split_label_spans(block, readings))
+    if all(old is new for old, new in zip(page.blocks, blocks, strict=True)):
+        return page
+    return replace(page, blocks=blocks, text="\n\n".join(b.text for b in blocks if b.text))
+
+
 def _vector_matches(page: Page, review: dict, reviews: dict) -> list:
     plan = page.processing.get("visual_page_review", {})
-    warnings = review["result"].get("uncertain")
+    result = review.get("result", {})
+    warnings = result.get("uncertain")
     if (
         not warnings
         or len(warnings) != 1
         or warnings != plan.get("warnings")
         or plan.get("pending_cells")
         or review.get("pending_cells")
-        or plan.get("verified_panels") != len(review["result"]["panels"])
+        or plan.get("verified_panels") != len(result.get("panels", []))
     ):
         return []
     message = warnings[0]
@@ -123,6 +187,43 @@ def matched_months(panel: dict, records: list) -> list[str]:
     return result if len(set(result)) == len(result) else []
 
 
+def local_review_records(doc: ParseResult) -> dict:
+    """Index released monthly cells by their explicit source headers for reconciliation."""
+    from collections import defaultdict
+
+    evidence = doc.pre_ingest(extract_sentences=False, build_index=False, build_graph=False)
+    tables = {t["id"]: t for t in evidence.tables}
+    records = defaultdict(list)
+    for fact in evidence.table_facts:
+        if "numeric_value" not in fact:
+            continue
+        table = tables[fact["table_id"]]
+        if table.get("requires_review"):
+            continue
+        group = records[table["page"]]
+        path = " ".join(fact.get("column_path", []))
+        if re.search(r"\b(?:total|changes?|end)\b|نهاية|التغير", path, re.I):
+            continue
+        subject = fact.get("subject_ar", "")
+        date = path + " " + subject
+        years = set(re.findall(r"\b20\d\d\b", date))
+        if fact.get("year"):
+            years.add(str(fact["year"]))
+        months = {m for m in range(1, 13) if re.search(r"\b" + month_abbr[m] + r"\b", date, re.I)}
+        if len(years) != 1 or len(months) != 1 or fact.get("unit_kind") != "count":
+            continue
+        group.append(
+            dict(
+                subject_ar=subject,
+                unit="count",
+                readback=fact["numeric_value"],
+                period_label=f"{years.pop()}-{months.pop():02d}",
+                ref=fact["id"],
+            )
+        )
+    return records
+
+
 def _ticks(image: Image, native: pymupdf.Page, section: str) -> list[str]:
     from .statistical_panels import marks
 
@@ -149,6 +250,17 @@ def _ticks(image: Image, native: pymupdf.Page, section: str) -> list[str]:
     return []
 
 
+def _unlabelled_axis(review: dict) -> bool:
+    warnings = review.get("uncertain", [])
+    return bool(warnings) and all(
+        re.search(r"\b(?:no|not|without)\b", warning, re.I)
+        and re.search(r"\b(?:printed|print|estimating|estimation)\b", warning, re.I)
+        and re.search(r"\b(?:values?|bars?|labels?)\b", warning, re.I)
+        and not re.search(r"\b(?:unreadable|illegible|ambiguous|obscured)\b", warning, re.I)
+        for warning in warnings
+    )
+
+
 def _axes(page: Page, native: pymupdf.Page, reviews: dict) -> Page:
     charts = sorted((b for b in page.images if b.role == "chart"), key=lambda b: b.bbox[0])
     if not charts or any(b.chart_data or b.visual_rows for b in charts):
@@ -159,6 +271,7 @@ def _axes(page: Page, native: pymupdf.Page, reviews: dict) -> Page:
         if (
             not review.get("requires_review")
             or review.get("task") != "table"
+            or not _unlabelled_axis(review)
             or len(cells) < 2
             or "Value" not in cells[0]
             or len(cells[0]) < 3
@@ -175,11 +288,10 @@ def _axes(page: Page, native: pymupdf.Page, reviews: dict) -> Page:
         replacements = {}
         for chart, section in zip(charts, sections, strict=True):
             item = reviews.get(chart.locator, {})
-            warnings = item.get("uncertain", [])
             if (
-                len(warnings) != 1
-                or "no printed data values" not in warnings[0]
-                or warnings != review.get("uncertain")
+                item.get("reason") not in {"no_printed_observations", "no_rectangular_data_grid"}
+                or not _unlabelled_axis(item)
+                or item.get("cells")
                 or item.get("image_sha256") != review.get("image_sha256")
             ):
                 break

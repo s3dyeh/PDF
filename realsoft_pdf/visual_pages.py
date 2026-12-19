@@ -49,6 +49,24 @@ def visual_review_reason(native: pymupdf.Page, page: Page, visual: PositionedVis
     return None
 
 
+def infographic_candidate(native: pymupdf.Page, page: Page) -> str:
+    """Select artwork for model discovery, without guessing its axes, values or layout."""
+    if any(image.role == "chart" and not image.source_tables for image in page.images):
+        return "chart"
+    # An embedded infographic may expose no spans, frames or native digits at all.
+    area = native.rect.get_area()
+    if area and any((Rect(info["bbox"]) & native.rect).get_area() >= 0.25 * area for info in native.get_image_info()):
+        return "embedded_artwork"
+    if page.tables:
+        return ""
+    # A small vector graphic can consist of just paths and text, with no rectangles.
+    if any(draw.get("fill") for draw in native.get_cdrawings()):
+        numbers = [word[4] for word in native.get_text("words") if _numeric(word[4]) is not None]
+        if len(numbers) >= 2:
+            return "vector_artwork"
+    return ""
+
+
 def _valid_headers(kind: str, headers: list[str], rows: list[list[str]]) -> bool:
     blank = [i for i, header in enumerate(headers) if not header.strip()]
     if not blank:
@@ -137,12 +155,13 @@ def verified_native_grid(native: pymupdf.Page, panel: Record, spans: list[Span])
                 return True
     if panel["kind"] == "cards":
         return _verified_cards(panel, local)
-    # For an untitled label column, verify each value under its printed
-    # heading. A row-level bag of numbers would also accept swapped columns.
+    # A row-level bag of numbers would accept swapped series, even with a
+    # named stub. Non-tabular legends need an independent visual reading.
     series = {}
-    if any(not h.strip() for h in panel["headers"]):
+    measures = {c for row in panel["rows"] for c, cell in enumerate(row) if _numeric(cell) is not None}
+    if len(measures) > 1 or any(not h.strip() for h in panel["headers"]):
         for c, header in enumerate(panel["headers"]):
-            if header.strip():
+            if c in measures:
                 candidates = [s for s in local if search_key(s.text) == search_key(header)]
                 if len(candidates) != 1:
                     return False
@@ -159,6 +178,7 @@ def verified_native_grid(native: pymupdf.Page, panel: Record, spans: list[Span])
             band = [s for s in local if abs(s.y - anchor.y) <= max(12, anchor.size)]
             if series and not all(
                 any(s.y > heading.y and abs(s.x - heading.x) <= max(12, s.size)
+                    and all(abs(s.x - heading.x) < abs(s.x - other.x) for k, other in series.items() if k != c)
                     and s.number is not None and s.number == literal_number(row[c]) for s in band)
                 for c, heading in series.items()
             ):
@@ -243,6 +263,9 @@ def request_visual_page(native: pymupdf.Page, page: Page, reader: TerraReader) -
     except (OSError, RuntimeError, ValueError) as exc:
         return {**record, "status": "incomplete", "reason": "request_failed", "error": type(exc).__name__}
     panels = response.get("panels", []) if isinstance(response, dict) else []
+    if (isinstance(response, dict) and response.get("panels") == [] and response.get("uncertain") == []
+            and page.processing.get("visual_auto_reason") and not page.processing.get("visual_page_review", {}).get("required")):
+        return {**record, "status": "skipped", "requires_review": False, "reason": "no_statistical_panel", "result": response}
     if not isinstance(panels, list) or not panels or not all(isinstance(p, dict) and _panel_valid(p) for p in panels):
         return {**record, "status": "incomplete", "reason": "invalid_panel_grid", "result": response}
     return {**record, "status": "partial" if response.get("uncertain") else "candidate", "result": response}

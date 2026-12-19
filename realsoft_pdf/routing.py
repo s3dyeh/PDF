@@ -15,7 +15,7 @@ from .page_review import review_exclusions, review_page
 from .pdf import Formula, Page, _crop
 from .terra import TerraReader
 from .vision import _latex
-from .visual_pages import apply_visual_page, confirm_visual_panels, request_visual_page
+from .visual_pages import apply_visual_page, confirm_visual_panels, infographic_candidate, request_visual_page
 
 if TYPE_CHECKING:
     from .pdf import ParseResult
@@ -157,13 +157,30 @@ def _whole_page_reviews(
     on_progress: Callable[[int, int], None] | None,
 ) -> ParseResult:
     reviews = []
-    visual_pages = {n for n, p in pages.items() if p.processing.get("visual_page_review", {}).get("required")}
-    selected = {item["page"] for item in targets.values()} | formula_pages | text_pages | visual_pages
+    visual_pages = {n for n, p in pages.items() if _needs_visual_page(p)}
+    from .overlay_text import needs_overlay_review, review_overlay
+
+    overlays = {n for n, p in pages.items() if needs_overlay_review(p, pdf[n - 1])}
+    selected = {item["page"] for item in targets.values()} | formula_pages | text_pages | visual_pages | overlays
     for index, number in enumerate(sorted(selected)):
         if on_progress:
             on_progress(index, len(selected))
         page = pages[number]
         items = [item for item in targets.values() if item["page"] == number]
+        if number in visual_pages and result.tier == "auto":
+            if page.processing["tier"] == "flash":
+                advance(page.processing, "visual_content")
+            if page.processing["tier"] == "basic":
+                advance(page.processing, page.processing.get("visual_auto_reason", "unbound_graphical_observations"))
+        if number in overlays and not items and number not in text_pages | formula_pages:
+            pages[number], review = review_overlay(pdf[number - 1], page, reader)
+            if not review.get("requires_review"):
+                reviews.append(review)
+                continue
+            if review.get("reading", {}).get("kind") != "other" or number not in visual_pages:
+                pages[number].processing["overlay_review"] = "pending"
+                reviews.append(review)
+                continue
         if (number not in text_pages | formula_pages
                 and any(t["page"] == number and not t.get("requires_review") and len(t.get("cells", [])) >= 6
                         for t in evidence.tables)
@@ -173,16 +190,22 @@ def _whole_page_reviews(
             from .visual_pages import supplement_visuals
 
             pages[number], found = supplement_visuals(pdf[number - 1], page, reader, items)
+            if found and found[0].get("reason") == "request_failed":
+                previous = found[0]
+                pages[number], found = supplement_visuals(pdf[number - 1], page, reader, items)
+                if found:
+                    found[0]["previous_attempt"] = previous
             reviews.extend(found)
             continue
         if number in visual_pages:
-            if result.tier == "auto" and page.processing["tier"] == "basic":
-                advance(page.processing, "unbound_graphical_observations")
             review = request_visual_page(pdf[number - 1], page, reader)
             if review["status"] == "incomplete" and review.get("reason") == "request_failed":
                 retry = request_visual_page(pdf[number - 1], page, reader)
                 retry["previous_attempt"] = review
                 review = retry
+            if review.get("reason") == "no_statistical_panel" and not items and number not in text_pages | formula_pages:
+                reviews.append(review)
+                continue
             review = confirm_visual_panels(pdf[number - 1], page, review, reader)
             pages[number], found = apply_visual_page(pdf[number - 1], page, review)
             reviews.extend(found)
@@ -207,7 +230,16 @@ def _whole_page_reviews(
             reviews.extend(found)
     if on_progress:
         on_progress(len(selected), len(selected))
-    return replace(result, pages=[pages.get(p.page_idx + 1, p) for p in result.pages], vision_reviews=tuple(reviews))
+    result = replace(result, pages=[pages.get(p.page_idx + 1, p) for p in result.pages], vision_reviews=tuple(reviews))
+    if reviews:
+        from .review_resolution import local_review_records, resolve
+
+        result = resolve(result, pdf, local_review_records(result))
+    return result
+
+
+def _needs_visual_page(page: Page) -> bool:
+    return bool(page.processing.get("visual_page_review", {}).get("required") or page.processing.get("visual_auto_reason"))
 
 
 def review_pages(
@@ -236,7 +268,17 @@ def review_pages(
         if p.status == "blank":
             continue
         unresolved = p.status == "needs_ocr"
-        visual_unresolved = bool(p.processing.get("visual_page_review", {}).get("required"))
+        if auto and not _needs_visual_page(p):
+            if any(image.role == "infographic" for image in p.images):
+                p.processing["visual_auto_reason"] = "infographic"
+            elif deferred and page_context:
+                reason = infographic_candidate(pdf[p.page_idx], p)
+                # Failed OCR has its own whole-page reader for ordinary text and table crops.
+                if reason and (not unresolved or reason == "embedded_artwork" and not p.tables):
+                    p.processing["visual_auto_reason"] = reason
+        visual_unresolved = _needs_visual_page(p)
+        if auto and deferred and visual_unresolved and not page_context:
+            p.processing["blocked_reason"] = "whole_page_review_disabled"
         if auto and not deferred:
             if unresolved or visual_unresolved or unread_formulas(p) or any(t.requires_review for t in p.tables):
                 p.processing["blocked_reason"] = "vision_unavailable" if fallback else "automatic_ocr_disabled"
@@ -246,8 +288,11 @@ def review_pages(
     if not candidates:
         return result
     text_pages = {n for n, p in candidates.items() if page_context and result.parse_mode in {"auto", "ocr"} and p.status == "needs_ocr"}
-    visual_pages = {n for n, p in candidates.items() if page_context and p.processing.get("visual_page_review", {}).get("required")}
-    if auto and not text_pages and not visual_pages and not any(has_visual_target(p) for p in candidates.values()):
+    visual_pages = {n for n, p in candidates.items() if page_context and _needs_visual_page(p)}
+    from .overlay_text import needs_overlay_review
+
+    overlay_pages = {n for n, p in candidates.items() if page_context and needs_overlay_review(p, pdf[n - 1])}
+    if auto and not text_pages and not visual_pages and not overlay_pages and not any(has_visual_target(p) for p in candidates.values()):
         for p in candidates.values():
             if p.status == "needs_ocr":
                 p.processing["blocked_reason"] = "no_supported_visual_region"
@@ -268,12 +313,12 @@ def review_pages(
         for n, p in candidates.items():
             if p.status == "needs_ocr" and n not in selected_pages:
                 p.processing["blocked_reason"] = "no_supported_visual_region"
-    if not selected_pages and not text_pages and not visual_pages:
+    if not selected_pages and not text_pages and not visual_pages and not overlay_pages:
         return result
     try:
         reader = get_reader()
     except (OSError, RuntimeError, ValueError) as exc:
-        for n in selected_pages | text_pages | visual_pages:
+        for n in selected_pages | text_pages | visual_pages | overlay_pages:
             candidates[n].processing.update(
                 vision_fallback_error=type(exc).__name__, blocked_reason="vision_unavailable"
             )

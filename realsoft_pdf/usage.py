@@ -129,6 +129,10 @@ def report(doc: ParseResult, requested: str, start: float, events: list[Record])
                 "layout": bool(plan.get("layout")),
                 "layout_calls": plan.get("layout_calls", int(bool(plan.get("layout")))),
                 "vlm_calls": vlm_counts[number],
+                "visual_review_required": bool(
+                    plan.get("visual_page_review", {}).get("required")
+                    or plan.get("visual_auto_reason") and plan.get("blocked_reason")
+                ),
                 "ocr_calls": calls,
                 "line_retries": plan.get("line_retries", 0),
                 "issues": list(plan.get("issues", [])),
@@ -137,6 +141,7 @@ def report(doc: ParseResult, requested: str, start: float, events: list[Record])
                     for k in (
                         "recovery",
                         "vision_fallback_error",
+                        "visual_auto_reason",
                         "blocked_reason",
                         "layout_unavailable",
                         "layout_error",

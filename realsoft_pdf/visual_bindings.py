@@ -26,6 +26,24 @@ def _value(text: str) -> Decimal | None:
 def _questions(panel: Record) -> tuple[Record, list[str]]:
     masked = []
     expected = []
+    # KPI descriptions sometimes quote the value again ("an increase of 12%").
+    # Mask those copies without creating extra answer slots or hiding axis years.
+    measures = {
+        _value(v)
+        for row in panel["rows"]
+        for h, v in zip(panel["headers"], row, strict=True)
+        if _value(v) is not None and not _AXIS.fullmatch(h.strip())
+    }
+
+    def redact(match: re.Match[str]) -> str:
+        token = match[0]
+        if re.fullmatch(r"(?:19|20)\d{2}", token):
+            return token
+        return "…" if _value(token) in measures else token
+
+    def hide_copies(text: str) -> str:
+        return re.sub(r"(?<!\d)[+-]?\d+(?:[,،]\d{3})*(?:\.\d+)?[%٪]?(?!\d)", redact, text)
+
     for row in panel["rows"]:
         data = []
         for h, v in zip(panel["headers"], row, strict=True):
@@ -33,10 +51,11 @@ def _questions(panel: Record) -> tuple[Record, list[str]]:
                 expected.append(v)
                 data.append(f"[{len(expected)}]")
             else:
-                data.append(v)
+                data.append(v if _AXIS.fullmatch(h.strip()) else hide_copies(v))
         masked.append(data)
     return {
         **panel,
+        "title": hide_copies(panel["title"]),
         "rows": masked,
         "notes": [note for note in panel.get("notes", []) if not re.search(r"\d", note)],
     }, expected

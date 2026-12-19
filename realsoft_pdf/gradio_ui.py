@@ -1,6 +1,7 @@
 """Optional local Gradio workbench for the Arabic document parser."""
 
 import base64
+import hashlib
 import json
 import os
 import tempfile
@@ -19,7 +20,7 @@ from .pdf import Formula, Image, Table
 from .rag_markdown import SEPARATOR
 from .resources import UI_LANGUAGE, catalog, message, ui
 from .rtl import bidi_html
-from .runtime import config_path
+from .runtime import config_path, load_pdf_runtime, use_pdf_runtime
 from .terra import TerraReader
 from .usage import summary as usage_summary
 from .vision import RegionReader
@@ -54,7 +55,12 @@ def _summary(doc: ParseResult, name: str) -> str:
 
         payload = escape(json.dumps(doc.usage, ensure_ascii=False, indent=2))
         overview = escape(usage_summary(doc.usage, UI_LANGUAGE))
-        metrics = f'<details><summary>{overview}</summary><pre dir="ltr">{payload}</pre></details>'
+        pending = sorted({d["source_page"] for d in doc.usage.get("details", []) if d.get("visual_review_required")})
+        notice = escape(ui("ui.terra_pending", pages=", ".join(map(str, pending)))) if pending else ""
+        metrics = (
+            f'<details><summary>{overview}</summary><p>{ui("ui.terra_metrics")}</p><pre dir="ltr">{payload}</pre></details>'
+            + (f'<p class="notice">{notice}</p>' if notice else "")
+        )
     stats = "".join(f"<span><b>{n}</b>{label}</span>" for n, label in counts if n)
     return (
         f'<div class="viewer-head" id="summary"><strong dir="auto">{escape(name)}</strong>'
@@ -200,6 +206,19 @@ def create_ui(
         if enabled is not None and type(enabled) is not bool:
             raise ValueError(message("error.terra_enabled_boolean"))
     injected = vision is not _DEFAULT_READER and vision is not None
+    managed = hosted and vision is _DEFAULT_READER
+
+    def review_mode() -> str:
+        if standalone:
+            return ui("ui.terra_available") if _local_reader(env_file, enabled) else ui("ui.terra_local_only")
+        with use_pdf_runtime(config):
+            runtime = load_pdf_runtime()
+        if not runtime.terra_enabled:
+            return ui("ui.terra_local_only")
+        if not os.environ.get("OPENAI_API_KEY", "").strip():
+            return ui("ui.terra_unavailable")
+        return ui("ui.terra_available" if runtime.terra_page_context else "ui.terra_regions")
+
     parser = DocumentParser(config=config, **({"vision": vision} if injected else {}))
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="realsoft-gradio")
 
@@ -208,6 +227,27 @@ def create_ui(
         if not 0 <= index < len(books):
             raise gr.Error(f"{ui('ui.no_saved_book')}.")
         return ParseResult.from_zip(books[index].read_bytes())
+
+    def verified_copy(source: Path) -> ParseResult | None:
+        """Reuse an explicitly supplied, completely audited copy of identical bytes."""
+        if not books or not source.is_file():
+            return None
+        with source.open("rb") as stream:
+            identity = hashlib.file_digest(stream, "sha256").hexdigest()
+        for index in range(len(books)):
+            doc = cached(index)
+            if (doc.document_id != identity or len(doc.pages) != doc.total_pages
+                    or not any(p.processing.get("statistical_audit") for p in doc.pages)
+                    or any(r.get("requires_review") for r in doc.vision_reviews)):
+                continue
+            evidence = doc.render("pre_ingestion_clean")
+            if evidence["document"].get("audited_cells") != len(evidence["table_facts"]):
+                continue
+            if any(item.get("requires_review") for kind in ("tables", "figures")
+                   for item in evidence["visual_evidence_audit"][kind]):
+                continue
+            return doc
+        return None
 
     def show(doc: ParseResult, name: str) -> tuple:
         if not doc.pages:
@@ -281,6 +321,7 @@ def create_ui(
         stop = Event()
         counts = (0, 0)
         vision_counts = (0, 0)
+        reused = False
 
         def update(done: int, total: int) -> None:
             nonlocal counts
@@ -295,8 +336,12 @@ def create_ui(
             vision_counts = done, total
 
         def process() -> ParseResult:
+            nonlocal reused
             if stop.is_set():
                 raise CancelledError()
+            if not pages.strip() and (copy := verified_copy(source)) is not None:
+                reused = True
+                return copy
             return parser.parse(
                 source,
                 page_range=pages.strip().replace("،", ","),
@@ -338,11 +383,17 @@ def create_ui(
             if stop.is_set():
                 raise CancelledError()
             result = ready(doc, source.name)
-            if standalone or isinstance(vision, TerraReader):
+            if reused:
+                result[status] = f'<div class="status">{escape(ui("ui.reused_verified_copy"))}</div>'
+            elif standalone or managed or isinstance(vision, TerraReader):
                 stats = doc.usage.get("vlm", {})
                 if stats.get("calls"):
                     detail = ui("ui.terra_calls", count=stats["calls"], failed=stats["failed_calls"],
                                 pages=", ".join(map(str, stats["pages"])))
+                elif managed:
+                    detail = review_mode()
+                    if detail == ui("ui.terra_available"):
+                        detail = ui("ui.terra_no_calls")
                 elif reader or isinstance(vision, TerraReader):
                     detail = ui("ui.terra_no_calls")
                 else:
@@ -421,11 +472,7 @@ def create_ui(
             with gr.Column(elem_id="sidebar", min_width=0):
                 with gr.Column(elem_id="setup", min_width=0):
                     gr.HTML(f'<h2 class="panel-title">{ui("ui.document_setup")}</h2>')
-                    if standalone:
-                        def review_mode() -> str:
-                            active_reader = _local_reader(env_file, enabled)
-                            return ui("ui.terra_available") if active_reader else ui("ui.terra_local_only")
-
+                    if standalone or managed:
                         mode = gr.HTML(review_mode(), elem_id="terra-mode")
                     upload = gr.File(
                         label=ui("ui.upload_document"),
@@ -443,7 +490,7 @@ def create_ui(
                         elem_id="range",
                     )
                     run = gr.Button(ui("ui.extract_content"), variant="primary", elem_id="run")
-                    if standalone:
+                    if standalone or managed:
                         gr.on(
                             triggers=[app.load, upload.upload, run.click], fn=review_mode, outputs=mode,
                             queue=False, api_visibility="private", show_progress="hidden",

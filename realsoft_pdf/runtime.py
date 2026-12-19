@@ -41,6 +41,7 @@ class PdfRuntime:
     ocr_revision: str | None = None
     onnx_provider: str = CPU_PROVIDER
     terra_enabled: bool = False
+    terra_page_context: bool = False
 
 
 def config_path() -> Path | None:
@@ -92,9 +93,13 @@ def load_pdf_runtime() -> PdfRuntime:
     root = path.resolve().parent
     ocr = _section(data, "ocr")
     local = _section(data, "local")
-    terra = _section(data, "terra").get("enabled", False)
+    settings = _section(data, "terra")
+    terra = settings.get("enabled", False)
+    page_context = settings.get("pageContext", False)
     if type(terra) is not bool:
         raise ValueError(message("error.terra_enabled_boolean"))
+    if type(page_context) is not bool:
+        raise ValueError(message("error.terra_page_context_boolean"))
     if "packageDirectories" in local:
         raise ValueError(message("error.pdf_runtime_uses_the_bundled_s3dyeh"))
     return PdfRuntime(
@@ -104,6 +109,7 @@ def load_pdf_runtime() -> PdfRuntime:
         ocr_revision=_string(ocr.get("revision")),
         onnx_provider=_string(local.get("onnxProvider")) or CPU_PROVIDER,
         terra_enabled=terra,
+        terra_page_context=terra and page_context,
     )
 
 
@@ -163,6 +169,7 @@ def diagnostics(config: Path | None = None) -> dict:
             "layout_files": present(*LAYOUT_FILES),
             "ocr_files": present(*OCR_FILES),
             "terra_enabled": rt.terra_enabled,
+            "terra_page_context": rt.terra_page_context,
             "terra_key_available": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
             "installed": {
                 name: find_spec(name) is not None

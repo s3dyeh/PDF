@@ -166,6 +166,13 @@ def packed_body(cells: list[list[str]]) -> bool:
             parts = cell.split()
             count = sum(_printed_value(v) for v in parts)
             if count >= max(3, len(parts) * 0.5):
+                # One collapsed band is enough when surrounding complete
+                # rows demonstrate that those blank slots are data columns.
+                if (j > 0 and j + count < len(row) and not any(row[j+1:j+count])
+                        and sum(len(peer) == len(row)
+                                and all(_printed_value(v) for v in peer[j:j+count])
+                                for peer in cells if peer is not row) >= 2):
+                    return True
                 counts.append(count)
     return len(counts) >= 2 or any(n >= 8 for n in counts)
 

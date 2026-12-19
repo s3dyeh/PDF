@@ -46,3 +46,28 @@ def test_overlay_retries_disputed_text_and_preserves_audit() -> None:
     assert recovered.text == "Annual report\n2026"
     assert len(reader.request.call_args_list) == 4
     assert len({call.args[3] for call in reader.request.call_args_list}) == 1
+
+
+def test_single_collapsed_numeric_band_is_restored(monkeypatch: pytest.MonkeyPatch) -> None:
+    from realsoft_pdf.positioned_tables import packed_body
+
+    cells = [
+        ["Item", "2023", "2024", "2025", "البيان"],
+        ["A", "10", "20", "30", "أ"],
+        ["B", "11", "21", "31", "ب"],
+        ["C", "ة\n21 41 61", "", "", "مجموعة التجهيزات المنزلي"],
+    ]
+    table = Table(1, "t", (0, 0, 100, 100), "", cells, 1, [], "t.csv", cell_spans=[[3, 1, 1, 3]])
+    assert packed_body(cells[1:])
+    page = Page(0, "", "extracted", [table])
+    spans = [
+        Mark(x, y, value, 8, 0, (x - 2, y - 2, x + 2, y + 2))
+        for y, values in [(20, ("10", "20", "30")), (40, ("11", "21", "31")), (60, ("21", "41", "61"))]
+        for x, value in zip((20, 40, 60), values, strict=True)
+    ]
+    monkeypatch.setattr("realsoft_pdf.statistical_panels.marks", lambda _: iter(spans))
+    native = Mock()
+    native.get_text.return_value = "مجموعة التجهيزات المنزلية"
+    result = repair_native_label_spans(native, page)
+    assert result.tables[0].cells[-1] == ["C", "21", "41", "61", "مجموعة التجهيزات المنزلية"]
+    assert not result.tables[0].cell_spans

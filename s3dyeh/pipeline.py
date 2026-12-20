@@ -16,7 +16,7 @@ from typing import Any
 import pymupdf
 
 from .extract import _unit, extract_pdf
-from .runtime import config_path, load_pdf_runtime, use_pdf_runtime
+from .runtime import OCR_FILES, config_path, load_pdf_runtime, use_pdf_runtime
 from .sideways import insert_sideways
 
 PDF_PARSE_TIMEOUT_SECONDS = 90
@@ -99,7 +99,11 @@ def extract_with_recovery(
 ) -> dict[str, Any]:
     """Recover text only. The caller handles symbols once, after layout and OCR."""
     deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
-    native = extract_pdf(path, max_pages=max_pages, start_page=start_page)
+    runtime = load_pdf_runtime()
+    local_ready = bool(config_path() and runtime.local_model_dir and runtime.local_model_revision
+                       and all((Path(runtime.local_model_dir) / name).is_file() for name in OCR_FILES))
+    native = extract_pdf(path, max_pages=max_pages, start_page=start_page,
+                         **({"prefer_local_ocr": True} if local_ready else {}))
     unresolved = native.get("needsVlmPages")
     if not native.get("ok") or not unresolved:
         return native
@@ -116,13 +120,25 @@ def extract_with_recovery(
     while batches:
         batch = batches.pop()
         recovered = _recover_local_pages(path, batch, deadline=deadline)
-        if retry_failed and len(batch) > 1 and recovered and not recovered.get("ok"):
+        local_first = [n for n in batch if plans.get(n, {}).get("local_ocr_first")]
+        if (retry_failed or local_first) and len(batch) > 1 and recovered and not recovered.get("ok"):
             middle = len(batch) // 2
             batches.extend([batch[middle:], batch[:middle]])
             deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
             continue
         if recovered and recovered.get("ok"):
             result = _combine_pdf_evidence(result, recovered)
+        elif local_first:
+            # Fall back only when the local worker could not run. Partial or
+            # disputed OCR remains unresolved instead of trusting an unchecked reading.
+            for n in local_first:
+                fallback = extract_pdf(path, max_pages=1, start_page=n)
+                if fallback.get("ok"):
+                    result = _combine_pdf_evidence(result, fallback)
+                    for detail in fallback.get("pageProcessing", []):
+                        plans[n]["attempts"] = detail.get("attempts", 0)
+                        plans[n]["issues"].extend(detail.get("issues", []))
+                plans[n]["tesseract_fallback"] = True
         details = {r["page"]: r for r in (recovered or {}).get("pageProcessing", [])}
         for n in batch:
             if n not in plans:

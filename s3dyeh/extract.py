@@ -108,12 +108,13 @@ def extract_pdf(
     *,
     profile: PdfExtractionProfile = "layout",
     allow_ocr: bool = True,
+    prefer_local_ocr: bool = False,
 ) -> dict:
     import pymupdf
 
     with extraction_source(path, start_page, max_pages) as prepared, ExitStack() as stack:
         original = stack.enter_context(pymupdf.open(path)) if prepared != path else None
-        return _extract_native(prepared, max_pages, start_page, profile, allow_ocr, original)
+        return _extract_native(prepared, max_pages, start_page, profile, allow_ocr, original, prefer_local_ocr)
 
 
 def _extract_native(
@@ -123,6 +124,7 @@ def _extract_native(
     profile: PdfExtractionProfile,
     allow_ocr: bool,
     original: Document | None = None,
+    prefer_local_ocr: bool = False,
 ) -> dict:
     try:
         from pypdf import PasswordType, PdfReader
@@ -322,6 +324,7 @@ def _extract_native(
                 retry_ocr_consensus=runtime.retry_ocr_consensus,
                 extended_ocr_recovery=runtime.extended_ocr_recovery,
                 local_model_directory=runtime.local_model_dir,
+                prefer_local_ocr=prefer_local_ocr,
             )
             if page is not None and covered_percentages:
                 report["covered_percentages"] = len(covered_percentages)
@@ -374,6 +377,7 @@ def _process_page(
     retry_ocr_consensus: bool = False,
     extended_ocr_recovery: bool = False,
     local_model_directory: str | None = None,
+    prefer_local_ocr: bool = False,
 ) -> tuple[str, dict]:
     from pymupdf import Rect
 
@@ -397,6 +401,11 @@ def _process_page(
     elif any(u["locatorJson"].get("kind") == "chart" for u in units):
         report["route"] = "chart"
     if not allow_ocr:
+        return status, report
+    if prefer_local_ocr and needs_scan and not units and not damaged:
+        # An image-only scan needs recognition, not native text augmentation.
+        # Let the local detector establish text regions before verification.
+        report["local_ocr_first"] = True
         return status, report
     if damaged and not needs_scan and retry_ocr_consensus and tessdata and not page.rotation:
         lines = scan.read_panels(page, [page.rect], tessdata, report, retry_consensus=True,

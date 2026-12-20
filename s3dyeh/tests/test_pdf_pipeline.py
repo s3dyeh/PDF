@@ -12,6 +12,67 @@ from s3dyeh import parse, pipeline
 from s3dyeh.extract import _unit
 
 
+def test_image_only_pages_are_recovered_by_local_ocr_before_tesseract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path]
+) -> None:
+    from s3dyeh import extract, runtime
+
+    source = tmp_path / "scan.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=100, height=100)
+        image.insert_text((10, 40), "Scanned source")
+        page = document.new_page(width=100, height=100)
+        page.insert_image(page.rect, pixmap=image.get_pixmap())
+        document.save(source)
+    for name in runtime.OCR_FILES:
+        (tmp_path / name).touch()
+    pdf_runtime_config(
+        local={"modelDirectory": str(tmp_path), "modelRevision": "test"},
+        ocr={"tessdataDirectory": str(tmp_path), "revision": "test"},
+    )
+    monkeypatch.setattr(extract, "_ocr_blocks", lambda *_a, **_k: pytest.fail("Tesseract ran before local OCR"))
+    recovered = _unit("local", "page:1:local:0", "Scanned source", extraction_method="s3dyeh-ocr",
+                      page=1, bounds=[10, 25, 90, 45])
+
+    def recover(_source: Path, pages: list[int], *, deadline: float) -> dict:
+        assert pages == [1] and deadline > 0
+        return {"ok": True, "units": [recovered], "parserVersions": {},
+                "coverage": {"totalPages": 1, "pages": [{"page": 1, "status": "ocr_extracted"}]}}
+
+    monkeypatch.setattr(pipeline, "_recover_local_pages", recover)
+    result = pipeline.extract_pdf_document(source, auto_models=False)
+    assert result["needsVlmPages"] == []
+    assert result["units"] == [recovered]
+
+
+def test_interactive_scanned_pages_report_progress_before_next_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from s3dyeh import engine
+
+    source = tmp_path / "scans.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        sample = raster.new_page(width=100, height=100)
+        sample.insert_text((10, 40), "Scanned source")
+        for _ in range(3):
+            page = document.new_page(width=100, height=100)
+            page.insert_image(page.rect, pixmap=sample.get_pixmap())
+        document.save(source)
+    progress = []
+    batches = []
+
+    def recover(_path: Path, *, start_page: int, max_pages: int, **_options: object) -> dict:
+        batches.append((start_page, max_pages))
+        assert progress[-1][0] == start_page - 1
+        rows = [{"page": n, "status": "needs_ocr"} for n in range(start_page, start_page + max_pages)]
+        return {"ok": True, "units": [], "coverage": {"totalPages": 3, "pages": rows}}
+
+    monkeypatch.setattr(engine, "extract_with_recovery", recover)
+    parse(source, image_analysis=False, on_progress=lambda done, total: progress.append((done, total)))
+    assert batches == [(1, 1), (2, 1), (3, 1)]
+    assert progress == [(0, 3), (1, 3), (2, 3), (3, 3)]
+
+
 def test_parse_keeps_physical_order_and_deduplicates_overlaps(tmp_path: Path) -> None:
     source = tmp_path / "ranges.pdf"
     with pymupdf.open() as doc:

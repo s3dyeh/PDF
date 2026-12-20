@@ -583,6 +583,21 @@ def _ranges(spec: str, total: int) -> list[tuple[int, int]]:
     return merged
 
 
+def _page_batches(pdf: pymupdf.Document, ranges: list[tuple[int, int]], batch_size: int, *,
+                  interactive_ocr: bool, force_ocr: bool) -> Iterator[tuple[int, int]]:
+    for first, last in ranges:
+        start = first
+        while start <= last:
+            end = min(start + batch_size - 1, last)
+            if interactive_ocr:
+                for number in range(start, end + 1):
+                    if force_ocr or not pdf[number - 1].get_text("words"):
+                        end = max(start, number - 1)
+                        break
+            yield start, end
+            start = end + 1
+
+
 _pdf_lock = RLock()
 _session: ContextVar[dict | None] = ContextVar("s3dyeh_session", default=None)
 Source = str | Path | bytes | BinaryIO
@@ -791,7 +806,8 @@ def _parse_pages(
         prepared[number] = found
         return True
 
-    for start, end in ((i, min(i + batch_size - 1, b)) for a, b in ranges for i in range(a, b + 1, batch_size)):
+    for start, end in _page_batches(pdf, ranges, batch_size, interactive_ocr=on_progress is not None and ocr_mode != "txt",
+                                    force_ocr=ocr_mode == "ocr"):
         if ocr_mode == "ocr":
             from .recovery import extract_local
 

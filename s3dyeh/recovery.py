@@ -21,6 +21,7 @@ from .extract import (
     _readable,
     _unit,
 )
+from .ocr_worker import read_page, read_pixmap
 from .resources import message
 from .runtime import load_pdf_runtime, use_pdf_runtime
 from .scan import space_arabic_digits, upright
@@ -161,8 +162,7 @@ def _tesseract_lines(page: pymupdf.Page, tessdata: str) -> list[tuple[str, pymup
         return []
     try:
         usage.count("tesseract")
-        textpage = page.get_textpage_ocr(language="ara+eng", dpi=dpi, full=True, tessdata=tessdata)
-        layout = page.get_text("dict", textpage=textpage)
+        layout = read_page(page, tessdata, dpi, flags=0, mode="dict")
     except (RuntimeError, ValueError, pymupdf.mupdf.FzErrorLibrary):
         return []
     lines = []
@@ -280,7 +280,7 @@ def _reread_scan_crop(page: pymupdf.Page, bounds: pymupdf.Rect, tessdata: str) -
 def _read_scan_crop(page: pymupdf.Page, clip: pymupdf.Rect, tessdata: str, dpi: int) -> str:
     pixmap = page.get_pixmap(clip=clip, dpi=dpi, alpha=False, colorspace=pymupdf.csRGB)
     usage.count("tesseract")
-    with pymupdf.open("pdf", pixmap.pdfocr_tobytes(language="ara+eng", tessdata=tessdata)) as scan:
+    with pymupdf.open("pdf", read_pixmap(pixmap, tessdata)) as scan:
         return space_arabic_digits(" ".join(scan[0].get_text().split()))
 
 

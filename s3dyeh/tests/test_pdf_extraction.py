@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Never
 
 import pymupdf
@@ -9,6 +10,34 @@ import pytest
 
 from s3dyeh import extract
 from s3dyeh.ligatures import _order_arabic_words
+
+
+def test_stalled_native_ocr_is_bounded_and_leaves_page_unresolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path]
+) -> None:
+    import subprocess
+
+    source = tmp_path / "scan.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=100, height=100)
+        image.insert_text((10, 40), "Scanned evidence")
+        page = document.new_page(width=100, height=100)
+        page.insert_image(page.rect, pixmap=image.get_pixmap())
+        document.save(source)
+    pdf_runtime_config(ocr={"tessdataDirectory": str(tmp_path), "revision": "test"})
+    calls = []
+
+    def timeout(command: list[str], **kwargs: object) -> Never:
+        calls.append(command)
+        assert 0 < kwargs["timeout"] <= 30
+        raise TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    monkeypatch.setattr(pymupdf.Page, "get_textpage_ocr", lambda *_a, **_k: pytest.fail("OCR ran in the caller"))
+    result = extract.extract_pdf(source)
+    assert len(calls) == 1
+    assert result["needsVlmPages"] == [1]
+    assert "ocr_timeout" in result["pageProcessing"][0]["issues"]
 
 
 @pytest.mark.parametrize(
@@ -601,9 +630,9 @@ def test_pdf_ocr_preserves_visible_raster_geometry(
     calls = []
 
     def read_scan(
-        scan: pymupdf.Page, *, flags: int, language: str, dpi: int, full: bool, tessdata: str
-    ) -> pymupdf.TextPage:
-        calls.append((language, dpi, full, tessdata))
+        scan: pymupdf.Page, tessdata: str, dpi: int, *, flags: int, mode: str
+    ) -> list:
+        calls.append((mode, dpi, tessdata))
         assert (scan is page) == (not uses_copy)
         assert not flags & pymupdf.TEXT_USE_CID_FOR_UNKNOWN_UNICODE
         assert not flags & pymupdf.TEXT_USE_GID_FOR_UNKNOWN_UNICODE
@@ -614,16 +643,16 @@ def test_pdf_ocr_preserves_visible_raster_geometry(
         for actual, original in zip(scan.get_drawings(), drawings, strict=True):
             assert (actual["items"], actual["color"]) == (original["items"], original["color"])
         assert bool(list(scan.annots(types=[pymupdf.PDF_ANNOT_REDACT]))) == pending_redaction
-        return scan.get_textpage(flags=flags, clip=pymupdf.Rect(0, 0, 1, 1))
+        return []
 
-    monkeypatch.setattr(pymupdf.Page, "get_textpage_ocr", read_scan)
+    monkeypatch.setattr(extract, "read_page", read_scan)
     with pymupdf.open(source) as document:
         page = document[0]
         drawings = page.get_drawings()
         native_bounds = [list(block[:4]) for block in page.get_text("blocks") if block[6] == 0]
         assert extract._ocr_blocks(page, 1, "local-assets", native_bounds=native_bounds) == []
         assert page.get_text().strip() == ("Native heading" if has_heading else "")
-    assert calls == [("ara+eng", 200, True, "local-assets")]
+    assert calls == [("blocks", 200, "local-assets")]
 
 
 def test_pdf_renderer_retries_at_lower_resolution_to_fit_the_png_limit(

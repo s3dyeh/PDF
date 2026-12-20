@@ -20,6 +20,7 @@ from .lists import (
     tagged_list_items,
 )
 from .notes import attach_table_note_locators
+from .ocr_worker import OcrTimeoutError, read_page
 from .outline import PdfDocumentOutline
 from .positioned_tables import packed_body, recover_positioned_grids
 from .printed_text import covered_percentage_blocks
@@ -457,7 +458,11 @@ def _process_page(
     with scan.upright(page) as original:
         for dpi in scan.resolutions(original.rect):
             report["attempts"] += 1
-            candidates = _ocr_blocks(original, number, tessdata, native_bounds=bounds, dpi=dpi)
+            try:
+                candidates = _ocr_blocks(original, number, tessdata, native_bounds=bounds, dpi=dpi)
+            except OcrTimeoutError:
+                report["issues"].append("ocr_timeout")
+                return status, report
             recovered = []
             for unit in candidates:
                 text = scan.space_arabic_digits(unit["textContent"])
@@ -666,8 +671,9 @@ def _ocr_blocks(
                     graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
                     text=pymupdf.PDF_REDACT_TEXT_REMOVE,
                 )
-            textpage = scan.get_textpage_ocr(flags=flags, language="ara+eng", dpi=dpi, full=True, tessdata=tessdata)
-            blocks = scan.get_text("blocks", textpage=textpage, sort=True)
+            blocks = read_page(scan, tessdata, dpi, flags=flags, mode="blocks")
+    except OcrTimeoutError:
+        raise
     except (RuntimeError, ValueError, pymupdf.mupdf.FzErrorLibrary):
         return []
     return [

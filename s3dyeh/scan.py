@@ -15,6 +15,7 @@ import pymupdf
 from PIL import Image, ImageOps
 
 from . import defaults
+from .ocr_worker import OcrTimeoutError, read_pixmap
 
 # Extraction tolerances and evidence requirements.
 _OCR_CONSENSUS_DPI_COUNT = 2
@@ -233,7 +234,7 @@ def read_enhanced_region(page: pymupdf.Page, box: pymupdf.Rect, tessdata: str, d
 
 
 def _ocr_pixmap(pix: pymupdf.Pixmap, origin: pymupdf.Rect, box: pymupdf.Rect, tessdata: str, dpi: int) -> list[Line]:
-    data = pix.pdfocr_tobytes(language="ara+eng", tessdata=tessdata)
+    data = read_pixmap(pix, tessdata)
     with pymupdf.open("pdf", data) as doc:
         layer = doc[0]
         destination = origin * pymupdf.Matrix(defaults.PDF_POINTS_PER_INCH / dpi, defaults.PDF_POINTS_PER_INCH / dpi)
@@ -292,6 +293,9 @@ def read_panels(
                     break
                 report["attempts"] += 1
                 second = read_region(original, box, tessdata, dpis[1])
+            except OcrTimeoutError:
+                issues.append("region_ocr_timeout")
+                break
             except OCR_ERRORS:
                 issues.append("region_ocr_failed")
                 continue
@@ -304,6 +308,10 @@ def read_panels(
                     try:
                         report["attempts"] += 1
                         third = read_region(original, box, tessdata, third_dpi)
+                    except OcrTimeoutError:
+                        issues.append("region_ocr_timeout")
+                        accepted.extend(lines)
+                        break
                     except OCR_ERRORS:
                         third = []
                     readings.append(third)
@@ -317,12 +325,16 @@ def read_panels(
                             if not any((bounds & existing).get_area() >= _DUPLICATE_LINE_RATIO * max(bounds.get_area(), existing.get_area()) for _, existing in lines):
                                 lines.append((text, bounds))
             if extended_recovery and not complete:
+                timed_out = False
                 for dpi in dpis:
                     if monotonic() >= deadline:
                         break
                     try:
                         report["attempts"] += 1
                         enhanced = read_enhanced_region(original, box, tessdata, dpi)
+                    except OcrTimeoutError:
+                        timed_out = True
+                        break
                     except OCR_ERRORS:
                         continue
                     for prior in readings:
@@ -337,6 +349,10 @@ def read_panels(
                     readings.append(enhanced)
                     if complete:
                         break
+                if timed_out:
+                    issues.append("region_ocr_timeout")
+                    accepted.extend(lines)
+                    break
             accepted.extend(lines)
             if complete:
                 report["regions_accepted"] += 1

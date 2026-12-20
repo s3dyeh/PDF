@@ -20,7 +20,7 @@ The shared layout and OCR assets are in `models/layout-v4/`. The V6 checkpoint i
 
 ## Enable the Arabic book OCR model (Nuqta 4B)
 
-Version 1.5.4 supports a persistent, private Nuqta 4B OCR server for image-only Arabic books. It uses the pinned Q4_K_M weights and vision projector and checks printed leading identifiers using the library's separately trained Arabic digit model. The existing PDF container keeps its current 3 GiB limit. Nuqta runs in a separate container with 8 GiB of memory and four CPU threads by default. Reserve sufficient host memory for both services and increase the model resources if needed.
+Version 1.5.4 supports a persistent, private Nuqta 4B OCR server for image-only Arabic books. It uses the pinned Q4_K_M weights and vision projector and checks printed leading identifiers using the library's separately trained Arabic digit model. The existing PDF container uses a separate 3 GiB limit. Nuqta runs in a separate container with a 6 GiB memory limit and four CPU threads by default. Reserve sufficient host memory for both services.
 
 From the production checkout, after the existing private PDF network and V6 assets are available, run:
 
@@ -36,7 +36,7 @@ The preparation script downloads and checks the two public GGUF files (approxima
 For a server with additional available CPU and memory, set the resources before preparation:
 
 ```bash
-export NUQTA_CPUS=8 NUQTA_THREADS=8 NUQTA_MEMORY=10g
+export NUQTA_CPUS=8 NUQTA_THREADS=8 NUQTA_MEMORY=6g
 bash deploy/nuqta/prepare.sh
 ```
 

@@ -12,7 +12,7 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 256
     cpus: "${NUQTA_CPUS:-4}"
-    mem_limit: "${NUQTA_MEMORY:-8g}"
+    mem_limit: "${NUQTA_MEMORY:-6g}"
     environment:
       HOME: /tmp
       TMPDIR: /tmp

@@ -21,11 +21,12 @@ print(document.markdown())
 
 | Guide | What you will learn | Installed command |
 | --- | --- | --- |
-| [Library flow](flow.md) | Inputs, detection, OCR, table V4, evidence, and outputs | `s3dyeh docs flow` |
+| [Library flow](flow.md) | Inputs, detection, OCR, table V6, evidence, and outputs | `s3dyeh docs flow` |
 | [شرح مسار المكتبة بالعربية](flow-ar.md) | خطوات التحليل والتحقق والتصدير بالعربية | `s3dyeh docs flow-ar` |
 | [Customization](customization.md) | Parser profiles, models, callbacks, exports, and RAG budgets | `s3dyeh docs customization` |
 | [VLLM integration](vllm.md) | One model for visual and textual evidence, routing, model replacement and usage | `s3dyeh docs vllm` |
 | [Python API](api.md) | Public objects, method signatures, and output contracts | `s3dyeh docs api` |
+| [Benchmarks](benchmarks.md) | Recorded evaluation methods, reference scope, results, and limitations | `s3dyeh docs benchmarks` |
 | [Runnable examples](../examples/README.md) | Complete usage examples with arguments and expected output | `python -m s3dyeh.examples.quickstart` |
 
 Python code can retrieve the installed guides as Markdown.

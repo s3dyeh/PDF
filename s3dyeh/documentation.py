@@ -4,7 +4,7 @@ from importlib.resources import files
 
 from .resources import message
 
-DOCUMENTATION_TOPICS = ("index", "flow", "flow-ar", "customization", "vllm", "api")
+DOCUMENTATION_TOPICS = ("index", "flow", "flow-ar", "customization", "vllm", "api", "benchmarks")
 
 
 def documentation(topic: str = "index") -> str:

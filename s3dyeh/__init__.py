@@ -1,6 +1,6 @@
 """S3dyeh PDF local parsing and OCR."""
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 from .book import TableGroup, normalize_for_search
 from .comparison import compare

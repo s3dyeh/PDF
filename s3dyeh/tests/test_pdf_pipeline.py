@@ -15,7 +15,7 @@ from s3dyeh.extract import _unit
 def test_nuqta_is_the_only_ocr_engine_for_scans_and_failure_stays_for_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path],
 ) -> None:
-    from s3dyeh import nuqta_cells, runtime
+    from s3dyeh import nuqta_page_reader, runtime
 
     source = tmp_path / "nuqta-scan.pdf"
     with pymupdf.open() as raster, pymupdf.open() as document:
@@ -31,11 +31,11 @@ def test_nuqta_is_the_only_ocr_engine_for_scans_and_failure_stays_for_review(
     assert runtime.load_pdf_runtime().tessdata_dir is None
     calls = []
 
-    def model(*args: object, **kwargs: object) -> str:
+    def model(*args: object, **kwargs: object) -> nuqta_page_reader.Reading:
         calls.append(1)
-        return "Printed source 123"
+        return nuqta_page_reader.Reading("Printed source 123", True, "stop")
 
-    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
     monkeypatch.setattr(pipeline, "_recover_local_pages", lambda *a, **k: pytest.fail("local OCR invoked"))
     result = parse(source, auto_models=False, image_analysis=False)
     assert calls == [1]
@@ -48,8 +48,7 @@ def test_nuqta_is_the_only_ocr_engine_for_scans_and_failure_stays_for_review(
     assert calls == [1, 1] and not evidence["needsVlmPages"]
     assert evidence["pageProcessing"][0]["nuqta_primary"]["status"] == "completed"
 
-    monkeypatch.setattr(nuqta_cells, "_read_book_server", lambda *a, **k: "")
-    monkeypatch.setattr(nuqta_cells, "check_book_server", lambda *a: False)
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", lambda *a, **k: nuqta_page_reader.Reading("", False, "timeout"))
     failed = parse(source, auto_models=False, image_analysis=False, page_range="1")
     assert failed.pages[0].status == "needs_ocr"
     assert failed.pages[0].processing["nuqta_primary"]["status"] == "needs_review"

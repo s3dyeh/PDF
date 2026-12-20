@@ -372,6 +372,7 @@ def create_ui(
         stop = Event()
         counts = (0, 0)
         vision_counts = (0, 0)
+        ocr_counts = (0, 0)
         reused = False
 
         def update(done: int, total: int) -> None:
@@ -385,6 +386,12 @@ def create_ui(
             if stop.is_set():
                 raise CancelledError()
             vision_counts = done, total
+
+        def update_ocr(page: int, characters: int) -> None:
+            nonlocal ocr_counts
+            if stop.is_set():
+                raise CancelledError()
+            ocr_counts = page, characters
 
         def process() -> ParseResult:
             nonlocal reused
@@ -402,6 +409,7 @@ def create_ui(
                 preserve_styles=True,
                 on_progress=update,
                 on_vision_progress=update_vision,
+                on_ocr_progress=update_ocr,
                 **({"vllm": reader} if reader is not None else {}),
             )
 
@@ -424,6 +432,8 @@ def create_ui(
                 if vision_counts[1]:
                     done, total = vision_counts
                     label = ui("ui.vllm_review_progress", current=done, count=total)
+                if ocr_counts[0]:
+                    label = ui("ui.nuqta_progress", page=ocr_counts[0], characters=ocr_counts[1])
                 elapsed = int(time.monotonic() - start)
                 bar = f'value="{done}" max="{total}"' if total else ""
                 yield {

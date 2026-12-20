@@ -54,7 +54,7 @@ data['ocr'] = {'resolveBlankPages': True, 'arabicBook': {
     'apiBase': 'http://nuqta-ocr:8080/v1',
     'modelId': 'nuqta-arabic-ocr-4b',
     'revision': revision + ':Q4_K_M:mmproj-f16',
-    'timeout': 180,
+    'timeout': 300,
     'cacheDirectory': '/tmp/s3dyeh-nuqta-cache',
     'tableCells': True,
 }}

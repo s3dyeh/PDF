@@ -398,6 +398,7 @@ def _page_result(
 ) -> Page:
     number = page.number + 1
     blocks = []
+    nuqta_page = any(u["extractionMethod"].startswith("s3dyeh-nuqta-") for u in units)
     turned = any(u["extractionMethod"].startswith("s3dyeh-sideways") for u in units)
     mixed = any(u["extractionMethod"] == "tesseract-region" for u in units)
     notes = {key for u in units for key in u["locatorJson"].get("noteBlockLocators", [])}
@@ -471,7 +472,7 @@ def _page_result(
                 replace(b, role="paragraph_title") if re.search(VOCABULARY["chapter_pattern"], search_key(b.text)) else b
                 for b in blocks
             ]
-    if regions and not turned:
+    if regions and not turned and not nuqta_page:
         blocks = _recover_grids(page, blocks, regions, images)
         if vision is not None:
             for box in _unmatched_table_boxes(blocks, regions):
@@ -499,8 +500,9 @@ def _page_result(
     if images:
         pictures = [_figure(page, page.rect, 1)] if chapter else _compose_figures(page, page_images(page), regions)
         if pictures:
-            blocks = _figure_labels(blocks, pictures, regions)
-            if turned:
+            if not nuqta_page:
+                blocks = _figure_labels(blocks, pictures, regions)
+            if turned or nuqta_page:
                 blocks.extend(pictures)
             else:
                 blocks = _ordered([(b.bbox, b.text, b) for b in blocks + pictures], page.rect.width)
@@ -541,7 +543,7 @@ def _page_result(
             matches.append((i, match))
         # Order matched regions by the detector's reading order. Keep unmatched
         # blocks anchored to their geometric slots, including captions and notes.
-        if not turned:
+        if not turned and not nuqta_page:
             matched = [blocks[i] for i, _ in sorted(matches, key=lambda pair: pair[1])]
             for (i, _), block in zip(matches, matched, strict=True):
                 blocks[i] = block
@@ -550,7 +552,8 @@ def _page_result(
                 page.rect.width,
                 keep_model_order=True,
             )
-    blocks = _reading_flow(_restore_positioned_table_context(blocks, units, page.rect.height))
+    if not nuqta_page:
+        blocks = _reading_flow(_restore_positioned_table_context(blocks, units, page.rect.height))
     text = "\n\n".join(b.text for b in blocks if b.text)
     context = next((u["locatorJson"] for u in units if "documentOutline" in u["locatorJson"]), {})
     return Page(
@@ -632,6 +635,7 @@ def parse(
     config: Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     on_vision_progress: Callable[[int, int], None] | None = None,
+    on_ocr_progress: Callable[[int, int], None] | None = None,
     auto_models: bool = True,
 ) -> ParseResult:
     """Return page text in reading order. Report completed and selected page counts."""
@@ -708,6 +712,7 @@ def parse(
                     on_progress,
                     on_vision_progress,
                     identity,
+                    on_ocr_progress,
                 )
                 for page in result.pages:
                     if page.page_idx + 1 in ignored:
@@ -761,6 +766,7 @@ def _parse_pages(
     on_progress: Callable[[int, int], None] | None = None,
     on_vision_progress: Callable[[int, int], None] | None = None,
     document_id: str = "",
+    on_ocr_progress: Callable[[int, int], None] | None = None,
 ) -> ParseResult:
     pages = []
     plots = {}
@@ -827,7 +833,8 @@ def _parse_pages(
                                     interactive_ocr=(on_progress is not None or runtime.arabic_book_enabled) and ocr_mode != "txt",
                                     force_ocr=ocr_mode == "ocr"):
         if ocr_mode == "ocr" and runtime.arabic_book_enabled:
-            result = extract_with_recovery(source, start_page=start, max_pages=end - start + 1, force_nuqta=True)
+            result = extract_with_recovery(source, start_page=start, max_pages=end - start + 1, force_nuqta=True,
+                                           on_ocr_progress=on_ocr_progress)
         elif ocr_mode == "ocr":
             from .recovery import extract_local
 
@@ -836,6 +843,7 @@ def _parse_pages(
             result = extract_with_recovery(
                 source, start_page=start, max_pages=end - start + 1, retry_failed=page_context,
                 native_series=native_series if not needs_vision else None,
+                **({"on_ocr_progress": on_ocr_progress} if on_ocr_progress else {}),
             )
         else:
             result = extract_pdf(source, start_page=start, max_pages=end - start + 1, allow_ocr=False)

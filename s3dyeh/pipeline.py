@@ -131,6 +131,7 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
 def extract_with_recovery(
     path: Path, max_pages: int | None = None, start_page: int = 1, *,
     retry_failed: bool = False, native_series: Callable[[int], bool] | None = None, force_nuqta: bool = False,
+    on_ocr_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Recover text only. The caller handles symbols once, after layout and OCR."""
     deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
@@ -139,7 +140,7 @@ def extract_with_recovery(
         native = extract_pdf(path, max_pages=max_pages, start_page=start_page, allow_ocr=False)
         if not native.get("ok"):
             return native
-        return _recover_nuqta_pages(path, native, runtime, force=force_nuqta)
+        return _recover_nuqta_pages(path, native, runtime, force=force_nuqta, on_ocr_progress=on_ocr_progress)
     local_ready = bool(config_path() and runtime.local_model_dir and runtime.local_model_revision
                        and all((Path(runtime.local_model_dir) / name).is_file() for name in OCR_FILES))
     native = extract_pdf(path, max_pages=max_pages, start_page=start_page,
@@ -203,7 +204,8 @@ def extract_with_recovery(
     return result
 
 
-def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime, *, force: bool) -> dict[str, Any]:
+def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime, *, force: bool,
+                         on_ocr_progress: Callable[[int, int], None] | None = None) -> dict[str, Any]:
     from .nuqta_primary import read_scan_page
 
     plans = {plan["page"]: plan for plan in native.get("pageProcessing", [])}
@@ -217,11 +219,17 @@ def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime
             plan = plans.get(number, {})
             if plan.get("route") == "blank" or (not force and number not in unresolved):
                 continue
+            if on_ocr_progress:
+                on_ocr_progress(number, 0)
             try:
-                units, primary, complete = read_scan_page(pdf[number - 1], runtime)
+                units, primary, complete = read_scan_page(pdf[number - 1], runtime,
+                                                         (lambda count: on_ocr_progress(number, count)) if on_ocr_progress else None)
             except (OSError, RuntimeError, ValueError):
                 units, complete = [], False
                 primary = {"status": "needs_review", "calls": 0, "layout_regions": [], "error": "nuqta_page_failed"}
+            finally:
+                if on_ocr_progress:
+                    on_ocr_progress(0, 0)
             plan["nuqta_primary"] = primary
             plan["ocr_calls"] = {"nuqta_page": primary["calls"]}
             if primary.get("model_revision"):
@@ -237,7 +245,7 @@ def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime
                 installed = True
             else:
                 for unit in units:
-                    if not _overlaps_existing(unit, by_page[number]):
+                    if unit["locatorJson"].get("bbox") and not _overlaps_existing(unit, by_page[number]):
                         _insert_recovered_unit(by_page[number], unit)
                         installed = True
             if complete and installed:

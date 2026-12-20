@@ -1,4 +1,3 @@
-import json
 from dataclasses import replace
 
 import numpy as np
@@ -59,17 +58,21 @@ def test_raster_rules_recover_numeric_columns_and_baselines(open_stub: bool) -> 
 
 
 def test_nuqta_primary_uses_raster_grid_coordinates_and_rejects_shifted_matrices(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh import nuqta_page_reader
     from s3dyeh.nuqta_primary import read_scan_page
 
     document, expected = _scan()
     runtime = PdfRuntime(arabic_book_api_base="http://nuqta-ocr:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b")
     calls = []
 
-    def model(*args: object, **kwargs: object) -> str:
-        calls.append(1)
-        return json.dumps({"T1": expected})
+    def html_rows(rows: list[list[str]]) -> str:
+        return '<table dir="rtl">' + "".join("<tr>" + "".join(f"<td>{value}</td>" for value in row[::-1]) + "</tr>" for row in rows) + "</table>"
 
-    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
+    def model(*args: object, **kwargs: object) -> nuqta_page_reader.Reading:
+        calls.append(1)
+        return nuqta_page_reader.Reading(html_rows(expected), True, "stop")
+
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
     monkeypatch.setattr(scanned_tables, "ArabicOCR", lambda *a, **k: pytest.fail("local cell OCR invoked"))
     with document:
         units, plan, complete = read_scan_page(document[0], runtime)
@@ -79,9 +82,11 @@ def test_nuqta_primary_uses_raster_grid_coordinates_and_rejects_shifted_matrices
         assert len(table["valueBoxes"]) == 9
         assert table["valueBoxes"]["1:1"][0] < table["valueBoxes"]["1:2"][0]
 
-        monkeypatch.setattr(nuqta_cells, "_read_book_server", lambda *a, **k: json.dumps({"T1": [row[:-1] for row in expected]}))
+        monkeypatch.setattr(nuqta_page_reader, "_server_read", lambda *a, **k: nuqta_page_reader.Reading(
+            html_rows([row[:-1] for row in expected]), True, "stop"))
         units, plan, complete = read_scan_page(document[0], runtime)
-        assert not units and not complete and plan["status"] == "needs_review"
+        assert not complete and plan["status"] == "needs_review"
+        assert units[0]["locatorJson"]["requiresReview"] and not units[0]["locatorJson"].get("valueBoxes")
 
 
 def test_nuqta_primary_inherits_continuation_headers_without_losing_first_row() -> None:
@@ -98,6 +103,19 @@ def test_nuqta_primary_inherits_continuation_headers_without_losing_first_row() 
     assert second["locatorJson"]["columnHeaderPaths"] == first["locatorJson"]["columnHeaderPaths"]
     assert second["locatorJson"]["columnHeaderSource"] == first["locator"]
     assert second["locatorJson"]["valueBoxes"]["0:1"]
+
+
+def test_nuqta_uses_printed_rules_without_v6_inference_when_the_html_grid_agrees() -> None:
+    from s3dyeh.nuqta_primary import ReadingTable, _geometry
+
+    class UnneededModel:
+        def predict(self, *args: object) -> None:
+            pytest.fail("unnecessary V6 inference on a verified ruled grid")
+
+    document, expected = _scan()
+    with document:
+        grid = _geometry(document[0], pymupdf.Rect(8, 8, 252, 92), UnneededModel(), ReadingTable(expected, [], 1))
+    assert grid.shape == (4, 4) and grid.source == "raster"
 
 
 def test_scanned_table_reads_each_cell_independently_and_records_positions() -> None:

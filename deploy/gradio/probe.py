@@ -158,7 +158,9 @@ with TestClient(application(), base_url=ORIGIN) as client:
         image = page.get_pixmap(dpi=200).tobytes("png")
     if runtime.arabic_book_enabled:
         # The stage container has no network. Exercise the Nuqta-only routing with a fixed response.
-        with patch("s3dyeh.nuqta_cells._read_book_server", return_value="إجمالي الصادرات\nPDF TEST 2025"), \
+        from s3dyeh.nuqta_page_reader import Reading
+
+        with patch("s3dyeh.nuqta_page_reader._server_read", return_value=Reading("إجمالي الصادرات\nPDF TEST 2025", True, "stop")), \
              patch("s3dyeh.pipeline._recover_local_pages", side_effect=AssertionError("local OCR invoked")):
             response = client.post("/parse?suffix=png&tier=basic&ocr_mode=ocr&format=zip",
                                    headers={"Content-Type": "application/octet-stream"}, content=image)

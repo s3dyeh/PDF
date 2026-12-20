@@ -12,8 +12,9 @@ from s3dyeh import parse, pipeline
 from s3dyeh.extract import _unit
 
 
+@pytest.mark.parametrize("worker_available", [True, False])
 def test_image_only_pages_are_recovered_by_local_ocr_before_tesseract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path], worker_available: bool
 ) -> None:
     from s3dyeh import extract, runtime
 
@@ -30,19 +31,29 @@ def test_image_only_pages_are_recovered_by_local_ocr_before_tesseract(
         local={"modelDirectory": str(tmp_path), "modelRevision": "test"},
         ocr={"tessdataDirectory": str(tmp_path), "revision": "test"},
     )
-    monkeypatch.setattr(extract, "_ocr_blocks", lambda *_a, **_k: pytest.fail("Tesseract ran before local OCR"))
     recovered = _unit("local", "page:1:local:0", "Scanned source", extraction_method="s3dyeh-ocr",
                       page=1, bounds=[10, 25, 90, 45])
+    calls = []
+
+    def ocr_blocks(*_args: object, **_kwargs: object) -> list[dict]:
+        assert calls == ["local"] and not worker_available
+        calls.append("tesseract")
+        return [recovered]
 
     def recover(_source: Path, pages: list[int], *, deadline: float) -> dict:
         assert pages == [1] and deadline > 0
+        calls.append("local")
+        if not worker_available:
+            return {"ok": False, "error": "worker_failed"}
         return {"ok": True, "units": [recovered], "parserVersions": {},
                 "coverage": {"totalPages": 1, "pages": [{"page": 1, "status": "ocr_extracted"}]}}
 
+    monkeypatch.setattr(extract, "_ocr_blocks", ocr_blocks)
     monkeypatch.setattr(pipeline, "_recover_local_pages", recover)
     result = pipeline.extract_pdf_document(source, auto_models=False)
     assert result["needsVlmPages"] == []
     assert result["units"] == [recovered]
+    assert calls == (["local"] if worker_available else ["local", "tesseract"])
 
 
 def test_interactive_scanned_pages_report_progress_before_next_page(
@@ -212,7 +223,7 @@ def test_failed_ocr_batch_is_split_before_page_review(monkeypatch: pytest.Monkey
     monkeypatch.setattr(pipeline, "extract_pdf", lambda *_a, **_k: native)
     attempts = []
 
-    def recover(_path, pages, *, deadline):
+    def recover(_path: Path, pages: list[int], *, deadline: float) -> dict:
         attempts.append(pages)
         if len(pages) > 1:
             return {"ok": False, "error": "timeout"}

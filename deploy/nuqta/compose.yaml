@@ -1,0 +1,60 @@
+name: s3dyeh-pdf-nuqta
+
+services:
+  nuqta-ocr:
+    image: ghcr.io/ggml-org/llama.cpp:server-v1.2.0@sha256:e3f7294ef852457f7eaebcd34bf021e26a5d3433d5f8f01183787debd3e109ca
+    container_name: s3dyeh-pdf-nuqta
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    cpus: "${NUQTA_CPUS:-4}"
+    mem_limit: "${NUQTA_MEMORY:-8g}"
+    environment:
+      HOME: /tmp
+      TMPDIR: /tmp
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
+    volumes:
+      - type: bind
+        source: /opt/s3dyeh-pdf-runtime/models/nuqta-4b
+        target: /models
+        read_only: true
+    command:
+      - -m
+      - /models/nuqta-ocr-4b-Q4_K_M.gguf
+      - --mmproj
+      - /models/nuqta-ocr-4b-mmproj-f16.gguf
+      - --alias
+      - nuqta-arabic-ocr-4b
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -c
+      - "8192"
+      - --parallel
+      - "1"
+      - --threads
+      - "${NUQTA_THREADS:-4}"
+      - --threads-batch
+      - "${NUQTA_THREADS:-4}"
+      - --image-max-tokens
+      - "4096"
+      - --temp
+      - "0"
+      - --n-gpu-layers
+      - "0"
+      - --no-mmproj-offload
+      - --jinja
+    networks:
+      pdf_private:
+        aliases: [nuqta-ocr]
+
+networks:
+  pdf_private:
+    external: true
+    name: s3dyeh-pdf-private

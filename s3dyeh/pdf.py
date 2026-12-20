@@ -194,6 +194,12 @@ class Table(Block):
     value_boxes: dict[str, list[float]] = field(default_factory=dict, kw_only=True)
     number_notes: dict[str, str] = field(default_factory=dict, kw_only=True)
     requires_review: bool = field(default=False, kw_only=True)
+    column_header_source: str | None = field(default=None, kw_only=True)
+    column_edges: list[float] = field(default_factory=list, kw_only=True)
+    ocr_unverified_cells: list[list[int]] = field(default_factory=list, kw_only=True)
+    ocr_cross_checks: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
+    ocr_candidates: dict[str, dict[str, Any]] = field(default_factory=dict, kw_only=True)
+    ocr_glyph_cells: list[list[int]] = field(default_factory=list, kw_only=True)
 
     @property
     def preview_path(self) -> str:
@@ -267,6 +273,12 @@ class Table(Block):
             "cells": self.cells,
             "headerRowCount": self.header_row_count,
             "columnHeaderPaths": self.column_header_paths,
+            **({"columnHeaderSource": self.column_header_source} if self.column_header_source else {}),
+            **({"columnEdges": self.column_edges} if self.column_edges else {}),
+            **({"ocrUnverifiedCells": self.ocr_unverified_cells} if self.ocr_unverified_cells else {}),
+            **({"ocrCrossChecks": self.ocr_cross_checks} if self.ocr_cross_checks else {}),
+            **({"ocrCandidates": self.ocr_candidates} if self.ocr_candidates else {}),
+            **({"ocrGlyphCells": self.ocr_glyph_cells} if self.ocr_glyph_cells else {}),
             "cellSpans": self.cell_spans,
             **({"expandedCells":expanded,"expandedCellOrigins":origins} if origins else {}),
             **({"tableSegments": segments} if segments else {}),
@@ -575,6 +587,12 @@ class ParseResult:
                     cells=b["cells"],
                     header_row_count=b["headerRowCount"],
                     column_header_paths=b["columnHeaderPaths"],
+                    column_header_source=b.get("columnHeaderSource"),
+                    column_edges=b.get("columnEdges", []),
+                    ocr_unverified_cells=b.get("ocrUnverifiedCells", []),
+                    ocr_cross_checks=b.get("ocrCrossChecks", []),
+                    ocr_candidates=b.get("ocrCandidates", {}),
+                    ocr_glyph_cells=b.get("ocrGlyphCells", []),
                     cell_spans=b["cellSpans"],
                     value_boxes=b.get("valueBoxes", {}),
                     number_notes=b.get("numberNotes", {}),
@@ -983,6 +1001,8 @@ class ParseResult:
         for table in [*self.tables, *(g.combined() for g in self.table_groups)]:
             stream = StringIO(newline="")
             expanded, _ = table.expanded_cells()
+            if table.column_header_source and not table.header_row_count:
+                expanded = [["\n".join(path) for path in table.column_header_paths], *expanded]
             csv.writer(stream).writerows(expanded)
             write("tables/" + table.filename, stream.getvalue().encode("utf-8-sig"))
             if table.preview:
@@ -1078,6 +1098,18 @@ def _serialize_block(block: Block, page: Page, index: int, structured: bool, bas
             expanded, origins = block.expanded_cells()
             if origins:
                 item.update(expanded_cells=expanded, expanded_cell_origins=origins)
+            if block.column_header_source:
+                item["column_header_source"] = block.column_header_source
+            if block.column_edges:
+                item["column_edges"] = block.column_edges
+            if block.ocr_unverified_cells:
+                item["ocr_unverified_cells"] = block.ocr_unverified_cells
+            if block.ocr_cross_checks:
+                item["ocr_cross_checks"] = block.ocr_cross_checks
+            if block.ocr_candidates:
+                item["ocr_candidates"] = block.ocr_candidates
+            if block.ocr_glyph_cells:
+                item["ocr_glyph_cells"] = block.ocr_glyph_cells
         return item
     body = {
         "type": role + "_body",

@@ -18,6 +18,30 @@ chmod -R a+rX models/layout-v4
 
 The shared layout and OCR assets are in `models/layout-v4/`. The V6 checkpoint is in `models/layout-v4/table-structure-v6/` and uses `config-onnx-v6.json`. The updater tests this configuration in a separate container, then switches both the PDF image and configuration at activation. The previous image and model configuration remain available for rollback. Model files and runtime settings stay outside Git. Keep the versioned files in place while a release is staged or retained for rollback.
 
+## Enable the Arabic book OCR model (Nuqta 4B)
+
+Version 1.5.4 supports a persistent, private Nuqta 4B OCR server for image-only Arabic books. It uses the pinned Q4_K_M weights and vision projector and checks printed leading identifiers using the library's separately trained Arabic digit model. The existing PDF container keeps its current 3 GiB limit. Nuqta runs in a separate container with 8 GiB of memory and four CPU threads by default. Reserve sufficient host memory for both services and increase the model resources if needed.
+
+From the production checkout, after the existing private PDF network and V6 assets are available, run:
+
+```bash
+cd /opt/s3dyeh-pdf
+bash deploy/nuqta/prepare.sh
+bash deploy/update.sh stage
+bash deploy/update.sh activate
+```
+
+The preparation script downloads and checks the two public GGUF files (approximately 3.6 GB total), pulls the pinned llama.cpp server image, starts the isolated service and verifies its exact model identifier from the running PDF container. It creates `config-onnx-v6-nuqta4b.json` only after the service is ready. The updater stages this file and checks Nuqta again before completing activation. It also supports the separate VLLM-enabled configuration if `vllm.env` is present. Existing releases remain eligible for rollback.
+
+For a server with additional available CPU and memory, set the resources before preparation:
+
+```bash
+export NUQTA_CPUS=8 NUQTA_THREADS=8 NUQTA_MEMORY=10g
+bash deploy/nuqta/prepare.sh
+```
+
+The 4B model is loaded once by the private inference service and reused for subsequent pages. The PDF process requests OCR only for eligible scanned Arabic book pages, keeping the existing layout and table-structure models available for other documents. OCR response caching is local to the PDF container. The source page and independently recognized identifiers remain available for audit, and pages with unresolved identifier disagreements keep their review status.
+
 ## Enable VLLM on the hosted reader
 
 To activate the optional model on the site, enter the OpenAI API key on the host. Terra (`gpt-6.1-terra`) is the default. If the credential file already exists, edit it to preserve existing provider credentials.

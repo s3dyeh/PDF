@@ -79,7 +79,7 @@ class ArabicOCR:
         if self.recognizer.get_outputs()[0].shape[-1] != len(self.symbols):
             raise ValueError(message("error.the_ocr_dictionary_does_not_match"))
 
-    def _recognize(self, crop: np.ndarray) -> tuple[str, float]:
+    def _recognize(self, crop: np.ndarray, *, visual_order: bool = False) -> tuple[str, float]:
         width = max(1, min(_MAX_RECOGNITION_WIDTH, round(crop.shape[1] * _RECOGNITION_HEIGHT / crop.shape[0])))
         pixels = np.asarray(Image.fromarray(crop).resize((width, _RECOGNITION_HEIGHT)), dtype=np.float32)
         batch = np.zeros((1, 3, _RECOGNITION_HEIGHT, max(width, _MIN_RECOGNITION_WIDTH)), dtype=np.float32)
@@ -91,7 +91,7 @@ class ArabicOCR:
         if not keep.any():
             return "", 0.0
         text = "".join(self.symbols[i] for i in ids[keep])
-        return decode_arabic_ctc(text).strip(), float(scores.max(axis=1)[keep].mean())
+        return (text if visual_order else decode_arabic_ctc(text)).strip(), float(scores.max(axis=1)[keep].mean())
 
     def read_cell(self, page: pymupdf.Page, box: pymupdf.Rect, angle: int) -> str:
         """Accept only consistent, high-confidence reads of a damaged cell at two resolutions."""

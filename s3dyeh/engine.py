@@ -29,7 +29,7 @@ from .positioned_visual import PositionedVisual
 from .qr import add_qr_codes
 from .resources import VOCABULARY, YEAR_PATTERN, catalog, message
 from .ruled_tables import recover_printed_page
-from .runtime import LAYOUT_FILES, load_pdf_runtime, use_pdf_runtime
+from .runtime import LAYOUT_FILES, OCR_FILES, load_pdf_runtime, use_pdf_runtime
 from .scan import upright
 from .sideways import read_sideways
 from .statistical_checks import year
@@ -806,9 +806,21 @@ def _parse_pages(
         prepared[number] = found
         return True
 
-    for start, end in _page_batches(pdf, ranges, batch_size, interactive_ocr=on_progress is not None and ocr_mode != "txt",
+    for start, end in _page_batches(pdf, ranges, batch_size,
+                                    interactive_ocr=(on_progress is not None or runtime.arabic_book_enabled) and ocr_mode != "txt",
                                     force_ocr=ocr_mode == "ocr"):
-        if ocr_mode == "ocr":
+        book_result = None
+        book_attempted = False
+        if start == end and runtime.arabic_book_enabled and ocr_mode == "auto":
+            from .book_ocr import extract_visual_book, visual_book_evidence
+
+            candidate = visual_book_evidence(pdf[start - 1])
+            if candidate and candidate.get("identifiers"):
+                book_attempted = True
+                book_result = extract_visual_book(pdf[start - 1], runtime, candidate)
+        if book_result is not None:
+            result = book_result
+        elif ocr_mode == "ocr":
             from .recovery import extract_local
 
             result = extract_local(source, list(range(start, end + 1)), force_ocr=True)
@@ -861,6 +873,34 @@ def _parse_pages(
                 review_regions[number] = regions
             pages.append(_page_result(page, units, status, analyze_images, regions, page_vision, formula_enable))
             pages[-1] = replace(pages[-1], processing={**plan, "layout": use_layout})
+            if assets and ocr_mode != "txt" and use_layout and all((Path(assets) / name).is_file() for name in OCR_FILES):
+                from .scanned_tables import recover_scanned_tables
+
+                pages[-1] = recover_scanned_tables(page, pages[-1], regions, Path(assets), analyze_images)
+            book_evidence = plan.get("arabic_book_ocr")
+            if (runtime.arabic_book_enabled and not pages[-1].tables and plan.get("route") == "scan"
+                    and plan.get("ocr_language") == "ara" and not (book_evidence or {}).get("model")):
+                from .book_ocr import visual_book_evidence
+
+                book_evidence = book_evidence or visual_book_evidence(page)
+            if (runtime.arabic_book_enabled and book_evidence and not pages[-1].tables
+                    and not book_evidence.get("model") and not book_attempted):
+                from .book_ocr import book_reading_complete, recognize_visual_book
+                reading = recognize_visual_book(page, runtime, book_evidence)
+                if reading is not None:
+                    text, audit = reading
+                    locator = f"page:{number}:arabic-book-model"
+                    block = Block(number, locator, tuple(page.rect), text, role="text")
+                    processing = dict(pages[-1].processing)
+                    complete = book_reading_complete(text, book_evidence, audit)
+                    processing["arabic_book_ocr"] = {**book_evidence, **audit, "unverified_locators": [] if complete else [locator]}
+                    pages[-1] = replace(pages[-1], text=text, status="ocr_extracted" if complete else "needs_ocr",
+                                        blocks=[block, *(b for b in pages[-1].blocks if b.kind != "text")],
+                                        processing=processing)
+                else:
+                    pages[-1].processing["arabic_book_ocr"] = {**book_evidence, "model_error": "unavailable_or_incomplete"}
+            elif book_attempted and book_result is None:
+                pages[-1].processing["arabic_book_ocr"] = {**(book_evidence or {}), "model_error": "unavailable_or_incomplete"}
             if preserve_styles:
                 pages[-1] = native_styles(page, pages[-1])
             if analyze_images:
@@ -911,6 +951,10 @@ def _parse_pages(
             models[key] = TableStructureModel(Path(runtime.table_structure_dir))
         pages = [recover_page(models[key], pdf[p.page_idx], p, structure_regions.get(p.page_idx + 1, []),
                               image_analysis, cited=references) if p.status != "blank" else p for p in pages]
+    if any(table.column_edges for page in pages for table in page.tables):
+        from .scanned_tables import reconcile_scanned_editions
+
+        pages = reconcile_scanned_editions(pages)
     pages = [validate_page(pdf[p.page_idx], p, image_analysis, cited=references) for p in pages]
     if ocr_mode != "ocr" and not needs_vision:
         pages = [recover_series(pdf[p.page_idx], p, references, prepared.get(p.page_idx + 1)) for p in pages]

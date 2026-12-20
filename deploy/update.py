@@ -29,6 +29,11 @@ LEGACY_CONFIG = "config-onnx.json"
 PREVIOUS_CONFIG = "config-onnx-v4.json"
 MODEL_CONFIG = "config-onnx-v6.json"
 VLLM_CONFIG = "config-onnx-v6-vllm.json"
+NUQTA_CONFIG = "config-onnx-v6-nuqta4b.json"
+NUQTA_VLLM_CONFIG = "config-onnx-v6-nuqta4b-vllm.json"
+VLLM_CONFIGS = {VLLM_CONFIG, NUQTA_VLLM_CONFIG}
+NUQTA_CONFIGS = {NUQTA_CONFIG, NUQTA_VLLM_CONFIG}
+CONFIGS = (LEGACY_CONFIG, PREVIOUS_CONFIG, MODEL_CONFIG, VLLM_CONFIG, NUQTA_CONFIG, NUQTA_VLLM_CONFIG)
 VLLM_ENV = "vllm.env"
 PRIVATE_NETWORK = "s3dyeh-pdf-private"
 EGRESS_NETWORK = "s3dyeh-pdf-egress"
@@ -105,7 +110,7 @@ def validate(override: Path, tag: str) -> str:
     )
     mounts = {m["target"]: m for m in service["volumes"]}
     allowed = {
-        "/app/config.json": {LEGACY_CONFIG, PREVIOUS_CONFIG, MODEL_CONFIG, VLLM_CONFIG},
+        "/app/config.json": set(CONFIGS),
         "/models": {"models"},
         "/app/pdf_gateway.py": {"pdf_gateway.py"},
     }
@@ -119,8 +124,8 @@ def validate(override: Path, tag: str) -> str:
     # Detect changes to the merged runtime configuration between staging and activation.
     digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode())
     candidate = Path(mounts["/app/config.json"]["source"])
-    require((candidate.name == VLLM_CONFIG) == ("pdf_egress" in service_networks), "VLLM config and egress must match")
-    if candidate.name in {PREVIOUS_CONFIG, MODEL_CONFIG, VLLM_CONFIG}:
+    require((candidate.name in VLLM_CONFIGS) == ("pdf_egress" in service_networks), "VLLM config and egress must match")
+    if candidate.name in set(CONFIGS) - {LEGACY_CONFIG}:
         digest.update(candidate.read_bytes())
     return digest.hexdigest()
 
@@ -155,6 +160,19 @@ if get('health')['active'] or (sys.argv[1]=='new' and get('_pdf_jobs')['busy']):
     compose("exec", "-T", "pdf", "python", "-c", code, "new" if ":git-" in tag else "legacy")
 
 
+def verify_nuqta() -> None:
+    code = """
+import json, urllib.request
+base = 'http://nuqta-ocr:8080'
+with urllib.request.urlopen(base + '/health', timeout=10) as reply:
+    assert json.load(reply)
+with urllib.request.urlopen(base + '/v1/models', timeout=10) as reply:
+    assert any(row['id'] == 'nuqta-arabic-ocr-4b' for row in json.load(reply)['data'])
+print('NUQTA 4B PASS')
+"""
+    compose("exec", "-T", "pdf", "python", "-c", code, show=True, timeout=30)
+
+
 def verify(tag: str) -> None:
     require(running()[0] == tag, "Unexpected live PDF revision")
     curl = ("curl", "--disable", "--noproxy", "*", "--resolve", SITE + ":443:127.0.0.1", "-sS", "--max-time", "12")
@@ -179,6 +197,8 @@ def verify(tag: str) -> None:
         title.endswith(" PDF | قارئ المستندات") and title.encode() in run(*curl, "-f", "-K", "-", url, data=auth),
         "Unexpected PDF page",
     )
+    if any(name.encode() in (RUNTIME / OVERRIDE).read_bytes() for name in NUQTA_CONFIGS):
+        verify_nuqta()
     print("LIVE PASS", tag, flush=True)
 
 
@@ -263,22 +283,25 @@ def build(rev: str, tag: str, config_name: str = MODEL_CONFIG) -> None:
     )
 
 
-def candidate_config(settings: dict) -> str:
+def candidate_config(settings: dict, base_config: str = MODEL_CONFIG) -> str:
     env = RUNTIME / VLLM_ENV
     if not env.is_file():
-        return MODEL_CONFIG
+        return base_config
     if os.name != "nt":
         require(not env.stat().st_mode & 0o077, f"Restrict {VLLM_ENV} to mode 600")
     require(any(line.startswith("OPENAI_API_KEY=") and line.split("=", 1)[1].strip()
                 for line in env.read_text(encoding="utf-8").splitlines()), "Configure OPENAI_API_KEY in vllm.env")
-    path = RUNTIME / VLLM_CONFIG
+    selected = NUQTA_VLLM_CONFIG if base_config == NUQTA_CONFIG else VLLM_CONFIG
+    path = RUNTIME / selected
     if not path.is_file():
-        settings["vllm"] = {
+        previous = RUNTIME / VLLM_CONFIG
+        vllm = json.loads(previous.read_bytes()).get("vllm") if base_config == NUQTA_CONFIG and previous.is_file() else None
+        settings["vllm"] = vllm or {
             "enabled": True, "provider": "openai", "model": "gpt-6.1-terra", "pageContext": True, "timeout": 120,
         }
         save(path, json.dumps(settings, indent=2).encode() + b"\n")
         path.chmod(0o644)
-    return VLLM_CONFIG
+    return selected
 
 
 def include_vllm_env(override: bytes) -> bytes:
@@ -338,9 +361,15 @@ def enable_egress(override: bytes) -> bytes:
 def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
     override = RUNTIME / OVERRIDE
     digest = validate(override, old)
-    config = RUNTIME / MODEL_CONFIG
-    require(config.is_file(), f"Upload the versioned model bundle and {MODEL_CONFIG} before staging")
+    base_config = NUQTA_CONFIG if (RUNTIME / NUQTA_CONFIG).is_file() else MODEL_CONFIG
+    config = RUNTIME / base_config
+    require(config.is_file(), f"Upload the versioned model bundle and {base_config} before staging")
     settings = json.loads(config.read_bytes())
+    if base_config == NUQTA_CONFIG:
+        book = settings.get("ocr", {}).get("arabicBook", {})
+        require(book.get("apiBase") == "http://nuqta-ocr:8080/v1" and book.get("modelId") == "nuqta-arabic-ocr-4b",
+                "Run deploy/nuqta/prepare.sh to configure the pinned Nuqta 4B service")
+        verify_nuqta()
     local = settings.get("local", {})
     require(
         local.get("modelDirectory") == f"/models/{MODEL_DIRECTORY}"
@@ -356,7 +385,7 @@ def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
         require(file.is_file() and file.stat().st_size > 0, "Missing table model file " + name)
     table_config = json.loads((model_dir / TABLE_DIRECTORY / "model_config.json").read_bytes())
     require(table_config.get("model_revision") == TABLE_REVISION, "Expected the trained V6 table model")
-    config_name = candidate_config(settings)
+    config_name = candidate_config(settings, base_config)
     before = override.read_bytes()
     after, count = re.subn(
         rb"(?m)^(    image:[ \t]+)" + re.escape(old.encode()) + rb"(?=[ \t]*\r?$)", rb"\g<1>" + tag.encode(), before
@@ -364,16 +393,14 @@ def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
     require(count == 1, "Expected a single PDF image line in the override")
     # The prior image retains its own model configuration until activation.
     after, count = re.subn(
-        rb"(?m)^(\s*-\s*\./)(?:" + b"|".join(map(re.escape, (
-            LEGACY_CONFIG.encode(), PREVIOUS_CONFIG.encode(), MODEL_CONFIG.encode(), VLLM_CONFIG.encode()
-        ))) + rb")(?=:/app/config\.json:ro[ \t]*\r?$)",
+        rb"(?m)^(\s*-\s*\./)(?:" + b"|".join(re.escape(name.encode()) for name in CONFIGS) + rb")(?=:/app/config\.json:ro[ \t]*\r?$)",
         rb"\g<1>" + config_name.encode(),
         after,
     )
     require(count == 1 or (
         count == 0 and f"./{config_name}:/app/config.json:ro".encode() in after
     ), "Expected the PDF configuration mount in the override")
-    if config_name == VLLM_CONFIG:
+    if config_name in VLLM_CONFIGS:
         after = enable_egress(after)
     folder = Path(tempfile.mkdtemp(prefix="release-", dir=RUNTIME / "updates"))
     save(folder / "before.yml", before)
@@ -435,7 +462,7 @@ def activate(folder: Path, tag: str) -> None:
     try:
         save(override, (folder / "after.yml").read_bytes())
         deploy(tag)
-        if VLLM_CONFIG.encode() in override.read_bytes():
+        if any(name.encode() in override.read_bytes() for name in VLLM_CONFIGS):
             compose("exec", "-T", "pdf", "python", "-c",
                     "import json; from pathlib import Path; from s3dyeh import VLLM; "
                     "m=VLLM.from_config(Path('/app/config.json')); "

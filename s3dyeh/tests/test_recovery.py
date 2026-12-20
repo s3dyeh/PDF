@@ -27,6 +27,14 @@ def test_missing_unicode_uses_ocr_without_scan_rereading() -> None:
         assert recovery._page_mode(doc.new_page()) == ("ocr", True)
 
 
+def test_scan_language_follows_observed_script_without_assuming_every_page_is_bilingual() -> None:
+    arabic = [{"textContent": "البيانات الإحصائية التاريخية لسلطنة عمان حسب النشاط الاقتصادي"}]
+    english = [{"textContent": "Population and annual economic indicators of the Sultanate"}]
+    assert recovery._scan_language(arabic) == "ara"
+    assert recovery._scan_language(english) == "eng"
+    assert recovery._scan_language(arabic + english) == "ara+eng"
+
+
 def test_bundled_engine_preserves_noncontiguous_page_numbers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path]
 ) -> None:

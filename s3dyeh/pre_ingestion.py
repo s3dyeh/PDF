@@ -742,6 +742,14 @@ def _table(
     # Financial statements often indent labels into physical subcolumns
     # covered by one heading. They must be mutually exclusive, never measures.
     label_columns = set()
+    raster_grid = width > 1 and len(table.column_edges) == width + 1 and ":scanned-table:" in table.locator
+    if raster_grid:
+        widths = [b - a for a, b in zip(table.column_edges, table.column_edges[1:])]
+        typical = sorted(widths)[len(widths) // 2]
+        stubs = {c for c, w in enumerate(widths) if w > 1.7 * typical
+                 and any(c < len(row) and any(ch.isalpha() for ch in row[c]) for row in table.cells[end:])}
+        dimensions = sorted(set(dimensions) | stubs)
+        label_columns.update(stubs)
     for r, c, h, w in table.cell_spans:
         group = range(c, c + w)
         edge_group = c == 0 or c + w == width
@@ -806,7 +814,18 @@ def _table(
         " ".join(v.strip() for v in table.cells[i] if v.strip()) for i in context_rows if body_rows and i < body_rows[0]
     )
     reasons = []
-    if table.requires_review:
+    uncertain = {(r, c) for r, c in table.ocr_unverified_cells if r in body_rows and 0 <= c < width}
+    local_ocr_review = raster_grid and bool(table.ocr_unverified_cells) and all(
+        (r, c) in uncertain or (r < end and c in label_columns) for r, c in table.ocr_unverified_cells
+    )
+    if local_ocr_review:
+        from .scanned_tables import _period
+
+        local_ocr_review = all(any(_period(value) for value in path) for c, path in enumerate(paths)
+                               if c not in label_columns and c not in spacers)
+    if table.requires_review and (not local_ocr_review or source.get("completeness", {}).get("status") in {
+        "conflict", "ruling_gap", "missing_band", "collapsed_rows", "collapsed_columns"
+    }):
         reasons.append("parser_flag")
     if width == 1 and out._source.file_suffix == "pdf":
         reasons.append("single_column_fragment")
@@ -871,6 +890,7 @@ def _table(
         reasons.append("packed_numbers")
     invalid = {(r, c) for r in body_rows for c, v in enumerate(table.cells[r])
                if c not in dimensions and _INVALID_DECIMAL.fullmatch(v.strip())}
+    invalid.update(uncertain)
     if segmented:
         invalid.update((r, c) for r in body_rows for c, v in enumerate(table.cells[r])
                        if c not in dimensions and re.fullmatch(r"[+-]?\d+(?:\.\d+){2,}", v.strip()))
@@ -935,6 +955,9 @@ def _table(
         info["hierarchy"] = hierarchy.metadata
     if segmented:
         info["assignment_method"] = completeness["method"]
+    elif raster_grid:
+        info["assignment_method"] = "scanned_cell_ocr"
+        info["label_columns"] = sorted(label_columns)
     elif table.value_boxes and width >= _MIN_VALUE_BOX_TABLE_COLUMNS:
         # A single right-hand stub leaves column zero available for measurements.
         if completeness.get("first_value_column") == 0:
@@ -1649,7 +1672,7 @@ def _page(
             source["context_locators"] = [b.locator for b in leading + blocks[i:right]]
         if isinstance(block, Table):
             unit_lines = [b.text for b in leading if b.role == "unit"] + source.get("unit_text", [])
-            from_ocr = page.status == "ocr_extracted"
+            from_ocr = page.status == "ocr_extracted" or bool(block.column_edges and ":scanned-table:" in block.locator)
             if page.processing.get("route") == "mixed":
                 from_ocr = ":grid:" in block.locator or ":vision-table:" in block.locator
             if check := page.processing.get("table_completeness", {}).get(block.locator):
@@ -1686,9 +1709,14 @@ def _page(
             # Text extraction can repeat a map's unbound numeric callouts.
             out._passage(source, block.text, requires_review=True)
         else:
+            review = page.processing.get("arabic_book_ocr", {}).get("unverified_locators", [])
+            book_text = bool(review) and (":book-line:" in block.locator or ":arabic-book-model" in block.locator)
+            ocr_model = ":arabic-book-model" in block.locator
             for spans in passages(block.text, out.document["languages"], out.document["max_passage_chars"]):
                 start, end = spans[0][0], spans[-1][1]
-                out._passage(source, block.text[start:end], start=start, end=end)
+                out._passage(source, block.text[start:end], start=start, end=end,
+                             **({"confidence": CONFIDENCE_POLICY["ocr_cap"]} if ocr_model else {}),
+                             **({"requires_review": True} if book_text or block.locator in review else {}))
     return () if outline or navigation_page else tuple(local)
 
 

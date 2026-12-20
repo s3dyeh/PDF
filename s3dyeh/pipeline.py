@@ -16,7 +16,7 @@ from typing import Any
 import pymupdf
 
 from .extract import _unit, extract_pdf
-from .runtime import OCR_FILES, config_path, load_pdf_runtime, use_pdf_runtime
+from .runtime import LAYOUT_FILES, OCR_FILES, config_path, load_pdf_runtime, use_pdf_runtime
 from .sideways import insert_sideways
 
 PDF_PARSE_TIMEOUT_SECONDS = 90
@@ -43,6 +43,7 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
         return result
     units = list(result["units"])
     table_model = None
+    scan_layout = None
     runtime = load_pdf_runtime()
     if runtime.table_structure_dir:
         from .table_structure import TableStructureModel, recover_units
@@ -54,10 +55,21 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
             page = pdf[number - 1]
             if table_model and plan.get("route") not in {"blank", "forced_ocr"}:
                 indices = [i for i, unit in enumerate(units) if unit["locatorJson"]["page"] == number]
-                if indices:
-                    replacement = recover_units(table_model, page, [units[i] for i in indices], plan)
+                scan_regions = None
+                scan_assets = Path(runtime.local_model_dir) if runtime.local_model_dir else None
+                if scan_assets and not page.get_text("words") and page.get_images() and all(
+                    (scan_assets / name).is_file() for name in (*LAYOUT_FILES, *OCR_FILES)
+                ):
+                    if scan_layout is None:
+                        from .layout import Layout
+
+                        scan_layout = Layout(scan_assets)
+                    scan_regions = scan_layout.regions(page)
+                if indices or scan_regions is not None:
+                    options = {"scan_regions": scan_regions, "scan_assets": scan_assets} if scan_regions is not None else {}
+                    replacement = recover_units(table_model, page, [units[i] for i in indices], plan, **options)
                     selected = set(indices)
-                    at = indices[0]
+                    at = indices[0] if indices else len(units)
                     units = [*units[:at], *replacement, *(unit for i, unit in enumerate(units[at:], at) if i not in selected)]
             for code in read_codes(page, plan):
                 # Native text units use unrotated crop coordinates.
@@ -70,6 +82,10 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
                 item["locatorJson"].update(kind=code.kind, **code.payload())
                 units.append(item)
     if table_model or len(units) > len(result["units"]):
+        if any(unit["locatorJson"].get("columnEdges") for unit in units):
+            from .table_structure import reconcile_scan_units
+
+            units = reconcile_scan_units(units)
         result["units"] = sorted(units, key=lambda u: u["locatorJson"]["page"])
     if table_model:
         from .table_structure import DEFAULT_MODEL_REVISION
@@ -146,6 +162,10 @@ def extract_with_recovery(
             if n in details:
                 if "ocr_calls" in details[n]:
                     plans[n]["ocr_calls"] = details[n]["ocr_calls"]
+                if "ocr_language" in details[n]:
+                    plans[n]["ocr_language"] = details[n]["ocr_language"]
+                if "arabic_book_ocr" in details[n]:
+                    plans[n]["arabic_book_ocr"] = details[n]["arabic_book_ocr"]
                 plans[n]["line_retries"] = details[n]["line_retries"]
                 plans[n]["issues"].extend(details[n]["issues"])
             if n not in result["needsVlmPages"]:

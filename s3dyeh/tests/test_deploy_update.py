@@ -55,7 +55,7 @@ class Host:
         contents = path.read_text()
         tag = contents.split("image: ")[1].split()[0]
         config = next(
-            name for name in (update.VLLM_CONFIG, update.MODEL_CONFIG, update.PREVIOUS_CONFIG, update.LEGACY_CONFIG)
+            name for name in update.CONFIGS
             if f"./{name}:/app/config.json:ro" in contents
         )
         egress = "pdf_egress" in contents
@@ -126,7 +126,7 @@ class Host:
         if args[:2] == ("docker", "run"):
             assert args[args.index("--network") + 1] == "none" and "--read-only" in args
             assert "--cpus=1" in args and "--memory=2400m" in args
-            assert any(f"{self.root}/{name}:/app/config.json:ro" in args for name in (update.MODEL_CONFIG, update.VLLM_CONFIG))
+            assert any(f"{self.root}/{name}:/app/config.json:ro" in args for name in update.CONFIGS)
             if self.fail == "probe":
                 raise subprocess.CalledProcessError(1, args)
             return b""
@@ -138,6 +138,10 @@ class Host:
                 assert args[9:11] == ("-T", "pdf")
                 if "VLLM PASS" in args[-1]:
                     return b"VLLM PASS"
+                if "NUQTA 4B PASS" in args[-1]:
+                    if self.fail == "nuqta":
+                        raise subprocess.CalledProcessError(1, args)
+                    return b"NUQTA 4B PASS"
                 assert args[-1] == ("legacy" if self.image == OLD else "new")
                 if self.fail == "busy":
                     raise subprocess.CalledProcessError(1, args)
@@ -231,6 +235,30 @@ def test_stage_detects_candidate_model_configuration_drift(host: Host) -> None:
     with pytest.raises(RuntimeError, match="runtime changed"):
         update.main("activate")
     assert host.override.read_bytes() == host.before and not host.switches
+
+
+def test_nuqta_stage_uses_private_service_and_supports_rollback(host: Host) -> None:
+    settings = json.loads((host.root / update.MODEL_CONFIG).read_text())
+    settings["ocr"] = {"arabicBook": {"apiBase": "http://nuqta-ocr:8080/v1", "modelId": "nuqta-arabic-ocr-4b"}}
+    (host.root / update.NUQTA_CONFIG).write_text(json.dumps(settings))
+    update.main("stage")
+    folder = update.read_release(host.root / "updates" / "candidate")
+    after = (folder / "after.yml").read_bytes()
+    assert update.NUQTA_CONFIG.encode() in after and b"pdf_egress" not in after
+    update.main("activate")
+    assert update.NUQTA_CONFIG.encode() in host.override.read_bytes()
+    update.main("rollback")
+    assert host.override.read_bytes() == host.before
+
+
+def test_nuqta_backend_failure_stops_stage(host: Host) -> None:
+    settings = json.loads((host.root / update.MODEL_CONFIG).read_text())
+    settings["ocr"] = {"arabicBook": {"apiBase": "http://nuqta-ocr:8080/v1", "modelId": "nuqta-arabic-ocr-4b"}}
+    (host.root / update.NUQTA_CONFIG).write_text(json.dumps(settings))
+    host.fail = "nuqta"
+    with pytest.raises(subprocess.CalledProcessError):
+        update.main("stage")
+    assert not host.builds and not host.switches and host.override.read_bytes() == host.before
 
 
 def test_update_from_previous_versioned_model_and_rollback(host: Host) -> None:

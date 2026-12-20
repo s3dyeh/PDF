@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from .resources import message
 from .vllm import KEY_ENV, MODEL, VLLM
@@ -50,6 +51,17 @@ class PdfRuntime:
     resolve_blank_pages: bool = False
     retry_ocr_consensus: bool = False
     extended_ocr_recovery: bool = False
+    arabic_book_executable: str | None = None
+    arabic_book_model: str | None = None
+    arabic_book_projection: str | None = None
+    arabic_book_api_base: str | None = None
+    arabic_book_model_id: str | None = None
+    arabic_book_revision: str | None = None
+    arabic_book_threads: int = 8
+    arabic_book_gpu_layers: int = 0
+    arabic_book_gpu_vision: bool = True
+    arabic_book_timeout: int = 600
+    arabic_book_cache_dir: str | None = None
     onnx_provider: str = CPU_PROVIDER
     vllm_enabled: bool = False
     vllm_configured: bool = False
@@ -59,6 +71,10 @@ class PdfRuntime:
     vllm_api_base: str | None = None
     vllm_api_key_env: str | None = None
     vllm_timeout: float = 120
+
+    @property
+    def arabic_book_enabled(self) -> bool:
+        return bool(self.arabic_book_executable or self.arabic_book_api_base)
 
     @property
     def key_env(self) -> str | None:
@@ -134,6 +150,7 @@ def load_pdf_runtime() -> PdfRuntime:
         raise ValueError(message("error.unsupported_pdf_parser_configuration_version"))
     root = path.resolve().parent
     ocr = _section(data, "ocr")
+    book = _section(ocr, "arabicBook")
     local = _section(data, "local")
     if "vllm" in data and "terra" in data:
         raise ValueError("Use only the vllm model configuration section")
@@ -153,6 +170,30 @@ def load_pdf_runtime() -> PdfRuntime:
     model = _string(settings.get("model")) or (MODEL if provider == "openai" else None)
     if not model:
         raise ValueError("vllm.model is required for the selected provider")
+    book_paths = [_path(book.get(key), root) for key in ("executable", "model", "visionProjection")]
+    book_api_base = _string(book.get("apiBase"))
+    book_model_id = _string(book.get("modelId"))
+    book_revision = _string(book.get("revision"))
+    if book_paths[0] and not all(book_paths):
+        raise ValueError("ocr.arabicBook requires executable, model and visionProjection")
+    if book_api_base:
+        url = urlsplit(book_api_base)
+        if (url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password
+                or url.query or url.fragment or not book_model_id or not book_revision):
+            raise ValueError("ocr.arabicBook requires an HTTP(S) apiBase, modelId and pinned revision")
+    elif any(book_paths[1:]) and not book_paths[0]:
+        raise ValueError("ocr.arabicBook requires a local executable or apiBase")
+    book_threads, book_timeout = book.get("threads", 8), book.get("timeout", 600)
+    book_gpu_layers = book.get("gpuLayers", 0)
+    book_gpu_vision = book.get("gpuVision", True)
+    if type(book_threads) is not int or not 1 <= book_threads <= 64:
+        raise ValueError("ocr.arabicBook.threads must be between 1 and 64")
+    if type(book_timeout) is not int or not 1 <= book_timeout <= 900:
+        raise ValueError("ocr.arabicBook.timeout must be between 1 and 900 seconds")
+    if type(book_gpu_layers) is not int or not 0 <= book_gpu_layers <= 999:
+        raise ValueError("ocr.arabicBook.gpuLayers must be between 0 and 999")
+    if type(book_gpu_vision) is not bool:
+        raise ValueError("ocr.arabicBook.gpuVision must be a boolean")
     return PdfRuntime(
         local_model_dir=_path(local.get("modelDirectory"), root),
         local_model_revision=_string(local.get("modelRevision")),
@@ -162,6 +203,17 @@ def load_pdf_runtime() -> PdfRuntime:
         resolve_blank_pages=ocr.get("resolveBlankPages") is True,
         retry_ocr_consensus=ocr.get("retryConsensus") is True,
         extended_ocr_recovery=ocr.get("extendedRecovery") is True,
+        arabic_book_executable=book_paths[0],
+        arabic_book_model=book_paths[1],
+        arabic_book_projection=book_paths[2],
+        arabic_book_api_base=book_api_base,
+        arabic_book_model_id=book_model_id,
+        arabic_book_revision=book_revision,
+        arabic_book_threads=book_threads,
+        arabic_book_gpu_layers=book_gpu_layers,
+        arabic_book_gpu_vision=book_gpu_vision,
+        arabic_book_timeout=book_timeout,
+        arabic_book_cache_dir=_path(book.get("cacheDirectory"), root),
         onnx_provider=_string(local.get("onnxProvider")) or CPU_PROVIDER,
         vllm_enabled=enabled,
         vllm_configured="enabled" in settings,
@@ -237,6 +289,9 @@ def diagnostics(config: Path | None = None) -> dict:
                 rt.table_structure_dir
                 and all((Path(rt.table_structure_dir) / name).is_file() for name in TABLE_STRUCTURE_FILES)
             ),
+            "arabic_book": {"enabled": rt.arabic_book_enabled,
+                            "model": rt.arabic_book_model_id or (Path(rt.arabic_book_model).name if rt.arabic_book_model else None),
+                            "backend": "server" if rt.arabic_book_api_base else "local" if rt.arabic_book_executable else None},
             **({"automatic_models": model_status()} if automatic else {}),
             "vllm": {
                 "enabled": rt.vllm_enabled,

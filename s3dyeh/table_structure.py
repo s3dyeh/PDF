@@ -1467,7 +1467,8 @@ def recover_page(
 
 
 def recover_units(
-    model: TableStructureModel, page: pymupdf.Page, units: list[dict], plan: dict
+    model: TableStructureModel, page: pymupdf.Page, units: list[dict], plan: dict,
+    *, scan_regions: list[Region] | None = None, scan_assets: Path | None = None,
 ) -> list[dict]:
     """Apply the identical recovery to the low-level evidence API used by extraction workers."""
     from .extract import _display_box, _unit
@@ -1498,6 +1499,12 @@ def recover_units(
                 number_notes=meta.get("numberNotes", {}),
                 cell_styles=meta.get("cellStyles", {}),
                 requires_review=meta.get("requiresReview", False),
+                column_header_source=meta.get("columnHeaderSource"),
+                column_edges=meta.get("columnEdges", []),
+                ocr_unverified_cells=meta.get("ocrUnverifiedCells", []),
+                ocr_cross_checks=meta.get("ocrCrossChecks", []),
+                ocr_candidates=meta.get("ocrCandidates", {}),
+                ocr_glyph_cells=meta.get("ocrGlyphCells", []),
                 original_text=unit.get("originalText"),
             )
         else:
@@ -1516,7 +1523,13 @@ def recover_units(
         False,
     )
     plan["table_structure_v2"] = result.processing["table_structure_v2"]
-    if not plan["table_structure_v2"]["accepted"]:
+    if scan_regions is not None and scan_assets:
+        from .scanned_tables import recover_scanned_tables
+
+        result = recover_scanned_tables(page, result, scan_regions, scan_assets, False)
+        if result.processing.get("scanned_tables"):
+            plan["scanned_tables"] = result.processing["scanned_tables"]
+    if not plan["table_structure_v2"]["accepted"] and not plan.get("scanned_tables"):
         return units
     output = []
     by_locator = {b.locator: b for b in result.blocks}
@@ -1574,10 +1587,48 @@ def _grid_unit(table: Table, unit: dict) -> dict:
         meta["cellStyles"] = table.cell_styles
     if table.number_notes:
         meta["numberNotes"] = table.number_notes
+    if table.column_header_source:
+        meta["columnHeaderSource"] = table.column_header_source
+    if table.column_edges:
+        meta["columnEdges"] = table.column_edges
+    if table.ocr_unverified_cells:
+        meta["ocrUnverifiedCells"] = table.ocr_unverified_cells
+    if table.ocr_cross_checks:
+        meta["ocrCrossChecks"] = table.ocr_cross_checks
+    if table.ocr_candidates:
+        meta["ocrCandidates"] = table.ocr_candidates
+    if table.ocr_glyph_cells:
+        meta["ocrGlyphCells"] = table.ocr_glyph_cells
     return {
         **unit,
         "textContent": table.text,
         "originalText": table.original_text,
         "locatorJson": meta,
-        "extractionMethod": "s3dyeh-table-structure-v2",
+        "extractionMethod": "s3dyeh-table-structure-scanned" if ":scanned-table:" in table.locator else "s3dyeh-table-structure-v2",
     }
+
+
+def reconcile_scan_units(units: list[dict]) -> list[dict]:
+    from .pdf import Page, Table
+    from .scanned_tables import reconcile_scanned_editions
+
+    by_page = defaultdict(list)
+    original = {}
+    for unit in units:
+        meta = unit["locatorJson"]
+        if not meta.get("columnEdges") or ":scanned-table:" not in unit["locator"]:
+            continue
+        table = Table(meta["page"], unit["locator"], tuple(meta["bbox"]), unit["textContent"], meta["cells"],
+                      meta.get("headerRowCount", 1), meta.get("columnHeaderPaths", []), "scanned.csv",
+                      value_boxes=meta.get("valueBoxes", {}), requires_review=meta.get("requiresReview", False),
+                      column_header_source=meta.get("columnHeaderSource"), column_edges=meta["columnEdges"],
+                      ocr_unverified_cells=meta.get("ocrUnverifiedCells", []), ocr_cross_checks=meta.get("ocrCrossChecks", []),
+                      ocr_candidates=meta.get("ocrCandidates", {}), ocr_glyph_cells=meta.get("ocrGlyphCells", []))
+        original[table.locator] = table
+        by_page[table.page_number].append(table)
+    if not by_page:
+        return units
+    pages = [Page(number - 1, "", "needs_ocr", blocks) for number, blocks in by_page.items()]
+    changed = {table.locator: table for page in reconcile_scanned_editions(pages) for table in page.tables
+               if table != original[table.locator]}
+    return [_grid_unit(changed[unit["locator"]], unit) if unit["locator"] in changed else unit for unit in units]

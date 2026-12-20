@@ -101,6 +101,22 @@ for page in result.pages:
 
 Page ranges use one-based physical page numbers. The Python `page_idx` is zero-based. Use `ocr_mode="txt"` for native text or `ocr_mode="ocr"` to force configured local OCR.
 
+### Arabic book OCR with Nuqta 4B
+
+For scanned Arabic books with dense diacritics, configure the persistent Nuqta 4B service in the PDF runtime JSON. The library recognizes page-shaped book scans, reads the original text and independently checks printed leading identifiers with its Arabic-book digit model. The existing table and native-text routes remain available for other inputs.
+
+```json
+{
+  "apiBase": "http://nuqta-ocr:8080/v1",
+  "modelId": "nuqta-arabic-ocr-4b",
+  "revision": "4b464825e9cd34d0a03de04d9905136f8f3d0401:Q4_K_M:mmproj-f16",
+  "timeout": 900,
+  "cacheDirectory": "/tmp/s3dyeh-nuqta-cache"
+}
+```
+
+Place this object under `ocr.arabicBook` in the existing runtime configuration. For direct offline execution, use `executable`, `model` and `visionProjection` paths in that same object, with optional `threads`, `gpuLayers` and `gpuVision` settings. The server backend avoids loading the model anew for every page. Production setup is described in [deploy/UPDATE.md](deploy/UPDATE.md).
+
 | Tier | Processing policy |
 | --- | --- |
 | `auto` (default) | Routes individual pages through available stages according to the source evidence |

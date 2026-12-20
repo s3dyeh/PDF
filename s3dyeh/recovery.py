@@ -108,11 +108,28 @@ def extract_local(path: Path, requested_pages: list[int], *, force_ocr: bool = F
             for number in scans:
                 regions = per_page[number]
                 with upright(pdf[number - 1]) as page, usage.measuring(reports[number].setdefault("ocr_calls", {})):
+                    language = _scan_language(regions)
+                    reports[number]["ocr_language"] = language
+                    lines = (_tesseract_lines(page, tessdata, language) if language != "ara+eng"
+                             else _tesseract_lines(page, tessdata))
+                    if not lines and language != "ara+eng":
+                        lines = _tesseract_lines(page, tessdata)
                     verified = _verify_scan_regions(
                         regions,
-                        _tesseract_lines(page, tessdata),
+                        lines,
                         reread=partial(_reread_scan_crop, page, tessdata=tessdata),
                     )
+                    # A dense Arabic book can contain correctly localized lines
+                    # that neither engine recognizes with full numeric agreement.
+                    # Preserve these readings for review at their real source boxes.
+                    if language == "ara" and len(verified) < len(lines) / 2:
+                        from .book_ocr import recover_book_lines
+
+                        book = recover_book_lines(page, lines, verified, number)
+                        if book is not None and len(book[0]) >= max(6, 2 * len(verified)):
+                            verified, reports[number]["arabic_book_ocr"] = book
+                            reports[number]["issues"].append("book_lines_require_review")
+                            unresolved_pages.add(number)
                 per_page[number] = verified
                 if len(verified) < len(regions):
                     reports[number]["issues"].append("unverified_regions")
@@ -155,14 +172,27 @@ def _page_mode(page: pymupdf.Page) -> tuple[LocalMode, bool]:
     return ("txt" if _readable(text) else "ocr"), False
 
 
-def _tesseract_lines(page: pymupdf.Page, tessdata: str) -> list[tuple[str, pymupdf.Rect]]:
+def _scan_language(units: list[dict[str, Any]]) -> str:
+    """Choose a script-specific independent read only when the observed prose is dominant."""
+    letters = "".join(ch for unit in units for ch in unit.get("textContent", "") if ch.isalpha())
+    arabic = sum(unicodedata.bidirectional(ch) == "AL" for ch in letters)
+    latin = sum(ch.isascii() for ch in letters)
+    if len(letters) >= 30:
+        if arabic >= .92 * len(letters):
+            return "ara"
+        if latin >= .97 * len(letters):
+            return "eng"
+    return "ara+eng"
+
+
+def _tesseract_lines(page: pymupdf.Page, tessdata: str, language: str = "ara+eng") -> list[tuple[str, pymupdf.Rect]]:
     longest_edge = max(page.rect.width, page.rect.height)
     dpi = min(defaults.DEFAULT_OCR_DPI, int(MAX_RENDERED_PAGE_EDGE * defaults.PDF_POINTS_PER_INCH / longest_edge)) if longest_edge > 0 else 0
     if dpi < OCR_MIN_DPI:
         return []
     try:
         usage.count("tesseract")
-        layout = read_page(page, tessdata, dpi, flags=0, mode="dict")
+        layout = read_page(page, tessdata, dpi, flags=0, mode="dict", language=language)
     except (RuntimeError, ValueError, pymupdf.mupdf.FzErrorLibrary):
         return []
     lines = []

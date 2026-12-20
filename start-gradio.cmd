@@ -6,7 +6,6 @@ if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 if exist "..\tmp\s3dyeh-gradio\Scripts\python.exe" set "PY=..\tmp\s3dyeh-gradio\Scripts\python.exe"
 set "PDF_CONFIG="
 if exist "config\pdf-parsers.json" set "PDF_CONFIG=%CD%\config\pdf-parsers.json"
-if not defined PDF_CONFIG if exist "..\RealKnowledgeHub-FastAPI\config\pdf-parsers.json" set "PDF_CONFIG=%CD%\..\RealKnowledgeHub-FastAPI\config\pdf-parsers.json"
 if "%~1"=="" (
     "%PY%" -u -c "import os; from pathlib import Path; from s3dyeh.gradio_ui import launch; launch(port=None, config=Path(os.environ['PDF_CONFIG']) if os.environ.get('PDF_CONFIG') else None)"
 ) else (

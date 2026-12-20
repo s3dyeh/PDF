@@ -7,6 +7,8 @@ from collections import Counter
 from decimal import Decimal
 from typing import Any
 
+import pymupdf
+
 from s3dyeh.statistical_checks import literal_number
 
 Record = dict[str, Any]
@@ -102,3 +104,24 @@ def counts(cases: list[Record]) -> dict:
                 within_five_percent=sum(p[target]["within_five_percent"] for p in subset),
             )
     return counts
+
+
+def source_matches(groups: list, expected: list, objects: dict, regions: dict) -> bool:
+    """Match every operand, ambiguous hit and abstention to its physical origin."""
+    if [[list(hit[1:]) for hit in group] for group in groups] != expected:
+        return False
+    for group in expected:
+        for locator in [
+            v for hit in group for v in (hit[:2] if len(hit) == 4 and isinstance(hit[1], str) else hit[:1])
+        ]:
+            if locator not in regions:
+                return False
+            obj = objects.get(locator, {})
+            if not obj.get("bbox") or obj.get("page") != int(locator.split(":")[1]):
+                return False
+            box = pymupdf.Rect(obj["bbox"])
+            pinned = pymupdf.Rect(regions[locator])
+            overlap = (box & pinned).get_area()
+            if not overlap or overlap < 0.95 * (box.get_area() + pinned.get_area() - overlap):
+                return False
+    return True

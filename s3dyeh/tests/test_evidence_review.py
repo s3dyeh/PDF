@@ -139,15 +139,15 @@ def test_year_repair_requires_complete_aligned_column() -> None:
 
 
 def test_same_abstention_on_different_pie_is_a_failure() -> None:
-    from tools.check_yearbook import _source_matches
+    from s3dyeh.tests.chart_benchmark_helpers import source_matches
 
     key = "page:193:figure:3"
     regions = {key: [434, 303, 784, 537]}
     objects = {key: {"page": 193, "bbox": [438, 58, 784, 292]}}
-    assert not _source_matches([[("abstain", key)]], [[[key]]], objects, regions)
+    assert not source_matches([[("abstain", key)]], [[[key]]], objects, regions)
     objects[key]["bbox"] = regions[key]
-    assert _source_matches([[("abstain", key)]], [[[key]]], objects, regions)
-    assert not _source_matches([[("42", key, 2, 5)]], [[[key, 2, 4]]], objects, regions)
+    assert source_matches([[("abstain", key)]], [[[key]]], objects, regions)
+    assert not source_matches([[("42", key, 2, 5)]], [[[key, 2, 4]]], objects, regions)
 
 
 def test_advanced_routes_held_regions_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

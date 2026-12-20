@@ -56,6 +56,7 @@ data.setdefault('ocr', {})['arabicBook'] = {
     'revision': revision + ':Q4_K_M:mmproj-f16',
     'timeout': 900,
     'cacheDirectory': '/tmp/s3dyeh-nuqta-cache',
+    'tableCells': True,
 }
 path = root / 'config-onnx-v6-nuqta4b.json'
 with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as stream:

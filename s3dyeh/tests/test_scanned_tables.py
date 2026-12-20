@@ -4,7 +4,9 @@ import numpy as np
 import pymupdf
 import pytest
 
+from s3dyeh import nuqta_cells, scanned_tables
 from s3dyeh.pdf import Page, ParseResult, Table
+from s3dyeh.runtime import PdfRuntime
 from s3dyeh.scanned_tables import (
     _numeric_ink,
     _numeric_read,
@@ -94,6 +96,29 @@ def test_scanned_table_reads_each_cell_independently_and_records_positions() -> 
     facts = [f for f in result.table_facts if "numeric_value" in f and not f.get("requires_review")]
     assert any(f.get("year") == 1977 and f["value"] == "20" for f in facts)
     assert not any(f.get("row") == 1 and f.get("column") == 1 for f in facts)
+
+
+def test_nuqta_repairs_only_the_unresolved_source_cell_in_scanned_grid(monkeypatch: pytest.MonkeyPatch) -> None:
+    document, expected = _scan()
+    values = iter(value for row in expected for value in row[1:])
+    labels = iter(row[0] for row in expected)
+
+    def numeric(*args: object) -> tuple[str, bool, bool, list[str]]:
+        value = next(values)
+        return ("", False, False, ["11.2", "112"]) if value == "11.2" else (value, True, False, [])
+
+    monkeypatch.setattr(scanned_tables, "_numeric_read", numeric)
+    monkeypatch.setattr(scanned_tables, "_scan_label", lambda *args: (next(labels), True))
+    monkeypatch.setattr(nuqta_cells, "_read_book_server", lambda *args, **kwargs: "١١٫٢")
+    reader = nuqta_cells.NuqtaCellReader(PdfRuntime(arabic_book_api_base="http://nuqta-ocr:8080/v1",
+                                                  arabic_book_model_id="nuqta-arabic-ocr-4b"))
+    with document:
+        table = recover_scan_table(document[0], pymupdf.Rect(8, 8, 252, 92), object(), 1, False, nuqta=reader)
+    assert table is not None and table.cells == expected
+    assert reader.calls == 1 and table.ocr_unverified_cells == []
+    assert table.ocr_cross_checks[0]["status"] == "nuqta_cell_candidate"
+    assert table.ocr_cross_checks[0]["bbox"] == table.value_boxes["1:1"]
+    assert table.value_boxes["1:1"][0] < table.value_boxes["1:2"][0]
 
 
 def test_historical_arabic_decimal_and_trailing_sign_keep_printed_digit_order() -> None:

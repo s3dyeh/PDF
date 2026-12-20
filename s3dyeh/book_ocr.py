@@ -69,15 +69,15 @@ def check_book_server(runtime: PdfRuntime) -> bool:
         return False
 
 
-def _read_book_server(image: bytes, runtime: PdfRuntime) -> str:
+def _read_book_server(image: bytes, runtime: PdfRuntime, *, prompt: str = _BOOK_PROMPT, max_tokens: int = 4096) -> str:
     if not runtime.arabic_book_api_base or not runtime.arabic_book_model_id:
         return ""
     payload = {"model": runtime.arabic_book_model_id, "temperature": 0, "top_k": 1,
-               "repeat_penalty": 1, "max_tokens": 4096, "stream": False,
+               "repeat_penalty": 1, "max_tokens": max_tokens, "stream": False,
                "chat_template_kwargs": {"enable_thinking": False},
                "messages": [{"role": "user", "content": [
                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image).decode("ascii")}},
-                   {"type": "text", "text": _BOOK_PROMPT},
+                   {"type": "text", "text": prompt},
                ]}]}
     try:
         result = _json_request(runtime.arabic_book_api_base.rstrip("/") + "/chat/completions",
@@ -347,7 +347,7 @@ def _asset_digest(path: str, size: int, changed: int) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def book_cache_path(runtime: PdfRuntime, image_bytes: bytes) -> Path | None:
+def book_cache_path(runtime: PdfRuntime, image_bytes: bytes, *, prompt: str = _BOOK_PROMPT, max_tokens: int = 4096) -> Path | None:
     """Key the local cache by exact source pixels, model assets and decoding policy."""
     if not runtime.arabic_book_cache_dir:
         return None
@@ -361,7 +361,8 @@ def book_cache_path(runtime: PdfRuntime, image_bytes: bytes) -> Path | None:
                 return None
             stat = Path(path).stat()
             digest.update(_asset_digest(path, stat.st_size, stat.st_mtime_ns).encode("ascii"))
-    digest.update(_BOOK_PROMPT.encode("utf-8"))
+    digest.update(prompt.encode("utf-8"))
+    digest.update(str(max_tokens).encode("ascii"))
     digest.update(b"gguf-book-transcription-v1:temperature=0:context=8192")
     return Path(runtime.arabic_book_cache_dir) / f"{digest.hexdigest()}.json"
 
@@ -412,15 +413,16 @@ def recognize_visual_book(page: pymupdf.Page, runtime: PdfRuntime, evidence: dic
 
 
 def _run_book_cli(executable: str, model: str, projection: str, image_bytes: bytes,
-                  runtime: PdfRuntime) -> tuple[str, int]:
+                  runtime: PdfRuntime, *, prompt: str = _BOOK_PROMPT, max_tokens: int = 4096,
+                  minimum_chars: int = 80) -> tuple[str, int]:
     text, gpu_layers = "", 0
     with TemporaryDirectory(prefix="s3dyeh-book-ocr-") as name:
         image = Path(name) / "page.png"
         image.write_bytes(image_bytes)
         command = [executable, "-m", model, "--mmproj", projection, "--image", str(image),
-                   "--temp", "0", "-c", "8192", "--image-max-tokens", "4096", "-n", "4096",
+                   "--temp", "0", "-c", "8192", "--image-max-tokens", "4096", "-n", str(max_tokens),
                    "-t", str(runtime.arabic_book_threads), "-tb", str(runtime.arabic_book_threads),
-                   "--no-warmup", "-p", _BOOK_PROMPT]
+                   "--no-warmup", "-p", prompt]
         attempts = [runtime.arabic_book_gpu_layers] if not runtime.arabic_book_gpu_layers else [runtime.arabic_book_gpu_layers, 0]
         for gpu_layers in attempts:
             options = ["-ngl", str(gpu_layers)]
@@ -434,7 +436,7 @@ def _run_book_cli(executable: str, model: str, projection: str, image_bytes: byt
             except (OSError, subprocess.SubprocessError):
                 continue
             text = result.stdout.decode("utf-8", errors="replace").strip()
-            if len(text) >= 80:
+            if len(text) >= minimum_chars:
                 break
     return text, gpu_layers
 

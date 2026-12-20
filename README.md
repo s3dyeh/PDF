@@ -117,6 +117,8 @@ For scanned Arabic books with dense diacritics, configure the persistent Nuqta 4
 
 Place this object under `ocr.arabicBook` in the existing runtime configuration. For direct offline execution, use `executable`, `model` and `visionProjection` paths in that same object, with optional `threads`, `gpuLayers` and `gpuVision` settings. The server backend avoids loading the model anew for every page. Production setup is described in [deploy/UPDATE.md](deploy/UPDATE.md).
 
+For tables, the local structure and source geometry continue to determine rows, columns and merged cells. Nuqta OCR is invoked for uncertain printed cell content when configured, using an isolated source crop of that exact cell. A matching local candidate or two consistent isolated readings can recover a weak cell, and unresolved readings retain their review status. The optional `ocr.arabicBook.tableCells` setting defaults to `true`.
+
 | Tier | Processing policy |
 | --- | --- |
 | `auto` (default) | Routes individual pages through available stages according to the source evidence |

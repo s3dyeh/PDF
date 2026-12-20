@@ -25,3 +25,14 @@ def number_text(text: str) -> str:
 def numeric_literal(text: str) -> str:
     """Fold signs even when typesetting separated them from the number."""
     return normalize_digits(text).translate(NUMERIC_SIGNS)
+
+
+def printed_numeric_ink(text: str) -> str:
+    """Keep the physical digit order, including the historical Arabic radix glyph."""
+    if re.fullmatch(r"[+−–-]?\d+\s*ر\s*\d+[−–-]?", text):
+        text = re.sub(r"\s*ر\s*", ".", text)
+    if re.fullmatch(r"\d+(?:[.٫]\d+)?[−–-]", text):
+        text = "-" + text[:-1]
+    if re.fullmatch(r"[−–]\s*\d+(?:[.٫]\d+)?", text):
+        text = "-" + text[1:].strip()
+    return text

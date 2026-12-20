@@ -18,7 +18,7 @@ from PIL import Image as Raster
 
 from .defaults import BYTE_MAX
 from .printed_text import Ink, physical_lines, read_cell
-from .runtime import TABLE_STRUCTURE_FILES, inference_sessions
+from .runtime import TABLE_STRUCTURE_FILES, inference_sessions, load_pdf_runtime
 from .statistical_checks import literal_number, year
 from .table_color import inspect_colors, page_fills
 from .table_geometry import (
@@ -132,6 +132,7 @@ class RecoveredGrid:
     verified_spans: frozenset[tuple[int, int, int, int]] = frozenset()
     source_numbers: Counter | None = None
     verified_numeric_positions: frozenset[tuple[int, int]] = frozenset()
+    ocr_cross_checks: tuple[dict[str, Any], ...] = ()
 
 
 def overlap(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
@@ -285,6 +286,8 @@ def compact_grid(grid: RecoveredGrid) -> RecoveredGrid:
         for r, c in grid.verified_numeric_positions
         if r in row_index and c in col_index
     )
+    checks = tuple({**check, "row": row_index[check["row"]], "column": col_index[check["column"]]}
+                   for check in grid.ocr_cross_checks if check["row"] in row_index and check["column"] in col_index)
     return replace(
         grid,
         cells=cells,
@@ -294,6 +297,7 @@ def compact_grid(grid: RecoveredGrid) -> RecoveredGrid:
         value_boxes=boxes,
         verified_spans=frozenset(verified),
         verified_numeric_positions=positions,
+        ocr_cross_checks=checks,
     )
 
 
@@ -370,6 +374,7 @@ class NativePage:
         self.glyphs: tuple[pymupdf.Matrix, list[list[Ink]], int] | None = None
         self.fills = None
         self.color_cache = {}
+        self.nuqta = None
         drawings = page.get_drawings()
         for drawing in drawings:
             stroke, fill = drawing.get("color"), drawing.get("fill")
@@ -609,6 +614,34 @@ class NativePage:
                         boxes[r, c] = box
                 else:
                     evidence.update(lexical_numeric_tokens(words))
+        checks = []
+        damaged = [(r, c) for r, c in groups if "\ufffd" in cells[r][c] or not cells[r][c].strip()]
+        runtime = load_pdf_runtime() if damaged else None
+        if runtime and runtime.nuqta_table_cells_enabled:
+            from .nuqta_cells import NuqtaCellReader
+
+            if self.nuqta is None:
+                self.nuqta = NuqtaCellReader(runtime)
+            numeric_columns = {c for c in range(nc) if sum(literal_number(row[c]) is not None for row in cells[headers:]) >= 2
+                               and sum(literal_number(row[c]) is not None for row in cells[headers:]) * 2 >= nr - headers}
+            span_sizes = {(r, c): (h, w) for r, c, h, w in spans}
+            for r, c in damaged:
+                h, w = span_sizes.get((r, c), (1, 1))
+                rect = pymupdf.Rect(x[c], y[r], x[c + w], y[r + h]) & self.page.rect
+                if rect.is_empty:
+                    continue
+                scale = min(4.0, 1200 / max(rect.width, rect.height))
+                pix = self.page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect,
+                                           colorspace=pymupdf.csGRAY, alpha=False)
+                gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+                numeric = r >= headers and c in numeric_columns and h == 1 and w == 1
+                reading = self.nuqta.read(gray, numeric=numeric)
+                if reading is None:
+                    continue
+                value, status = reading
+                checks.append(dict(row=r, column=c, original=cells[r][c], value=value, status=status,
+                                   bbox=list(boxes[r, c])))
+                cells[r][c] = value
         # A merged cell must not swallow independently printed numeric values.
         for r, c, h, w in spans:
             if r >= headers and sum(numeric_tokens([cells[r][c]]).values()) > 1:
@@ -639,6 +672,7 @@ class NativePage:
             verified_spans,
             evidence,
             frozenset(verified_positions),
+            tuple(checks),
         )
 
 
@@ -943,6 +977,9 @@ def repair_same_grid(current: Table, grid: RecoveredGrid) -> Table | None:
         return None
     cells = [list(row) for row in current.cells]
     boxes = dict(current.value_boxes)
+    paths = [path.copy() for path in current.column_header_paths]
+    checks = list(current.ocr_cross_checks)
+    resolved = set()
     changed = matched = 0
     for r, c in grid.verified_numeric_positions:
         if c >= len(cells[r]):
@@ -961,6 +998,26 @@ def repair_same_grid(current: Table, grid: RecoveredGrid) -> Table | None:
         if (key := f"{r}:{c}") in grid.value_boxes:
             boxes[key] = grid.value_boxes[key]
         changed += 1
+    for check in grid.ocr_cross_checks:
+        r, c = check["row"], check["column"]
+        if c >= len(cells[r]):
+            continue
+        original, value = current.cells[r][c], grid.cells[r][c]
+        if original.strip() and "\ufffd" not in original or value != check["value"] or original == value:
+            continue
+        if cells[r][c] != value:
+            cells[r][c] = value
+            changed += 1
+        checks.append({**check, "original": original})
+        resolved.add((r, c))
+        if (key := f"{r}:{c}") in grid.value_boxes:
+            boxes[key] = grid.value_boxes[key]
+        if r < current.header_row_count:
+            width = next((w for rr, cc, _, w in current.cell_spans if (rr, cc) == (r, c)), 1)
+            for column in range(c, min(c + width, len(paths))):
+                paths[column] = [value if part == original else part for part in paths[column]]
+                if not paths[column]:
+                    paths[column] = grid.paths[column].copy()
     if not changed or matched < max(2, _MIN_VERIFIED_REPAIRED_POSITION_RATIO * len(grid.verified_numeric_positions)):
         return None
     return replace(
@@ -968,6 +1025,9 @@ def repair_same_grid(current: Table, grid: RecoveredGrid) -> Table | None:
         cells=cells,
         text="\n".join(" | ".join(row) for row in cells),
         value_boxes=boxes,
+        column_header_paths=paths,
+        ocr_cross_checks=checks,
+        ocr_unverified_cells=[cell for cell in current.ocr_unverified_cells if tuple(cell) not in resolved],
         original_text=current.original_text or current.text,
     )
 
@@ -1075,6 +1135,7 @@ def recover_color_table(current: Table, native: NativePage, model: TableStructur
     # original text even if glyph decoding of a label is imperfect.
     return replace(current,bbox=tuple(grid.bounds),cells=grid.cells,header_row_count=grid.header_rows,
                    column_header_paths=grid.paths,cell_spans=grid.spans,value_boxes=grid.value_boxes,
+                   ocr_cross_checks=list(grid.ocr_cross_checks),
                    cell_styles={},text="\n".join(" | ".join(row) for row in grid.cells),
                    original_text=current.original_text or current.text,
                    requires_review=current.requires_review or bool(source_missing) or any("\ufffd" in v for row in grid.cells for v in row))
@@ -1151,7 +1212,8 @@ def rejoin_wrapped_rows(current: Table, grid: RecoveredGrid) -> RecoveredGrid | 
                 if not a or not b or SequenceMatcher(None, a, b, autojunk=False).ratio() < _MIN_LABEL_SIMILARITY:
                     return None
                 cells[r][c] = old
-    return replace(grid, cells=cells)
+    return replace(grid, cells=cells, ocr_cross_checks=tuple(check for check in grid.ocr_cross_checks
+                                                            if cells[check["row"]][check["column"]] == check["value"]))
 
 
 def recover_page(
@@ -1366,6 +1428,7 @@ def recover_page(
             _crop(native_page, grid.bounds).tobytes("png") if images else b"",
             cell_spans=grid.spans,
             value_boxes=grid.value_boxes,
+            ocr_cross_checks=list(grid.ocr_cross_checks),
             original_text="\n".join(b.original_text or b.text for b in members) or None,
             requires_review=damaged_labels
             or bool(source_missing)
@@ -1420,6 +1483,10 @@ def recover_page(
                              text="\n".join(" | ".join(row) for row in cells),
                              cell_spans=header.cell_spans + [[r + offset, c, h, w] for r, c, h, w in body.cell_spans],
                              value_boxes={**header.value_boxes, **shifted(body.value_boxes)},
+                             ocr_candidates={**header.ocr_candidates, **shifted(body.ocr_candidates)},
+                             ocr_unverified_cells=header.ocr_unverified_cells + [[r + offset, c] for r, c in body.ocr_unverified_cells],
+                             ocr_glyph_cells=header.ocr_glyph_cells + [[r + offset, c] for r, c in body.ocr_glyph_cells],
+                             ocr_cross_checks=header.ocr_cross_checks + [{**check, "row": check["row"] + offset if isinstance(check.get("row"), int) else check.get("row")} for check in body.ocr_cross_checks],
                              cell_styles={**header.cell_styles, **shifted(body.cell_styles, ",")},
                              number_notes={**header.number_notes, **shifted(body.number_notes)},
                              original_text="\n".join(t.original_text or t.text for t in (header, body)),
@@ -1456,6 +1523,15 @@ def recover_page(
             elapsed_seconds=round(perf_counter() - started, 6),
         ),
     }
+    if native.nuqta and (native.nuqta.calls or native.nuqta.repairs):
+        previous = processing.get("nuqta_table_ocr", {})
+        calls = previous.get("calls", 0) + native.nuqta.calls
+        processing["nuqta_table_ocr"] = {
+            "calls": calls,
+            "confirmed_cells": previous.get("confirmed_cells", 0) + native.nuqta.repairs,
+            "available": native.nuqta.available,
+        }
+        processing["ocr_calls"] = {**processing.get("ocr_calls", {}), "nuqta_table_cells": calls}
     if not accepted:
         return replace(page, processing=processing)
     return replace(
@@ -1523,12 +1599,19 @@ def recover_units(
         False,
     )
     plan["table_structure_v2"] = result.processing["table_structure_v2"]
+    if result.processing.get("nuqta_table_ocr"):
+        plan["nuqta_table_ocr"] = result.processing["nuqta_table_ocr"]
+        plan["ocr_calls"] = {**plan.get("ocr_calls", {}), "nuqta_table_cells": result.processing["nuqta_table_ocr"]["calls"]}
     if scan_regions is not None and scan_assets:
         from .scanned_tables import recover_scanned_tables
 
         result = recover_scanned_tables(page, result, scan_regions, scan_assets, False)
         if result.processing.get("scanned_tables"):
             plan["scanned_tables"] = result.processing["scanned_tables"]
+        if result.processing.get("nuqta_table_ocr"):
+            plan["nuqta_table_ocr"] = result.processing["nuqta_table_ocr"]
+            plan["ocr_calls"] = {**plan.get("ocr_calls", {}),
+                                 "nuqta_table_cells": result.processing["nuqta_table_ocr"]["calls"]}
     if not plan["table_structure_v2"]["accepted"] and not plan.get("scanned_tables"):
         return units
     output = []

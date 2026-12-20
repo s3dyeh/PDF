@@ -12,10 +12,13 @@ import pymupdf
 
 from .arabic import has_arabic
 from .digits import normalize_digits
+from .digits import printed_numeric_ink as _numeric_ink
 from .historical_digits import HistoricalDigits, historical_digits
 from .layout import Region
+from .nuqta_cells import NuqtaCellReader
 from .ocr import ArabicOCR
 from .pdf import Page, Table, _crop
+from .runtime import load_pdf_runtime
 from .statistical_checks import literal_number, year
 
 
@@ -133,17 +136,6 @@ def _recognize(ocr: ArabicOCR, raster: np.ndarray, *, verify: bool) -> tuple[str
     return "", False
 
 
-def _numeric_ink(text: str) -> str:
-    """Keep the physical digit order, including the historical Arabic radix glyph."""
-    if re.fullmatch(r"[+−–-]?\d+\s*ر\s*\d+[−–-]?", text):
-        text = re.sub(r"\s*ر\s*", ".", text)
-    if re.fullmatch(r"\d+(?:[.٫]\d+)?[−–-]", text):
-        text = "-" + text[:-1]
-    if re.fullmatch(r"[−–]\s*\d+(?:[.٫]\d+)?", text):
-        text = "-" + text[1:].strip()
-    return text
-
-
 _YEAR_RANGE = re.compile(r"(?:\d{4}|\d{2})\s*[-–/−]\s*(?:\d{4}|\d{2})")
 
 
@@ -185,7 +177,8 @@ def _scan_label(ocr: ArabicOCR, crop: np.ndarray, scale: float) -> tuple[str, bo
 
 
 def recover_scan_table(
-    page: pymupdf.Page, box: pymupdf.Rect, ocr: ArabicOCR, number: int, images: bool, prior: Table | None = None
+    page: pymupdf.Page, box: pymupdf.Rect, ocr: ArabicOCR, number: int, images: bool, prior: Table | None = None,
+    *, nuqta: NuqtaCellReader | None = None,
 ) -> Table | None:
     scale = min(4.0, 2200 / max(box.width, box.height))
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=box, colorspace=pymupdf.csGRAY, alpha=False)
@@ -197,6 +190,8 @@ def recover_scan_table(
     cells, value_boxes = [], {}
     candidates, glyph_cells = {}, []
     unresolved = []
+    cross_checks = []
+    nuqta_consensus = set()
     margin = max(1, round(0.45 * scale))
     # Arabic historical reports usually place the descriptive stub on the
     # right. Confirm the script from its printed text before using the model.
@@ -210,29 +205,53 @@ def recover_scan_table(
         row = []
         for c, (left, right) in enumerate(zip(x, x[1:])):
             crop = clean[top:bottom, left + margin : right - margin]
+            original_crop = gray[top:bottom, left + margin : right - margin]
+            alternatives = []
             if c in numeric:
                 text, confirmed, glyph, alternatives = _numeric_read(ocr, crop, model)
-                if not confirmed:
-                    unresolved.append([r, c])
+                if nuqta and (not confirmed or alternatives):
+                    reading = nuqta.read(crop, numeric=True, candidates=[v for v in [text, *alternatives] if v],
+                                         alternate=original_crop, require_candidate=confirmed)
+                    if reading:
+                        value, status = reading
+                        cross_checks.append(dict(row=r, column=c, original=text, value=value, status=status))
+                        if text != value:
+                            alternatives = [v for v in dict.fromkeys([text, *alternatives]) if v and not _same_reading(v, value)]
+                            glyph = False
+                            text = value
+                        confirmed = True
+                        if status == "nuqta_cell_consensus":
+                            nuqta_consensus.add((r, c))
                 if glyph:
                     glyph_cells.append([r, c])
             else:
                 text, confirmed = label_cache.get((r, c)) or _scan_label(ocr, crop, scale)
-                if not confirmed:
-                    unresolved.append([r, c])
+                if nuqta and not confirmed:
+                    reading = nuqta.read(crop, numeric=False, candidates=[text] if text else [], alternate=original_crop)
+                    if reading:
+                        value, status = reading
+                        cross_checks.append(dict(row=r, column=c, original=text, value=value, status=status))
+                        text, confirmed = value, True
+            if not confirmed:
+                unresolved.append([r, c])
             row.append(text)
-            if c in numeric and (literal_number(text) is not None or alternatives):
+            checked = bool(cross_checks and cross_checks[-1]["row"] == r and cross_checks[-1]["column"] == c)
+            if checked or c in numeric and (literal_number(text) is not None or alternatives):
                 ys, xs = np.where(crop < 185)
+                if not len(xs):
+                    continue
                 position = [
                     (left + margin + xs.min().item() + pix.x) / scale,
                     (top + ys.min().item() + pix.y) / scale,
                     (left + margin + xs.max().item() + 1 + pix.x) / scale,
                     (top + ys.max().item() + 1 + pix.y) / scale,
                 ]
-                if literal_number(text) is not None:
+                if c in numeric and literal_number(text) is not None:
                     value_boxes[f"{r}:{c}"] = position
                 if alternatives:
                     candidates[f"{r}:{c}"] = {"values": alternatives, "bbox": position}
+                if checked:
+                    cross_checks[-1]["bbox"] = position
         cells.append(row)
     headers = next((r + 1 for r, row in enumerate(cells[:3]) if sum(_period(row[c]) for c in numeric) >= 2), None)
     inherited = None
@@ -276,6 +295,8 @@ def recover_scan_table(
         decimals = [c for c in measured if "." in cells[r][c] or "٫" in cells[r][c]]
         if len(decimals) >= 4 and len(decimals) >= 0.75 * len(measured):
             for c in set(measured) - set(decimals):
+                if (r, c) in nuqta_consensus:
+                    continue
                 unresolved.append([r, c])
                 if box := value_boxes.get(f"{r}:{c}"):
                     candidates[f"{r}:{c}"] = {"values": [cells[r][c]], "bbox": box}
@@ -302,6 +323,7 @@ def recover_scan_table(
         ocr_unverified_cells=sorted(unresolved),
         ocr_candidates=candidates,
         ocr_glyph_cells=glyph_cells,
+        ocr_cross_checks=cross_checks,
     )
 
 
@@ -345,6 +367,8 @@ def recover_scanned_tables(native: pymupdf.Page, page: Page, regions: list[Regio
     if not regions:
         return page
     ocr = ArabicOCR(assets)
+    runtime = load_pdf_runtime()
+    nuqta = NuqtaCellReader(runtime) if runtime.nuqta_table_cells_enabled else None
     blocks = list(page.blocks)
     installed = 0
     prior = None
@@ -352,7 +376,7 @@ def recover_scanned_tables(native: pymupdf.Page, page: Page, regions: list[Regio
         if region.label != "table" or region.score < 0.75:
             continue
         box = (region.box + (-2, -2, 2, 2)) & native.rect
-        table = recover_scan_table(native, box, ocr, installed + 1, images, prior)
+        table = recover_scan_table(native, box, ocr, installed + 1, images, prior, nuqta=nuqta)
         if table is None:
             continue
         bounds = pymupdf.Rect(table.bbox)
@@ -372,13 +396,20 @@ def recover_scanned_tables(native: pymupdf.Page, page: Page, regions: list[Regio
         if table.header_row_count:
             prior = table
         installed += 1
+    processing = dict(page.processing)
+    if nuqta and (nuqta.calls or nuqta.repairs):
+        previous = processing.get("nuqta_table_ocr", {})
+        calls = previous.get("calls", 0) + nuqta.calls
+        processing["nuqta_table_ocr"] = {"calls": calls, "confirmed_cells": previous.get("confirmed_cells", 0) + nuqta.repairs,
+                                         "available": nuqta.available}
+        processing["ocr_calls"] = {**processing.get("ocr_calls", {}), "nuqta_table_cells": calls}
     if not installed:
-        return page
+        return replace(page, processing=processing) if processing != page.processing else page
     return replace(
         page,
         blocks=blocks,
         text="\n\n".join(block.text for block in blocks if block.text),
-        processing={**page.processing, "scanned_tables": installed},
+        processing={**processing, "scanned_tables": installed},
     )
 
 

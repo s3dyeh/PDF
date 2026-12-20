@@ -62,6 +62,7 @@ class PdfRuntime:
     arabic_book_gpu_vision: bool = True
     arabic_book_timeout: int = 600
     arabic_book_cache_dir: str | None = None
+    arabic_book_table_cells: bool = True
     onnx_provider: str = CPU_PROVIDER
     vllm_enabled: bool = False
     vllm_configured: bool = False
@@ -75,6 +76,10 @@ class PdfRuntime:
     @property
     def arabic_book_enabled(self) -> bool:
         return bool(self.arabic_book_executable or self.arabic_book_api_base)
+
+    @property
+    def nuqta_table_cells_enabled(self) -> bool:
+        return self.arabic_book_enabled and self.arabic_book_table_cells
 
     @property
     def key_env(self) -> str | None:
@@ -186,6 +191,7 @@ def load_pdf_runtime() -> PdfRuntime:
     book_threads, book_timeout = book.get("threads", 8), book.get("timeout", 600)
     book_gpu_layers = book.get("gpuLayers", 0)
     book_gpu_vision = book.get("gpuVision", True)
+    book_table_cells = book.get("tableCells", True)
     if type(book_threads) is not int or not 1 <= book_threads <= 64:
         raise ValueError("ocr.arabicBook.threads must be between 1 and 64")
     if type(book_timeout) is not int or not 1 <= book_timeout <= 900:
@@ -194,6 +200,8 @@ def load_pdf_runtime() -> PdfRuntime:
         raise ValueError("ocr.arabicBook.gpuLayers must be between 0 and 999")
     if type(book_gpu_vision) is not bool:
         raise ValueError("ocr.arabicBook.gpuVision must be a boolean")
+    if type(book_table_cells) is not bool:
+        raise ValueError("ocr.arabicBook.tableCells must be a boolean")
     return PdfRuntime(
         local_model_dir=_path(local.get("modelDirectory"), root),
         local_model_revision=_string(local.get("modelRevision")),
@@ -214,6 +222,7 @@ def load_pdf_runtime() -> PdfRuntime:
         arabic_book_gpu_vision=book_gpu_vision,
         arabic_book_timeout=book_timeout,
         arabic_book_cache_dir=_path(book.get("cacheDirectory"), root),
+        arabic_book_table_cells=book_table_cells,
         onnx_provider=_string(local.get("onnxProvider")) or CPU_PROVIDER,
         vllm_enabled=enabled,
         vllm_configured="enabled" in settings,
@@ -291,7 +300,8 @@ def diagnostics(config: Path | None = None) -> dict:
             ),
             "arabic_book": {"enabled": rt.arabic_book_enabled,
                             "model": rt.arabic_book_model_id or (Path(rt.arabic_book_model).name if rt.arabic_book_model else None),
-                            "backend": "server" if rt.arabic_book_api_base else "local" if rt.arabic_book_executable else None},
+                            "backend": "server" if rt.arabic_book_api_base else "local" if rt.arabic_book_executable else None,
+                            "table_cells": rt.nuqta_table_cells_enabled},
             **({"automatic_models": model_status()} if automatic else {}),
             "vllm": {
                 "enabled": rt.vllm_enabled,

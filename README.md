@@ -269,23 +269,6 @@ print(model_status()["ready"])
 
 For a fully offline, native-text PDF operation without model provisioning, use `parse("report.pdf", tier="flash", ocr_mode="txt", auto_models=False)`. For default local processing, only public model files are downloaded and the content of your document stays on your machine.
 
-## Benchmarks
-
-The following measurements come from the project's recorded regression, source-alignment and model evaluations. The document benchmarks include real Arabic and bilingual statistical publications. Each result has a defined scope, reference and configuration.
-
-| Evaluation | Recorded result |
-| --- | --- |
-| 1.5.0 and 1.5.1 automated test suites | **819 / 819 passed** in each release |
-| Mixed-document extraction regression | **29 documents**, 332 pages, 513 tables and 32,913 cells matched the previous extraction exactly |
-| Earlier full-corpus refactoring regression | **1,334 / 1,334 pages** retained identical table cell matrices and metadata |
-| 2025 statistical yearbook hierarchy | **315 / 315 tables** linked to a section, including 24 held for review. All 41,715 recorded fact values preserved. |
-| V6 numeric placement audit, 2025 yearbook | **29,954 / 29,954** source-referenced numeric cells correctly placed across 269 audited pages |
-| 2026 statistical yearbook, end-to-end | 423 / 423 pages returned, 337 tables retained through export/reload, and 28,324 of 39,938 facts released |
-| Table Structure V6 model-only evaluation | **0.9148 macro structure F1** at IoU 0.50 on 11 held-out tables. Exact grid 5 / 11. |
-
-These are project-specific evaluations. The numeric audit covers the source-referenced subset of pages, and the regression checks measure equality with a recorded baseline. The 2026 full-document run left three pages requiring OCR and 59 tables requiring review. Complex scans, ambiguous units, and merged headers can require further review. Check `quality_report` before using extracted statistics downstream.
-
-Read the [benchmark methodology, baselines and limitations](https://github.com/s3dyeh/PDF/blob/main/s3dyeh/docs/benchmarks.md) for the detailed counts and model evaluation. The public [V6 model card](https://huggingface.co/s3dyeh/table-structure-v6) provides the model evaluation and provenance.
 
 ## Documentation
 

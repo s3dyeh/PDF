@@ -1,0 +1,8 @@
+*
+!s3dyeh-*.whl
+!gateway.py
+!config.json
+!models/
+!models/**
+!tessdata/
+!tessdata/**

@@ -1,0 +1,28 @@
+name: s3dyeh-pdf
+services:
+  pdf:
+    build: .
+    restart: unless-stopped
+    environment:
+      PDF_PASSWORD_SHA256: ${PDF_PASSWORD_SHA256:?Run start.sh first}
+    networks:
+      private:
+        aliases: [s3dyeh-pdf-app]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=768m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.5
+    mem_limit: 3g
+    pids_limit: 192
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/health', timeout=5).read()"]
+      interval: 30s
+      start_period: 30s
+      timeout: 8s
+      retries: 3
+networks:
+  private:
+    name: s3dyeh-pdf-private
+    internal: true

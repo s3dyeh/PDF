@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "local": {
+    "modelDirectory": "/models/layout-v4",
+    "modelRevision": "sha256:3cfe68797615df2fa24ec132a59a0650bf5ad5ebcea73191cf8a5dbc4f138b37",
+    "tableStructureDirectory": "/models/layout-v4/table-structure-v6",
+    "onnxProvider": "CPUExecutionProvider"
+  },
+  "ocr": {
+    "tessdataDirectory": "/models/layout-v4/tessdata",
+    "revision": "tessdata_best-4.1.0",
+    "resolveBlankPages": true,
+    "retryConsensus": true,
+    "extendedRecovery": true
+  },
+  "vllm": {
+    "enabled": false
+  }
+}

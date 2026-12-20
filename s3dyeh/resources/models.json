@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "assets": [
+    {
+      "path": "layout.onnx",
+      "repo_id": "opendatalab/MinerU-4.5_models_onnx",
+      "revision": "1bc17b4c690ce0f8591f65edfc92ac9f8fc66da6",
+      "filename": "Layout/PP-DocLayoutV4/inference.onnx",
+      "bytes": 136832715,
+      "sha256": "47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75"
+    },
+    {
+      "path": "layout.yml",
+      "repo_id": "opendatalab/MinerU-4.5_models_onnx",
+      "revision": "1bc17b4c690ce0f8591f65edfc92ac9f8fc66da6",
+      "filename": "Layout/PP-DocLayoutV4/inference.yml",
+      "bytes": 1482,
+      "sha256": "12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408"
+    },
+    {
+      "path": "detection.onnx",
+      "repo_id": "opendatalab/MinerU-4.5_models_onnx",
+      "revision": "1bc17b4c690ce0f8591f65edfc92ac9f8fc66da6",
+      "filename": "OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx",
+      "bytes": 1780590,
+      "sha256": "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8"
+    },
+    {
+      "path": "recognition.onnx",
+      "repo_id": "PaddlePaddle/arabic_PP-OCRv5_mobile_rec_onnx",
+      "revision": "14aaedcd75825982689ecf5cd64ab33ee083215a",
+      "filename": "inference.onnx",
+      "bytes": 7998947,
+      "sha256": "799113ebf267fbe742deb99eb36e8d42c9ddc5291ceacf92add41b4d52a59110"
+    },
+    {
+      "path": "recognition.yml",
+      "repo_id": "PaddlePaddle/arabic_PP-OCRv5_mobile_rec_onnx",
+      "revision": "14aaedcd75825982689ecf5cd64ab33ee083215a",
+      "filename": "inference.yml",
+      "bytes": 6165,
+      "sha256": "21368419e6c016c31db55d316d59e11c128e1913e6e6fe10287084710043d3a6"
+    },
+    {
+      "path": "table-structure-v6/table_visual.onnx",
+      "repo_id": "s3dyeh/table-structure-v6",
+      "revision": "f7da3ff98ee2e415d2a3fe5bdfb115443d14244f",
+      "filename": "table_visual.onnx",
+      "bytes": 115828334,
+      "sha256": "e1f0e1e6b374edcbf449aa6efcd35cf49a9361d3048fc0804184c696f4b6b8c0"
+    },
+    {
+      "path": "table-structure-v6/model_config.json",
+      "repo_id": "s3dyeh/table-structure-v6",
+      "revision": "f7da3ff98ee2e415d2a3fe5bdfb115443d14244f",
+      "filename": "model_config.json",
+      "bytes": 1158,
+      "sha256": "97b5b1a2fb2273bef61dc2706311bf66a6eec6302d1416b71e5d1223d8efa99f"
+    },
+    {
+      "path": "tessdata/ara.traineddata",
+      "repo_id": "lm-kit/tessdata-best",
+      "revision": "75169ec3b1830a3e7e80cfa25bd88c5c2dfb4cf4",
+      "filename": "ara.traineddata",
+      "bytes": 12603724,
+      "sha256": "ab9d157d8e38ca00e7e39c7d5363a5239e053f5b0dbdb3167dde9d8124335896"
+    },
+    {
+      "path": "tessdata/eng.traineddata",
+      "repo_id": "lm-kit/tessdata-best",
+      "revision": "75169ec3b1830a3e7e80cfa25bd88c5c2dfb4cf4",
+      "filename": "eng.traineddata",
+      "bytes": 15400601,
+      "sha256": "8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba"
+    }
+  ],
+  "configuration": {
+    "version": 1,
+    "local": {
+      "modelDirectory": ".",
+      "tableStructureDirectory": "table-structure-v6",
+      "onnxProvider": "CPUExecutionProvider"
+    },
+    "ocr": {
+      "tessdataDirectory": "tessdata",
+      "revision": "tessdata_best-4.1.0",
+      "resolveBlankPages": true,
+      "retryConsensus": true,
+      "extendedRecovery": true
+    },
+    "vllm": {
+      "enabled": false
+    }
+  }
+}

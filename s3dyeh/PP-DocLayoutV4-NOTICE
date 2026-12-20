@@ -1,0 +1,9 @@
+PP-DocLayoutV4 ONNX
+Copyright 2026 OmniDoc (https://omnidoc.top)
+
+This product contains code derived from PaddleX (https://github.com/PaddlePaddle/PaddleX),
+Copyright PaddlePaddle Authors, licensed under the Apache License, Version 2.0: the reading-order
+decoding of PP-DocLayoutV4 (relation and successor logits) follows PaddleX's implementation.
+
+PP-DocLayoutV4 is a model by the PaddlePaddle team. The model file is distributed separately and
+is subject to its upstream terms.

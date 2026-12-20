@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "local": {
+    "modelDirectory": "models",
+    "modelRevision": "my-local-model-bundle-v1",
+    "tableStructureDirectory": "models/table-structure-v4",
+    "onnxProvider": "CPUExecutionProvider"
+  },
+  "ocr": {
+    "tessdataDirectory": "models/tessdata",
+    "revision": "my-ocr-data-v1",
+    "resolveBlankPages": false,
+    "retryConsensus": false,
+    "extendedRecovery": false
+  },
+  "vllm": {
+    "enabled": false,
+    "pageContext": false,
+    "provider": "openai",
+    "model": "gpt-6.1-terra",
+    "timeout": 120
+  }
+}

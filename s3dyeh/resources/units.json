@@ -1,0 +1,72 @@
+{
+  "aliases": {
+    "count": "عدد|no|count|number",
+    "percent": "%|percent(?:age)?|بالمائة|بالمئة|نسبة مئوية",
+    "minute": "دقيقة|دقائق|minutes?",
+    "hour": "ساعة|ساعات|hours?|hrs?",
+    "celsius": "°\\s*(?:c|م)|degrees? celsius|درج[ةه] مئوي[ةه]|درجات مئوي[ةه]",
+    "knot": "عقد[ةه]|عقد بحرية|knots?",
+    "hPa": "hpa|hectopascals?|هكتو\\s*باسكال",
+    "station": "محطة|محطات|stations?",
+    "visitor": "زائر|زوار|visitors?",
+    "passenger": "راكب|ركاب|passengers?",
+    "flight": "رحلة|رحلات|flights?",
+    "subscription": "اشتراك|اشتراكات|subscriptions?",
+    "gigabyte": "جيجا\\s*بايت|gigabytes?|gb",
+    "megabit": "ميجا\\s*بيت|ميجا\\s*بت|megabits?",
+    "ton": "(?:بال)?طن|(?:metric )?ton(?:ne)?s?",
+    "feddan": "فدان|feddans?",
+    "barrel": "برميل|براميل|barrels?|bbls?",
+    "scf": "قدم مكعب قياسي|standard cubic feet|scf",
+    "mm": "ملم|مليمتر|mm|millimet(?:er|re)s?",
+    "kg": "kg|كغ",
+    "km2": "km\\s*2|كم\\s*2|كيلومتر مربع|square kilomet(?:er|re)s?",
+    "m3_day": "م\\s*3\\s*/\\s*يوم|متر مكعب / يوم|m\\s*3\\s*/\\s*day",
+    "m3_year": "م\\s*3\\s*/\\s*سنة|متر مكعب / سنة|m\\s*3\\s*/\\s*year",
+    "mg_m3": "ميليجرام / متر مكعب|مليجرام / متر مكعب|mg\\s*/\\s*m\\s*3",
+    "ppm": "جزء بالمليون|جزء في المليون|ppm",
+    "km": "km|كم",
+    "MWh": "mwh|ميجاوات ساعة|ميجاواط ساعة",
+    "MW": "mw|ميجاوات|ميجاواط",
+    "GWh": "gwh|gigawatt[ -]?hours?|جيجا(?:وات|واط)\\s*ساعة",
+    "m3": "m\\s*3|cubic met(?:er|re)s?|متر\\s*مكعب",
+    "density": "(?:people|persons?|inhabitants)\\s*(?:/|per)\\s*(?:km\\s*2|square kilomet(?:er|re)s?)|(?:شخص|نسمة)\\s*(?:/|لكل)\\s*كم\\s*2",
+    "births_per_woman": "births?\\s+per\\s+wom[ae]n|مولود\\s+لكل\\s+امراة",
+    "index_points": "index points?|نقط[ةه] مؤشر|نقاط المؤشر"
+  },
+  "context": {
+    "temperature": "temperatures?\\b|حرار[ةه]",
+    "duration": "\\b(?:hours?|ساعات)\\b",
+    "electricity": "electric(?:ity| power)|كهربا",
+    "energy_notation": "gw\\s*/\\s*h|جيجا(?:وات|واط)\\s*/\\s*ساعة",
+    "rate_change": "growth|change|inflation|variation|weight|shares?|ramp|hourly|per hour|percentage points?|نمو|تغير|تضخم|اوزان|حص[ةه]|لكل ساعة|معدل التدرج|نقط[ةه] مئوية",
+    "price_index": "price (?:index|indices)|(?:ارقام|رقم) القياسي[ةه]? (?:للاسعار|لاسعار)",
+    "base_year": "base year|سنة الاساس|عام الاساس",
+    "occupancy": "occupancy rates?\\b|نسبة الاشغال",
+    "notification": "notifiable (?:infectious )?diseases|الامراض (?:المعدية )?المبلغ عنها",
+    "case_group": "notification|تبليغ",
+    "count": "^(?:number (?:of )?|no\\.?\\s+of |عدد\\s+)",
+    "per": "\\b(?:per|rate|ratio|index|weighted|متوسط|نسبة|معدل|لكل|مؤشر)\\b|[%/]",
+    "life": "life expectancy|العمر المتوقع|توقع الحياة",
+    "year": "\\(\\s*(?:years?|سن[ةه]|سنوات)\\s*\\)",
+    "fertility": "fertility|خصوبة"
+  },
+  "scale_aliases": {
+    "1000": "[أا]لف|[آا]لاف|thousands?|\\(000\\)",
+    "1000000": "مليون|ملايين|millions?|mn",
+    "1000000000": "مليار|مليارات|billions?|bn"
+  },
+  "status_patterns": {
+    "provisional": "provisional|preliminary|مبدئي[ةه]?|اولي[ةه]?",
+    "revised": "revised|مراجع[ةه]?|معدل[ةه]?|منقح[ةه]?",
+    "updated": "updated|محدث[ةه]?"
+  },
+  "measure_scope": {
+    "القيمة": "value",
+    "value": "value",
+    "الوزن": "weight",
+    "weight": "weight",
+    "الكمية": "quantity",
+    "quantity": "quantity"
+  }
+}

@@ -11,7 +11,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     pids_limit: 256
-    cpus: "${NUQTA_CPUS:-4}"
+    cpus: "${NUQTA_CPUS:-5}"
     mem_limit: "${NUQTA_MEMORY:-6g}"
     environment:
       HOME: /tmp
@@ -39,9 +39,9 @@ services:
       - --parallel
       - "1"
       - --threads
-      - "${NUQTA_THREADS:-4}"
+      - "${NUQTA_THREADS:-5}"
       - --threads-batch
-      - "${NUQTA_THREADS:-4}"
+      - "${NUQTA_THREADS:-5}"
       - --image-max-tokens
       - "4096"
       - --temp

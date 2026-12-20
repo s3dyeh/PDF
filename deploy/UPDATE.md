@@ -20,7 +20,7 @@ The shared layout and OCR assets are in `models/layout-v4/`. The V6 checkpoint i
 
 ## Enable the Arabic book OCR model (Nuqta 4B)
 
-Version 1.5.4 supports a persistent, private Nuqta 4B OCR server for image-only Arabic books. It uses the pinned Q4_K_M weights and vision projector and checks printed leading identifiers using the library's separately trained Arabic digit model. The existing PDF container uses a separate 3 GiB limit. Nuqta runs in a separate container with a 6 GiB memory limit and four CPU threads by default. Reserve sufficient host memory for both services.
+Version 1.5.4 supports a persistent, private Nuqta 4B OCR server for image-only Arabic books. It uses the pinned Q4_K_M weights and vision projector and checks printed leading identifiers using the library's separately trained Arabic digit model. The existing PDF container uses a separate 3 GiB limit. Nuqta runs in a separate container with a 6 GiB memory limit, five CPU cores and five inference and batch threads by default. Reserve sufficient host memory for both services.
 
 From the production checkout, after the existing private PDF network and V6 assets are available, run:
 
@@ -33,18 +33,17 @@ bash deploy/update.sh activate
 
 The preparation script downloads and checks the two public GGUF files (approximately 3.6 GB total), pulls the pinned llama.cpp server image, starts the isolated service and verifies its exact model identifier from the running PDF container. It creates `config-onnx-v6-nuqta4b.json` only after the service is ready. The updater stages this file and checks Nuqta again before completing activation. It also supports the separate VLLM-enabled configuration if `vllm.env` is present. Existing releases remain eligible for rollback.
 
-For a server with additional available CPU and memory, set the resources before preparation:
+To apply the five-core defaults to an already running Nuqta service after updating the checkout, wait for active extractions to finish and run:
 
 ```bash
-export NUQTA_CPUS=8 NUQTA_THREADS=8 NUQTA_MEMORY=6g
-bash deploy/nuqta/prepare.sh
+docker compose -f deploy/nuqta/compose.yaml up -d --no-build nuqta-ocr
 ```
 
 The 4B model is loaded once by the private inference service and reused for subsequent pages. The PDF process requests OCR only for eligible scanned Arabic book pages, keeping the existing layout and table-structure models available for other documents. OCR response caching is local to the PDF container. The source page and independently recognized identifiers remain available for audit, and pages with unresolved identifier disagreements keep their review status.
 
 Starting with version 1.5.9, Nuqta is the sole OCR engine whenever its service is configured. It reads scans using its documented Markdown mode, which produces HTML tables and prose in reading order. LayoutV4 detects sparse pages for a smaller, time-bounded request. Printed raster rules locate simple tables when their physical grid agrees with the OCR result. V6 supplies additional geometry for borderless tables, merged cells and grid disagreements. Incomplete readings and table geometry disagreements remain flagged for review. Streaming shows reading progress and retains complete portions of partial answers without queuing another inference. The local recognition ONNX files and Tesseract assets are unnecessary in this runtime. Existing Nuqta runtime profiles select this behavior automatically, so a normal PDF update is sufficient when the 4B service is already running.
 
-The [Nuqta 4B GGUF model card](https://huggingface.co/SalahALHaismawi/Nuqta-Arabic-OCR-4B-GGUF) reports approximately 2.5 minutes per full-size page on an eight-thread laptop CPU. Sparse pages use the faster 1 MP size and a 90-second request limit. Dense pages use the recommended 2.4 MP size with the configured deadline capped at 300 seconds. The service defaults to four CPU threads and can be tuned to the host's available CPU capacity via `NUQTA_CPUS` and `NUQTA_THREADS`.
+The [Nuqta 4B GGUF model card](https://huggingface.co/SalahALHaismawi/Nuqta-Arabic-OCR-4B-GGUF) reports approximately 2.5 minutes per full-size page on an eight-thread laptop CPU. Sparse pages use the faster 1 MP size and a 90-second request limit. Dense pages use the recommended 2.4 MP size with the configured deadline capped at 300 seconds. The service defaults to five CPU cores and five inference and batch threads for the six-core production host. Explicit overrides via `NUQTA_CPUS` and `NUQTA_THREADS` remain available for other hosts.
 
 ## Enable VLLM on the hosted reader
 

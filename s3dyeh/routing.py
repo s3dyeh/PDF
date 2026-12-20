@@ -272,6 +272,10 @@ def review_pages(
     for p in pages:
         if p.status == "blank":
             continue
+        if p.processing.get("nuqta_primary"):
+            if p.status == "needs_ocr":
+                p.processing["blocked_reason"] = "nuqta_incomplete"
+            continue
         unresolved = p.status == "needs_ocr"
         if auto and not _needs_visual_page(p):
             if any(image.role == "infographic" for image in p.images):

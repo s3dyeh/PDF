@@ -50,14 +50,14 @@ import json, os, sys, tempfile
 from pathlib import Path
 root, revision = Path(sys.argv[1]), sys.argv[2]
 data = json.loads((root / 'config-onnx-v6.json').read_text())
-data.setdefault('ocr', {})['arabicBook'] = {
+data['ocr'] = {'resolveBlankPages': True, 'arabicBook': {
     'apiBase': 'http://nuqta-ocr:8080/v1',
     'modelId': 'nuqta-arabic-ocr-4b',
     'revision': revision + ':Q4_K_M:mmproj-f16',
-    'timeout': 900,
+    'timeout': 180,
     'cacheDirectory': '/tmp/s3dyeh-nuqta-cache',
     'tableCells': True,
-}
+}}
 path = root / 'config-onnx-v6-nuqta4b.json'
 with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as stream:
     json.dump(data, stream, indent=2)

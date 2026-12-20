@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 from pathlib import Path
+from unittest.mock import patch
 
 import gradio
 import pymupdf
@@ -155,16 +156,22 @@ with TestClient(application(), base_url=ORIGIN) as client:
         page.insert_htmlbox((30, 30, 470, 100), '<div dir="rtl" style="font-size:28pt">إجمالي الصادرات</div>')
         page.insert_text((60, 155), "PDF TEST 2025", fontsize=24)
         image = page.get_pixmap(dpi=200).tobytes("png")
-    response = client.post(
-        "/parse?suffix=png&tier=basic&ocr_mode=ocr&format=zip",
-        headers={"Content-Type": "application/octet-stream"},
-        content=image,
-    )
+    if runtime.arabic_book_enabled:
+        # The stage container has no network. Exercise the Nuqta-only routing with a fixed response.
+        with patch("s3dyeh.nuqta_cells._read_book_server", return_value="إجمالي الصادرات\nPDF TEST 2025"), \
+             patch("s3dyeh.pipeline._recover_local_pages", side_effect=AssertionError("local OCR invoked")):
+            response = client.post("/parse?suffix=png&tier=basic&ocr_mode=ocr&format=zip",
+                                   headers={"Content-Type": "application/octet-stream"}, content=image)
+    else:
+        response = client.post("/parse?suffix=png&tier=basic&ocr_mode=ocr&format=zip",
+                               headers={"Content-Type": "application/octet-stream"}, content=image)
     assert response.status_code == 200
     parsed = ParseResult.from_zip(response.content)
     first = parsed.pages[0]
     assert first.processing.get("layout") and first.processing.get("route") == "forced_ocr"
     assert first.status == "ocr_extracted" and parsed.search("اجمالي") and "2025" in first.text
+    if runtime.arabic_book_enabled:
+        assert first.processing["nuqta_primary"]["status"] == "completed"
     print("ONNX PASS")
 
 with TestClient(application(), base_url="http://127.0.0.1:8765", client=("127.0.0.1", 45221)) as local:

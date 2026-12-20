@@ -16,7 +16,8 @@ from typing import Any
 import pymupdf
 
 from .extract import _unit, extract_pdf
-from .runtime import LAYOUT_FILES, OCR_FILES, config_path, load_pdf_runtime, use_pdf_runtime
+from .runtime import LAYOUT_FILES, OCR_FILES, PdfRuntime, config_path, load_pdf_runtime, use_pdf_runtime
+from .scan import discard_hidden_scan_ocr
 from .sideways import insert_sideways
 
 PDF_PARSE_TIMEOUT_SECONDS = 90
@@ -31,7 +32,19 @@ def extract_pdf_document(
 ) -> dict[str, Any]:
     """Extract PDF evidence with the cached public models if no runtime was supplied."""
     with use_pdf_runtime(None, auto_models=auto_models and Path(path).is_file()):
-        return _extract_pdf_document(path, max_pages, start_page)
+        if not Path(path).is_file():
+            return _extract_pdf_document(path, max_pages, start_page)
+        with TemporaryDirectory(prefix="s3dyeh-scan-") as scratch, pymupdf.open(path) as pdf:
+            end = len(pdf) if max_pages is None else min(len(pdf), start_page + max_pages - 1)
+            ignored = discard_hidden_scan_ocr(pdf, range(max(1, start_page), end + 1)) if not pdf.needs_pass else set()
+            if ignored:
+                path = Path(scratch) / "scan-source.pdf"
+                pdf.save(path, garbage=1)
+            result = _extract_pdf_document(path, max_pages, start_page)
+            for plan in result.get("pageProcessing", []):
+                if plan["page"] in ignored:
+                    plan["embedded_ocr_ignored"] = True
+            return result
 
 
 def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) -> dict[str, Any]:
@@ -48,16 +61,21 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
     if runtime.table_structure_dir:
         from .table_structure import TableStructureModel, recover_units
 
-        table_model = TableStructureModel(Path(runtime.table_structure_dir))
+        if runtime.arabic_book_enabled:
+            from .nuqta_primary import _structure
+
+            table_model = _structure(runtime)
+        else:
+            table_model = TableStructureModel(Path(runtime.table_structure_dir))
     with pymupdf.open(path) as pdf:
         for plan in result["pageProcessing"]:
             number = plan["page"]
             page = pdf[number - 1]
-            if table_model and plan.get("route") not in {"blank", "forced_ocr"}:
+            if table_model and not plan.get("nuqta_primary") and plan.get("route") not in {"blank", "forced_ocr"}:
                 indices = [i for i, unit in enumerate(units) if unit["locatorJson"]["page"] == number]
                 scan_regions = None
                 scan_assets = Path(runtime.local_model_dir) if runtime.local_model_dir else None
-                if scan_assets and not page.get_text("words") and page.get_images() and all(
+                if not runtime.arabic_book_enabled and scan_assets and not page.get_text("words") and page.get_images() and all(
                     (scan_assets / name).is_file() for name in (*LAYOUT_FILES, *OCR_FILES)
                 ):
                     if scan_layout is None:
@@ -81,11 +99,12 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
                 item["textContent"] = code.value
                 item["locatorJson"].update(kind=code.kind, **code.payload())
                 units.append(item)
-    if table_model or len(units) > len(result["units"]):
-        if any(unit["locatorJson"].get("columnEdges") for unit in units):
+    if table_model or runtime.nuqta_table_cells_enabled or len(units) > len(result["units"]):
+        if runtime.nuqta_table_cells_enabled or any(unit["locatorJson"].get("columnEdges") for unit in units):
             from .table_structure import reconcile_scan_units
 
-            units = reconcile_scan_units(units)
+            with pymupdf.open(path) as pdf:
+                units = reconcile_scan_units(units, pdf=pdf, plans={p["page"]: p for p in result["pageProcessing"]}, runtime=runtime)
         result["units"] = sorted(units, key=lambda u: u["locatorJson"]["page"])
     if table_model:
         from .table_structure import DEFAULT_MODEL_REVISION
@@ -111,11 +130,16 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
 
 def extract_with_recovery(
     path: Path, max_pages: int | None = None, start_page: int = 1, *,
-    retry_failed: bool = False, native_series: Callable[[int], bool] | None = None,
+    retry_failed: bool = False, native_series: Callable[[int], bool] | None = None, force_nuqta: bool = False,
 ) -> dict[str, Any]:
     """Recover text only. The caller handles symbols once, after layout and OCR."""
     deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
     runtime = load_pdf_runtime()
+    if runtime.arabic_book_enabled:
+        native = extract_pdf(path, max_pages=max_pages, start_page=start_page, allow_ocr=False)
+        if not native.get("ok"):
+            return native
+        return _recover_nuqta_pages(path, native, runtime, force=force_nuqta)
     local_ready = bool(config_path() and runtime.local_model_dir and runtime.local_model_revision
                        and all((Path(runtime.local_model_dir) / name).is_file() for name in OCR_FILES))
     native = extract_pdf(path, max_pages=max_pages, start_page=start_page,
@@ -177,6 +201,57 @@ def extract_with_recovery(
         if batches:
             deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
     return result
+
+
+def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime, *, force: bool) -> dict[str, Any]:
+    from .nuqta_primary import read_scan_page
+
+    plans = {plan["page"]: plan for plan in native.get("pageProcessing", [])}
+    unresolved = set(native.get("needsVlmPages", []))
+    by_page: defaultdict[int, list[dict]] = defaultdict(list)
+    for unit in native["units"]:
+        by_page[unit["locatorJson"]["page"]].append(unit)
+    with pymupdf.open(path) as pdf:
+        for row in native["coverage"]["pages"]:
+            number = row["page"]
+            plan = plans.get(number, {})
+            if plan.get("route") == "blank" or (not force and number not in unresolved):
+                continue
+            try:
+                units, primary, complete = read_scan_page(pdf[number - 1], runtime)
+            except (OSError, RuntimeError, ValueError):
+                units, complete = [], False
+                primary = {"status": "needs_review", "calls": 0, "layout_regions": [], "error": "nuqta_page_failed"}
+            plan["nuqta_primary"] = primary
+            plan["ocr_calls"] = {"nuqta_page": primary["calls"]}
+            if primary.get("model_revision"):
+                plan["table_structure_v2"] = {"model_revision": primary["model_revision"],
+                                               "proposals": primary["tables_detected"], "attempted": primary["tables_detected"],
+                                               "accepted": primary["tables_extracted"]}
+            if force:
+                plan["route"] = "forced_ocr"
+            installed = False
+            if (force or plan.get("route") == "scan" or complete and plan.get("route") in {"overlay", "damaged_text"}) and units:
+                anchors = [unit for unit in by_page[number] if unit.get("extractionMethod") == "pdf-outline"]
+                by_page[number] = [*units, *anchors]
+                installed = True
+            else:
+                for unit in units:
+                    if not _overlaps_existing(unit, by_page[number]):
+                        _insert_recovered_unit(by_page[number], unit)
+                        installed = True
+            if complete and installed:
+                row["status"] = "ocr_extracted"
+                unresolved.discard(number)
+                plan["recovery"] = "completed"
+            else:
+                row["status"] = "needs_ocr"
+                unresolved.add(number)
+                plan.setdefault("issues", []).append("nuqta_incomplete")
+                plan["recovery"] = "incomplete"
+    native["units"] = [unit for row in native["coverage"]["pages"] for unit in by_page[row["page"]]]
+    native["needsVlmPages"] = sorted(unresolved)
+    return native
 
 
 def _recover_local_pages(path: Path, pages: list[int], *, deadline: float) -> dict[str, Any] | None:

@@ -236,7 +236,7 @@ def recover_scan_table(
                 unresolved.append([r, c])
             row.append(text)
             checked = bool(cross_checks and cross_checks[-1]["row"] == r and cross_checks[-1]["column"] == c)
-            if checked or c in numeric and (literal_number(text) is not None or alternatives):
+            if checked or not confirmed or c in numeric and (literal_number(text) is not None or alternatives):
                 ys, xs = np.where(crop < 185)
                 if not len(xs):
                     continue
@@ -248,7 +248,7 @@ def recover_scan_table(
                 ]
                 if c in numeric and literal_number(text) is not None:
                     value_boxes[f"{r}:{c}"] = position
-                if alternatives:
+                if alternatives or not confirmed:
                     candidates[f"{r}:{c}"] = {"values": alternatives, "bbox": position}
                 if checked:
                     cross_checks[-1]["bbox"] = position
@@ -361,14 +361,12 @@ def _raster_regions(page: pymupdf.Page, known: list[Region]) -> list[Region]:
 
 def recover_scanned_tables(native: pymupdf.Page, page: Page, regions: list[Region], assets: Path, images: bool) -> Page:
     """Install independently read raster grids while retaining outside page text."""
-    if native.get_text("words") or not native.get_images():
+    if load_pdf_runtime().arabic_book_enabled or native.get_text("words") or not native.get_images():
         return page
     regions = _raster_regions(native, [r for r in regions if r.label == "table" and r.score >= 0.75])
     if not regions:
         return page
     ocr = ArabicOCR(assets)
-    runtime = load_pdf_runtime()
-    nuqta = NuqtaCellReader(runtime) if runtime.nuqta_table_cells_enabled else None
     blocks = list(page.blocks)
     installed = 0
     prior = None
@@ -376,7 +374,7 @@ def recover_scanned_tables(native: pymupdf.Page, page: Page, regions: list[Regio
         if region.label != "table" or region.score < 0.75:
             continue
         box = (region.box + (-2, -2, 2, 2)) & native.rect
-        table = recover_scan_table(native, box, ocr, installed + 1, images, prior, nuqta=nuqta)
+        table = recover_scan_table(native, box, ocr, installed + 1, images, prior)
         if table is None:
             continue
         bounds = pymupdf.Rect(table.bbox)
@@ -396,20 +394,13 @@ def recover_scanned_tables(native: pymupdf.Page, page: Page, regions: list[Regio
         if table.header_row_count:
             prior = table
         installed += 1
-    processing = dict(page.processing)
-    if nuqta and (nuqta.calls or nuqta.repairs):
-        previous = processing.get("nuqta_table_ocr", {})
-        calls = previous.get("calls", 0) + nuqta.calls
-        processing["nuqta_table_ocr"] = {"calls": calls, "confirmed_cells": previous.get("confirmed_cells", 0) + nuqta.repairs,
-                                         "available": nuqta.available}
-        processing["ocr_calls"] = {**processing.get("ocr_calls", {}), "nuqta_table_cells": calls}
     if not installed:
-        return replace(page, processing=processing) if processing != page.processing else page
+        return page
     return replace(
         page,
         blocks=blocks,
         text="\n\n".join(block.text for block in blocks if block.text),
-        processing={**processing, "scanned_tables": installed},
+        processing={**page.processing, "scanned_tables": installed},
     )
 
 

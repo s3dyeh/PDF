@@ -48,6 +48,8 @@ class PdfEngineUnavailableError(RuntimeError):
 
 def extract_local(path: Path, requested_pages: list[int], *, force_ocr: bool = False) -> dict[str, Any]:
     """Run the isolated S3dyeh PDF worker on original physical pages."""
+    if load_pdf_runtime().arabic_book_enabled:
+        return {"ok": False, "error": "local_ocr_disabled"}
     with pymupdf.open(path) as pdf:
         if pdf.needs_pass and not pdf.authenticate(""):
             return {"ok": False, "error": "encryptedPdf"}

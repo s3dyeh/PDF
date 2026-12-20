@@ -1709,9 +1709,10 @@ def _page(
             # Text extraction can repeat a map's unbound numeric callouts.
             out._passage(source, block.text, requires_review=True)
         else:
-            review = page.processing.get("arabic_book_ocr", {}).get("unverified_locators", [])
+            review = [*page.processing.get("arabic_book_ocr", {}).get("unverified_locators", []),
+                      *page.processing.get("nuqta_primary", {}).get("unverified_locators", [])]
             book_text = bool(review) and (":book-line:" in block.locator or ":arabic-book-model" in block.locator)
-            ocr_model = ":arabic-book-model" in block.locator
+            ocr_model = ":arabic-book-model" in block.locator or ":nuqta-text" in block.locator
             for spans in passages(block.text, out.document["languages"], out.document["max_passage_chars"]):
                 start, end = spans[0][0], spans[-1][1]
                 out._passage(source, block.text[start:end], start=start, end=end,

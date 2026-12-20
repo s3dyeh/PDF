@@ -411,7 +411,7 @@
   "ui.infographic": "Infographic",
   "ui.source_page_review": "Source page image for review",
   "ui.visual_page_requires_review": "The cards and charts on this page require full-page review",
-  "ui.vllm_review_progress": "VLLM review · {current} of {count}",
+  "ui.vllm_review_progress": "Visual review · {current} of {count}",
   "ui.automatic_processing": "Automatic processing",
   "ui.vllm_available": "VLLM enabled. Auto sends eligible full pages to the configured provider for infographic detection and review.",
   "ui.vllm_provider": "VLLM provider",

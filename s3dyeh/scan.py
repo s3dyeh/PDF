@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Iterable
 from contextlib import contextmanager
 from functools import lru_cache
 from io import BytesIO
@@ -47,12 +48,43 @@ _DUPLICATE_LINE_RATIO = 0.6
 
 MAX_EDGE = 2400
 MIN_DPI = defaults.MIN_OCR_DPI
+MIN_SCAN_AREA_FRACTION = 0.60
 MAX_REGIONS = 4
 MAX_PROBES = 16
 REGION_SECONDS = 8
 EXTENDED_REGION_SECONDS = 28
 OCR_ERRORS = (RuntimeError, ValueError, pymupdf.mupdf.FzErrorLibrary)
 Line = tuple[str, pymupdf.Rect]
+
+
+def discard_hidden_scan_ocr(document: pymupdf.Document, page_numbers: Iterable[int]) -> set[int]:
+    """Remove an invisible searchable layer from scanned pages in a working copy."""
+    ignored = set()
+    for number in page_numbers:
+        page = document[number - 1]
+        visible = page.rect * page.derotation_matrix
+        minimum_area = visible.get_area() * MIN_SCAN_AREA_FRACTION
+        try:
+            has_scan = minimum_area > 0 and any(
+                (pymupdf.Rect(image["bbox"]) & visible).get_area() >= minimum_area
+                for image in page.get_image_info()
+            )
+            spans = page.get_texttrace() if has_scan else []
+        except OCR_ERRORS:
+            continue
+        if not spans or any(span["type"] != 3 and span["opacity"] > 0 for span in spans):
+            continue
+        # Do not apply a redaction the PDF author placed on the page.
+        if any(page.annots(types=(pymupdf.PDF_ANNOT_REDACT,))):
+            continue
+        # A text-only redaction removes the OCR operators without touching the
+        # scanned image or any printed vector graphics. The original stays on disk.
+        page.add_redact_annot(visible, fill=False, cross_out=False)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                              graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                              text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        ignored.add(number)
+    return ignored
 
 
 def blank_background(page: pymupdf.Page, paint_log: list[tuple]) -> bool:

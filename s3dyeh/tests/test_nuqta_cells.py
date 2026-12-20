@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
+import re
+
 import numpy as np
 import pymupdf
 import pytest
 
 from s3dyeh import nuqta_cells, table_structure
-from s3dyeh.pdf import Table
+from s3dyeh.nuqta_table_review import review_table_page
+from s3dyeh.pdf import Page, Table
 from s3dyeh.runtime import PdfRuntime
 from s3dyeh.table_structure import NativePage, RecoveredGrid, repair_same_grid
 
@@ -53,7 +57,6 @@ def test_nuqta_cannot_override_a_confirmed_number_without_local_candidate(monkey
 
 
 def test_nuqta_reads_damaged_native_label_without_changing_v6_span(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(table_structure, "load_pdf_runtime", _runtime)
     original_read = table_structure.read_cell
 
     def damaged(glyphs: list) -> str:
@@ -61,7 +64,15 @@ def test_nuqta_reads_damaged_native_label_without_changing_v6_span(monkeypatch: 
         return "\ufffd" if value == "Category" else value
 
     monkeypatch.setattr(table_structure, "read_cell", damaged)
-    monkeypatch.setattr(nuqta_cells.NuqtaCellReader, "read", lambda *a, **k: ("Category", "nuqta_cell_consensus"))
+    calls = []
+
+    def model(image: bytes, runtime: PdfRuntime, *, prompt: str, max_tokens: int) -> str:
+        calls.append(image)
+        assert runtime.arabic_book_timeout <= 90
+        return json.dumps(["Category" if key == "T1R1C1" else grid.cells[int(r) - 1][int(c) - 1]
+                           for key, r, c in re.findall(r"(T1R(\d+)C(\d+))", prompt)])
+
+    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
     with pymupdf.open() as document:
         page = document.new_page(width=250, height=120)
         for x, y, text in [(15, 22, "Category"), (110, 22, "2025"), (175, 22, "2026"),
@@ -71,12 +82,47 @@ def test_nuqta_reads_damaged_native_label_without_changing_v6_span(monkeypatch: 
         native = NativePage(page)
         grid = native.read_grid([10, 100, 165, 240], [8, 35, 65, 100], 1, [[1, 0, 2, 1]],
                                 cell_numeric_evidence=True)
-    assert grid is not None
-    assert grid.cells[0][0] == "Category"
-    assert grid.spans == [[1, 0, 2, 1]]
-    assert grid.ocr_cross_checks[0]["row"] == 0
-    assert grid.ocr_cross_checks[0]["column"] == 0
-    assert len(grid.value_boxes) == 4
+        assert grid is not None and grid.cells[0][0] == "\ufffd" and not calls
+        table = Table(1, "table", tuple(grid.bounds), "", grid.cells, grid.header_rows, grid.paths, "t.csv",
+                      cell_spans=grid.spans, value_boxes=grid.value_boxes)
+        result = review_table_page(page, Page(0, "", "needs_ocr", [table]), _runtime())
+    fixed = result.tables[0]
+    assert len(calls) == 1 and fixed.cells[0][0] == "Category"
+    assert fixed.cell_spans == [[1, 0, 2, 1]]
+    assert fixed.ocr_cross_checks[0]["status"] == "nuqta_page_unverified"
+    assert fixed.value_boxes == grid.value_boxes
+
+
+def test_nuqta_reads_multiple_tables_with_one_source_image_and_keeps_local_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    cells = [["Item", "2024", "2025"], ["A", "", "20"], ["B", "30", "40"], ["C", "50", "60"]]
+    position = [100, 60, 120, 70]
+    first = Table(1, "first", (10, 10, 200, 100), "", cells, 1, [["Item"], ["2024"], ["2025"]], "a.csv",
+                  ocr_unverified_cells=[[1, 1]], ocr_candidates={"1:1": {"values": ["11.2"], "bbox": position}})
+    second = Table(1, "second", (10, 110, 200, 200), "", cells, 1, [["Item"], ["2024"], ["2025"]], "b.csv",
+                   ocr_unverified_cells=[[1, 1]], ocr_candidates={"1:1": {"values": ["11.2"], "bbox": position}})
+    calls = []
+
+    def model(image: bytes, runtime: PdfRuntime, *, prompt: str, max_tokens: int) -> str:
+        calls.append(prompt)
+        values = []
+        for key, t, r, c in re.findall(r"(T(\d+)R(\d+)C(\d+))", prompt):
+            value = "11.2" if (r, c) == ("2", "2") else cells[int(r) - 1][int(c) - 1]
+            if t == "2" and (r, c) != ("2", "2"):
+                value = "9999"
+            values.append(value)
+        return json.dumps(values)
+
+    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
+    with pymupdf.open() as document:
+        source = document.new_page(width=250, height=220)
+        result = review_table_page(source, Page(0, "", "needs_ocr", [first, second]), _runtime())
+        verified = Page(0, "", "extracted", [result.tables[0]])
+        assert review_table_page(source, verified, _runtime()) is verified
+    assert len(calls) == 1
+    assert result.tables[0].cells[1][1] == "11.2" and result.tables[0].value_boxes["1:1"] == position
+    assert result.tables[0].ocr_unverified_cells == []
+    assert result.tables[1] == second
+    assert result.processing["nuqta_table_ocr"]["confirmed_cells"] == 1
 
 
 def test_repaired_v6_grid_keeps_original_cell_span_and_header_paths() -> None:

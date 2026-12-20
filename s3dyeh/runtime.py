@@ -202,15 +202,16 @@ def load_pdf_runtime() -> PdfRuntime:
         raise ValueError("ocr.arabicBook.gpuVision must be a boolean")
     if type(book_table_cells) is not bool:
         raise ValueError("ocr.arabicBook.tableCells must be a boolean")
+    nuqta_only = bool(book_paths[0] or book_api_base)
     return PdfRuntime(
         local_model_dir=_path(local.get("modelDirectory"), root),
         local_model_revision=_string(local.get("modelRevision")),
         table_structure_dir=_path(local.get("tableStructureDirectory"), root),
-        tessdata_dir=_path(ocr.get("tessdataDirectory"), root),
-        ocr_revision=_string(ocr.get("revision")),
+        tessdata_dir=None if nuqta_only else _path(ocr.get("tessdataDirectory"), root),
+        ocr_revision=None if nuqta_only else _string(ocr.get("revision")),
         resolve_blank_pages=ocr.get("resolveBlankPages") is True,
-        retry_ocr_consensus=ocr.get("retryConsensus") is True,
-        extended_ocr_recovery=ocr.get("extendedRecovery") is True,
+        retry_ocr_consensus=not nuqta_only and ocr.get("retryConsensus") is True,
+        extended_ocr_recovery=not nuqta_only and ocr.get("extendedRecovery") is True,
         arabic_book_executable=book_paths[0],
         arabic_book_model=book_paths[1],
         arabic_book_projection=book_paths[2],
@@ -293,6 +294,7 @@ def diagnostics(config: Path | None = None) -> dict:
             "onnx_selected": onnx_providers(),
             "layout_files": present(*LAYOUT_FILES),
             "ocr_files": present(*OCR_FILES),
+            "ocr_engine": "nuqta" if rt.arabic_book_enabled else "local",
             "table_structure_enabled": rt.table_structure_dir is not None,
             "table_structure_files": bool(
                 rt.table_structure_dir

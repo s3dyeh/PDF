@@ -12,6 +12,84 @@ from s3dyeh import parse, pipeline
 from s3dyeh.extract import _unit
 
 
+def test_nuqta_is_the_only_ocr_engine_for_scans_and_failure_stays_for_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path],
+) -> None:
+    from s3dyeh import nuqta_cells, runtime
+
+    source = tmp_path / "nuqta-scan.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=200, height=100)
+        image.insert_text((20, 45), "Printed source 123")
+        page = document.new_page(width=200, height=100)
+        page.insert_image(page.rect, pixmap=image.get_pixmap())
+        document.new_page().insert_text((30, 40), "Native PDF text 456")
+        document.save(source)
+    pdf_runtime_config(ocr={"tessdataDirectory": str(tmp_path), "revision": "legacy", "arabicBook": {
+        "apiBase": "http://nuqta-ocr:8080/v1", "modelId": "nuqta-arabic-ocr-4b", "revision": "test",
+    }})
+    assert runtime.load_pdf_runtime().tessdata_dir is None
+    calls = []
+
+    def model(*args: object, **kwargs: object) -> str:
+        calls.append(1)
+        return "Printed source 123"
+
+    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
+    monkeypatch.setattr(pipeline, "_recover_local_pages", lambda *a, **k: pytest.fail("local OCR invoked"))
+    result = parse(source, auto_models=False, image_analysis=False)
+    assert calls == [1]
+    assert result.pages[0].status == "ocr_extracted"
+    assert result.pages[0].processing["nuqta_primary"]["status"] == "completed"
+    assert "Printed source 123" in result.pages[0].text
+    assert "Native PDF text 456" in result.pages[1].text
+    assert "nuqta_primary" not in result.pages[1].processing
+    evidence = pipeline.extract_pdf_document(source, auto_models=False)
+    assert calls == [1, 1] and not evidence["needsVlmPages"]
+    assert evidence["pageProcessing"][0]["nuqta_primary"]["status"] == "completed"
+
+    monkeypatch.setattr(nuqta_cells, "_read_book_server", lambda *a, **k: "")
+    monkeypatch.setattr(nuqta_cells, "check_book_server", lambda *a: False)
+    failed = parse(source, auto_models=False, image_analysis=False, page_range="1")
+    assert failed.pages[0].status == "needs_ocr"
+    assert failed.pages[0].processing["nuqta_primary"]["status"] == "needs_review"
+    assert not failed.pages[0].text
+
+
+def test_scanned_pdf_with_invisible_ocr_is_read_from_the_image(tmp_path: Path) -> None:
+    from s3dyeh.scan import discard_hidden_scan_ocr
+
+    source = tmp_path / "searchable-scan.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=240, height=240)
+        image.insert_text((20, 40), "Printed figures 123")
+        page = document.new_page(width=240, height=240)
+        page.insert_image(page.rect, pixmap=image.get_pixmap())
+        page.insert_text((20, 40), "Incorrect searchable text 987", render_mode=3)
+        page = document.new_page(width=240, height=240)
+        page.insert_image(page.rect, pixmap=image.get_pixmap())
+        page.insert_text((20, 100), "Visible native caption")
+        document.save(source)
+    original = source.read_bytes()
+    with pymupdf.open(source) as document:
+        printed = document[0].get_pixmap().samples
+        assert discard_hidden_scan_ocr(document, [1, 2]) == {1}
+        assert document[0].get_pixmap().samples == printed
+        assert not document[0].get_text("words")
+
+    result = parse(source, image_analysis=False, auto_models=False, page_range="1")
+    assert result.pages[0].processing["route"] == "scan"
+    assert result.pages[0].processing["embedded_ocr_ignored"] is True
+    assert "Incorrect searchable text" not in result.pages[0].text
+
+    evidence = pipeline.extract_pdf_document(source, auto_models=False)
+    assert evidence["pageProcessing"][0]["embedded_ocr_ignored"] is True
+    assert evidence["pageProcessing"][0]["route"] == "scan"
+    assert any("Visible native caption" in u["textContent"] for u in evidence["units"])
+    assert not any("Incorrect searchable text" in u["textContent"] for u in evidence["units"])
+    assert source.read_bytes() == original
+
+
 @pytest.mark.parametrize("worker_available", [True, False])
 def test_image_only_pages_are_recovered_by_local_ocr_before_tesseract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path], worker_available: bool

@@ -42,7 +42,7 @@ bash deploy/nuqta/prepare.sh
 
 The 4B model is loaded once by the private inference service and reused for subsequent pages. The PDF process requests OCR only for eligible scanned Arabic book pages, keeping the existing layout and table-structure models available for other documents. OCR response caching is local to the PDF container. The source page and independently recognized identifiers remain available for audit, and pages with unresolved identifier disagreements keep their review status.
 
-Starting with version 1.5.5, the same private service reads uncertain table cells from their individual source crops. V6 and local geometry retain responsibility for rows, columns, merged cells and numeric coordinates. The service confirms local candidate readings or consistent rereads and leaves unresolved cells flagged for review. Existing Nuqta runtime profiles enable this behavior by default, so a normal PDF update is sufficient when the 4B service is already running.
+Starting with version 1.5.8, Nuqta is the sole OCR engine whenever its service is configured. Native PDF extraction remains active, and LayoutV4, V6 and printed raster grid geometry establish the structure of scanned tables before a single Nuqta page request. The local recognition ONNX files and Tesseract assets are unnecessary in this runtime. Incomplete responses remain flagged for review. Existing Nuqta runtime profiles select this behavior automatically, so a normal PDF update is sufficient when the 4B service is already running.
 
 ## Enable VLLM on the hosted reader
 

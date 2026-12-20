@@ -30,7 +30,7 @@ from .qr import add_qr_codes
 from .resources import VOCABULARY, YEAR_PATTERN, catalog, message
 from .ruled_tables import recover_printed_page
 from .runtime import LAYOUT_FILES, OCR_FILES, load_pdf_runtime, use_pdf_runtime
-from .scan import upright
+from .scan import discard_hidden_scan_ocr, upright
 from .sideways import read_sideways
 from .statistical_checks import year
 from .table_completeness import validate_page
@@ -434,6 +434,13 @@ def _page_result(
                     preview,
                     cell_spans=metadata.get("cellSpans", []),
                     original_text=unit.get("originalText"),
+                    value_boxes=metadata.get("valueBoxes", {}),
+                    column_edges=metadata.get("columnEdges", []),
+                    column_header_source=metadata.get("columnHeaderSource"),
+                    requires_review=metadata.get("requiresReview", False),
+                    ocr_unverified_cells=metadata.get("ocrUnverifiedCells", []),
+                    ocr_candidates=metadata.get("ocrCandidates", {}),
+                    ocr_cross_checks=metadata.get("ocrCrossChecks", []),
                 )
             )
         else:
@@ -679,6 +686,13 @@ def parse(
             source, origins = prepare_pages(source, Path(scratch), split_long_pages)
             with pymupdf.open(source) as pdf:
                 source_title = ((pdf.metadata or {}).get("title") or "").strip()
+                ignored = set()
+                if ocr_mode != "txt":
+                    selected = (n for first, last in _ranges(page_range, len(pdf)) for n in range(first, last + 1))
+                    ignored = discard_hidden_scan_ocr(pdf, selected)
+                    if ignored:
+                        source = Path(scratch) / "scan-source.pdf"
+                        pdf.save(source, garbage=1)
                 result = _parse_pages(
                     source,
                     pdf,
@@ -695,6 +709,9 @@ def parse(
                     on_vision_progress,
                     identity,
                 )
+                for page in result.pages:
+                    if page.page_idx + 1 in ignored:
+                        page.processing["embedded_ocr_ignored"] = True
             result = replace(
                 result, file_suffix=suffix or "pdf", document_id=identity, page_sources=origins, source_title=source_title
             )
@@ -809,17 +826,8 @@ def _parse_pages(
     for start, end in _page_batches(pdf, ranges, batch_size,
                                     interactive_ocr=(on_progress is not None or runtime.arabic_book_enabled) and ocr_mode != "txt",
                                     force_ocr=ocr_mode == "ocr"):
-        book_result = None
-        book_attempted = False
-        if start == end and runtime.arabic_book_enabled and ocr_mode == "auto":
-            from .book_ocr import extract_visual_book, visual_book_evidence
-
-            candidate = visual_book_evidence(pdf[start - 1])
-            if candidate and candidate.get("identifiers"):
-                book_attempted = True
-                book_result = extract_visual_book(pdf[start - 1], runtime, candidate)
-        if book_result is not None:
-            result = book_result
+        if ocr_mode == "ocr" and runtime.arabic_book_enabled:
+            result = extract_with_recovery(source, start_page=start, max_pages=end - start + 1, force_nuqta=True)
         elif ocr_mode == "ocr":
             from .recovery import extract_local
 
@@ -855,52 +863,38 @@ def _parse_pages(
                     plan["layout_unavailable"] = True
             regions = []
             if use_layout and assets:
-                if ("layout", runtime) not in models:
-                    models["layout", runtime] = Layout(Path(assets))
-                layout = models["layout", runtime]
-                regions = layout.detailed(page) if tier == "advanced" else layout.regions(page)
+                primary = plan.get("nuqta_primary")
+                if primary:
+                    regions = [Region(r["label"], pymupdf.Rect(r["bbox"]), r["score"]) for r in primary["layout_regions"]]
+                else:
+                    if ("layout", runtime) not in models:
+                        if runtime.arabic_book_enabled and ocr_mode != "txt":
+                            from .nuqta_primary import _layout
+
+                            models["layout", runtime] = _layout(runtime)
+                        else:
+                            models["layout", runtime] = Layout(Path(assets))
+                    layout = models["layout", runtime]
+                    regions = layout.detailed(page) if tier == "advanced" else layout.regions(page)
                 if auto and deferred:
                     base_regions[number] = regions
             if runtime.table_structure_dir and ocr_mode != "ocr":
                 structure_regions[number] = regions
-            plan["layout_calls"] = (1 + TILE_COUNT if tier == "advanced" else 1) if use_layout else 0
+            plan["layout_calls"] = (1 if plan.get("nuqta_primary") else 1 + TILE_COUNT if tier == "advanced" else 1) if use_layout else 0
             analyze_images = image_analysis and not blank
             if analyze_images:
                 plots[number] = detect_plots(page)
                 regions = plot_regions(regions, plots[number])
             review_tables = deferred and (auto or status == "needs_ocr") or review_only and needs_vision
-            if analyze_images and review_tables and not any(u["extractionMethod"].startswith("s3dyeh-sideways") for u in units):
+            if analyze_images and review_tables and not plan.get("nuqta_primary") and not any(u["extractionMethod"].startswith("s3dyeh-sideways") for u in units):
                 review_regions[number] = regions
-            pages.append(_page_result(page, units, status, analyze_images, regions, page_vision, formula_enable))
+            pages.append(_page_result(page, units, status, analyze_images, regions,
+                                      None if plan.get("nuqta_primary") else page_vision, formula_enable))
             pages[-1] = replace(pages[-1], processing={**plan, "layout": use_layout})
-            if assets and ocr_mode != "txt" and use_layout and all((Path(assets) / name).is_file() for name in OCR_FILES):
+            if not runtime.arabic_book_enabled and assets and ocr_mode != "txt" and use_layout and all((Path(assets) / name).is_file() for name in OCR_FILES):
                 from .scanned_tables import recover_scanned_tables
 
                 pages[-1] = recover_scanned_tables(page, pages[-1], regions, Path(assets), analyze_images)
-            book_evidence = plan.get("arabic_book_ocr")
-            if (runtime.arabic_book_enabled and not pages[-1].tables and plan.get("route") == "scan"
-                    and plan.get("ocr_language") == "ara" and not (book_evidence or {}).get("model")):
-                from .book_ocr import visual_book_evidence
-
-                book_evidence = book_evidence or visual_book_evidence(page)
-            if (runtime.arabic_book_enabled and book_evidence and not pages[-1].tables
-                    and not book_evidence.get("model") and not book_attempted):
-                from .book_ocr import book_reading_complete, recognize_visual_book
-                reading = recognize_visual_book(page, runtime, book_evidence)
-                if reading is not None:
-                    text, audit = reading
-                    locator = f"page:{number}:arabic-book-model"
-                    block = Block(number, locator, tuple(page.rect), text, role="text")
-                    processing = dict(pages[-1].processing)
-                    complete = book_reading_complete(text, book_evidence, audit)
-                    processing["arabic_book_ocr"] = {**book_evidence, **audit, "unverified_locators": [] if complete else [locator]}
-                    pages[-1] = replace(pages[-1], text=text, status="ocr_extracted" if complete else "needs_ocr",
-                                        blocks=[block, *(b for b in pages[-1].blocks if b.kind != "text")],
-                                        processing=processing)
-                else:
-                    pages[-1].processing["arabic_book_ocr"] = {**book_evidence, "model_error": "unavailable_or_incomplete"}
-            elif book_attempted and book_result is None:
-                pages[-1].processing["arabic_book_ocr"] = {**(book_evidence or {}), "model_error": "unavailable_or_incomplete"}
             if preserve_styles:
                 pages[-1] = native_styles(page, pages[-1])
             if analyze_images:
@@ -943,18 +937,33 @@ def _parse_pages(
                 _add_unread_table_previews(pdf[number - 1], page, regions)
     # Check all extracted matrices before filtering for visual review.
     references = frozenset(ref for p in pages for image in p.images for ref in image.source_tables)
-    if runtime.table_structure_dir and ocr_mode != "ocr":
+    if runtime.table_structure_dir and ocr_mode != "ocr" and any(p.status != "blank" and not p.processing.get("nuqta_primary") for p in pages):
         from .table_structure import TableStructureModel, recover_page
 
         key = ("table_structure_v2", runtime)
         if key not in models:
-            models[key] = TableStructureModel(Path(runtime.table_structure_dir))
+            if runtime.arabic_book_enabled:
+                from .nuqta_primary import _structure
+
+                models[key] = _structure(runtime)
+            else:
+                models[key] = TableStructureModel(Path(runtime.table_structure_dir))
         pages = [recover_page(models[key], pdf[p.page_idx], p, structure_regions.get(p.page_idx + 1, []),
-                              image_analysis, cited=references) if p.status != "blank" else p for p in pages]
+                              image_analysis, cited=references) if p.status != "blank" and not p.processing.get("nuqta_primary") else p for p in pages]
     if any(table.column_edges for page in pages for table in page.tables):
         from .scanned_tables import reconcile_scanned_editions
 
         pages = reconcile_scanned_editions(pages)
+    if runtime.nuqta_table_cells_enabled and ocr_mode != "txt":
+        from .nuqta_table_review import needs_table_review, review_table_page
+
+        selected = [i for i, page in enumerate(pages) if needs_table_review(page)]
+        if selected and on_vision_progress:
+            on_vision_progress(0, len(selected))
+        for done, i in enumerate(selected, 1):
+            pages[i] = review_table_page(pdf[pages[i].page_idx], pages[i], runtime)
+            if on_vision_progress:
+                on_vision_progress(done, len(selected))
     pages = [validate_page(pdf[p.page_idx], p, image_analysis, cited=references) for p in pages]
     if ocr_mode != "ocr" and not needs_vision:
         pages = [recover_series(pdf[p.page_idx], p, references, prepared.get(p.page_idx + 1)) for p in pages]

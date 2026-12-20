@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import numpy as np
@@ -55,6 +56,48 @@ def test_raster_rules_recover_numeric_columns_and_baselines(open_stub: bool) -> 
         assert numeric == {1, 2, 3}
         assert clean[:, x[1]].min() >= 185
         assert len(_raster_regions(page, [])) == 1
+
+
+def test_nuqta_primary_uses_raster_grid_coordinates_and_rejects_shifted_matrices(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh.nuqta_primary import read_scan_page
+
+    document, expected = _scan()
+    runtime = PdfRuntime(arabic_book_api_base="http://nuqta-ocr:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b")
+    calls = []
+
+    def model(*args: object, **kwargs: object) -> str:
+        calls.append(1)
+        return json.dumps({"T1": expected})
+
+    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
+    monkeypatch.setattr(scanned_tables, "ArabicOCR", lambda *a, **k: pytest.fail("local cell OCR invoked"))
+    with document:
+        units, plan, complete = read_scan_page(document[0], runtime)
+        table = next(u["locatorJson"] for u in units if "cells" in u["locatorJson"])
+        assert calls == [1] and plan["tables_extracted"] == 1 and complete
+        assert table["cells"] == expected
+        assert len(table["valueBoxes"]) == 9
+        assert table["valueBoxes"]["1:1"][0] < table["valueBoxes"]["1:2"][0]
+
+        monkeypatch.setattr(nuqta_cells, "_read_book_server", lambda *a, **k: json.dumps({"T1": [row[:-1] for row in expected]}))
+        units, plan, complete = read_scan_page(document[0], runtime)
+        assert not units and not complete and plan["status"] == "needs_review"
+
+
+def test_nuqta_primary_inherits_continuation_headers_without_losing_first_row() -> None:
+    from s3dyeh.nuqta_primary import _geometry, _table_unit
+
+    document, expected = _scan()
+    with document:
+        page = document[0]
+        grid = _geometry(page, pymupdf.Rect(8, 8, 252, 92), None)
+        first, _ = _table_unit(page, grid, expected, 1)
+        continued = [["D", "1", "2", "3"], *expected[1:]]
+        second, _ = _table_unit(page, grid, continued, 2, first)
+    assert second["locatorJson"]["headerRowCount"] == 0
+    assert second["locatorJson"]["columnHeaderPaths"] == first["locatorJson"]["columnHeaderPaths"]
+    assert second["locatorJson"]["columnHeaderSource"] == first["locator"]
+    assert second["locatorJson"]["valueBoxes"]["0:1"]
 
 
 def test_scanned_table_reads_each_cell_independently_and_records_positions() -> None:

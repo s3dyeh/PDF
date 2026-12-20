@@ -377,7 +377,7 @@ def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
         "The versioned configuration must select the LayoutV4 and table model directories",
     )
     model_dir = RUNTIME / "models" / MODEL_DIRECTORY
-    for name in MODELS:
+    for name in (MODELS[:2] if base_config == NUQTA_CONFIG else MODELS):
         require((model_dir / name).is_file() and (model_dir / name).stat().st_size > 0, "Missing ONNX file " + name)
     require("PP-DocLayoutV4" in (model_dir / "layout.yml").read_text(encoding="utf-8"), "Expected PP-DocLayoutV4")
     for name in ("table_visual.onnx", "model_config.json"):

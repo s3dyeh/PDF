@@ -18,7 +18,7 @@ from PIL import Image as Raster
 
 from .defaults import BYTE_MAX
 from .printed_text import Ink, physical_lines, read_cell
-from .runtime import TABLE_STRUCTURE_FILES, inference_sessions, load_pdf_runtime
+from .runtime import TABLE_STRUCTURE_FILES, PdfRuntime, inference_sessions
 from .statistical_checks import literal_number, year
 from .table_color import inspect_colors, page_fills
 from .table_geometry import (
@@ -374,7 +374,6 @@ class NativePage:
         self.glyphs: tuple[pymupdf.Matrix, list[list[Ink]], int] | None = None
         self.fills = None
         self.color_cache = {}
-        self.nuqta = None
         drawings = page.get_drawings()
         for drawing in drawings:
             stroke, fill = drawing.get("color"), drawing.get("fill")
@@ -614,34 +613,6 @@ class NativePage:
                         boxes[r, c] = box
                 else:
                     evidence.update(lexical_numeric_tokens(words))
-        checks = []
-        damaged = [(r, c) for r, c in groups if "\ufffd" in cells[r][c] or not cells[r][c].strip()]
-        runtime = load_pdf_runtime() if damaged else None
-        if runtime and runtime.nuqta_table_cells_enabled:
-            from .nuqta_cells import NuqtaCellReader
-
-            if self.nuqta is None:
-                self.nuqta = NuqtaCellReader(runtime)
-            numeric_columns = {c for c in range(nc) if sum(literal_number(row[c]) is not None for row in cells[headers:]) >= 2
-                               and sum(literal_number(row[c]) is not None for row in cells[headers:]) * 2 >= nr - headers}
-            span_sizes = {(r, c): (h, w) for r, c, h, w in spans}
-            for r, c in damaged:
-                h, w = span_sizes.get((r, c), (1, 1))
-                rect = pymupdf.Rect(x[c], y[r], x[c + w], y[r + h]) & self.page.rect
-                if rect.is_empty:
-                    continue
-                scale = min(4.0, 1200 / max(rect.width, rect.height))
-                pix = self.page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect,
-                                           colorspace=pymupdf.csGRAY, alpha=False)
-                gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
-                numeric = r >= headers and c in numeric_columns and h == 1 and w == 1
-                reading = self.nuqta.read(gray, numeric=numeric)
-                if reading is None:
-                    continue
-                value, status = reading
-                checks.append(dict(row=r, column=c, original=cells[r][c], value=value, status=status,
-                                   bbox=list(boxes[r, c])))
-                cells[r][c] = value
         # A merged cell must not swallow independently printed numeric values.
         for r, c, h, w in spans:
             if r >= headers and sum(numeric_tokens([cells[r][c]]).values()) > 1:
@@ -672,7 +643,6 @@ class NativePage:
             verified_spans,
             evidence,
             frozenset(verified_positions),
-            tuple(checks),
         )
 
 
@@ -1523,15 +1493,6 @@ def recover_page(
             elapsed_seconds=round(perf_counter() - started, 6),
         ),
     }
-    if native.nuqta and (native.nuqta.calls or native.nuqta.repairs):
-        previous = processing.get("nuqta_table_ocr", {})
-        calls = previous.get("calls", 0) + native.nuqta.calls
-        processing["nuqta_table_ocr"] = {
-            "calls": calls,
-            "confirmed_cells": previous.get("confirmed_cells", 0) + native.nuqta.repairs,
-            "available": native.nuqta.available,
-        }
-        processing["ocr_calls"] = {**processing.get("ocr_calls", {}), "nuqta_table_cells": calls}
     if not accepted:
         return replace(page, processing=processing)
     return replace(
@@ -1655,6 +1616,7 @@ def _grid_unit(table: Table, unit: dict) -> dict:
         "valueBoxes",
         "cellStyles",
         "numberNotes",
+        "ocrUnverifiedCells",
     ):
         meta.pop(key, None)
     meta.update(
@@ -1691,27 +1653,42 @@ def _grid_unit(table: Table, unit: dict) -> dict:
     }
 
 
-def reconcile_scan_units(units: list[dict]) -> list[dict]:
+def reconcile_scan_units(units: list[dict], *, pdf: pymupdf.Document | None = None,
+                         plans: dict[int, dict] | None = None, runtime: PdfRuntime | None = None) -> list[dict]:
     from .pdf import Page, Table
     from .scanned_tables import reconcile_scanned_editions
 
     by_page = defaultdict(list)
     original = {}
+    review = pdf is not None and runtime is not None and runtime.nuqta_table_cells_enabled
     for unit in units:
         meta = unit["locatorJson"]
-        if not meta.get("columnEdges") or ":scanned-table:" not in unit["locator"]:
+        if "cells" not in meta or not meta.get("bbox"):
+            continue
+        if not review and (not meta.get("columnEdges") or ":scanned-table:" not in unit["locator"]):
             continue
         table = Table(meta["page"], unit["locator"], tuple(meta["bbox"]), unit["textContent"], meta["cells"],
                       meta.get("headerRowCount", 1), meta.get("columnHeaderPaths", []), "scanned.csv",
                       value_boxes=meta.get("valueBoxes", {}), requires_review=meta.get("requiresReview", False),
-                      column_header_source=meta.get("columnHeaderSource"), column_edges=meta["columnEdges"],
+                      column_header_source=meta.get("columnHeaderSource"), column_edges=meta.get("columnEdges", []),
+                      cell_spans=meta.get("cellSpans", []), cell_styles=meta.get("cellStyles", {}),
+                      number_notes=meta.get("numberNotes", {}), original_text=unit.get("originalText"),
                       ocr_unverified_cells=meta.get("ocrUnverifiedCells", []), ocr_cross_checks=meta.get("ocrCrossChecks", []),
                       ocr_candidates=meta.get("ocrCandidates", {}), ocr_glyph_cells=meta.get("ocrGlyphCells", []))
         original[table.locator] = table
         by_page[table.page_number].append(table)
     if not by_page:
         return units
-    pages = [Page(number - 1, "", "needs_ocr", blocks) for number, blocks in by_page.items()]
-    changed = {table.locator: table for page in reconcile_scanned_editions(pages) for table in page.tables
+    pages = reconcile_scanned_editions([Page(number - 1, "", "needs_ocr", blocks,
+                                           processing=(plans or {}).get(number, {})) for number, blocks in by_page.items()])
+    if review and pdf is not None and runtime is not None:
+        from .nuqta_table_review import review_table_page
+
+        pages = [review_table_page(pdf[page.page_idx], page, runtime) for page in pages]
+        if plans is not None:
+            for page in pages:
+                if page.processing.get("nuqta_table_ocr"):
+                    plans[page.page_idx + 1].update(page.processing)
+    changed = {table.locator: table for page in pages for table in page.tables
                if table != original[table.locator]}
     return [_grid_unit(changed[unit["locator"]], unit) if unit["locator"] in changed else unit for unit in units]

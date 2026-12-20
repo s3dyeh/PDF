@@ -93,7 +93,7 @@ if TYPE_CHECKING:
 
 MAX_RENDERED_PAGE_BYTES = 1_200_000
 MAX_RENDERED_PAGE_EDGE = scan.MAX_EDGE
-MIN_SCAN_AREA_FRACTION = 0.60
+MIN_SCAN_AREA_FRACTION = scan.MIN_SCAN_AREA_FRACTION
 MAX_SCAN_OVERLAY_CHARACTERS = 120
 _ARABIC_PRESENTATION_FORMS = re.compile(r"[\ufb50-\ufdff\ufe80-\ufefc]+")
 _GARBLED_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffd]")
@@ -156,6 +156,7 @@ def _extract_native(
     if profile == "layout":
         parser_versions["pdf-reading-order"] = "two-column-v2"
     runtime = load_pdf_runtime()
+    allow_ocr = allow_ocr and not runtime.arabic_book_enabled
     tessdata = runtime.tessdata_dir
     ocr_revision = runtime.ocr_revision
     if tessdata and ocr_revision:

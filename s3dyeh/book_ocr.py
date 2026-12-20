@@ -374,10 +374,11 @@ def recognize_visual_book(page: pymupdf.Page, runtime: PdfRuntime, evidence: dic
     if not runtime.arabic_book_api_base and not local_ready:
         return None
     executable, model, projection = (str(path) for path in paths)
-    scale = math.sqrt(2_400_000 / page.rect.get_area())
+    scale = math.sqrt((2_400_000 if evidence.get("identifiers") else 1_500_000) / page.rect.get_area())
+    max_tokens = 4096 if evidence.get("identifiers") else min(4096, max(256, 128 + 96 * evidence.get("source_lines", 0)))
     started = perf_counter()
     image_bytes = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("png")
-    cached = book_cache_path(runtime, image_bytes)
+    cached = book_cache_path(runtime, image_bytes, max_tokens=max_tokens)
     text, gpu_layers, cache_hit = "", 0, False
     if cached is not None and cached.is_file():
         try:
@@ -387,9 +388,9 @@ def recognize_visual_book(page: pymupdf.Page, runtime: PdfRuntime, evidence: dic
         except (OSError, ValueError):
             pass
     if not cache_hit and runtime.arabic_book_api_base:
-        text = _read_book_server(image_bytes, runtime)
+        text = _read_book_server(image_bytes, runtime, max_tokens=max_tokens)
     if not text and local_ready:
-        text, gpu_layers = _run_book_cli(executable, model, projection, image_bytes, runtime)
+        text, gpu_layers = _run_book_cli(executable, model, projection, image_bytes, runtime, max_tokens=max_tokens)
     text = re.sub(r"^\s*<think>\s*</think>\s*", "", text).strip()
     if len(text) < 80 or not any("ARABIC" in unicodedata.name(c, "") for c in text if c.isalpha()):
         return None

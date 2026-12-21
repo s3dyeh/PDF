@@ -49,6 +49,8 @@ def test_book_model_identifier_repair_uses_matching_source_neighbors() -> None:
 
 
 def test_book_server_uses_exact_configured_large_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh import nuqta_page_reader
+
     calls = []
 
     def response(url: str, timeout: int, payload: dict | None = None) -> dict:
@@ -57,17 +59,20 @@ def test_book_server_uses_exact_configured_large_model(monkeypatch: pytest.Monke
             return {"status": "ok"}
         if url.endswith("/models"):
             return {"data": [{"id": "nuqta-arabic-ocr-4b"}]}
-        return {"choices": [{"finish_reason": "stop", "message": {"content": "النص العربي المشكول"}}]}
+        pytest.fail(f"Unexpected health request {url}")
+
+    def read(image: bytes, runtime: PdfRuntime, max_tokens: int, *, prompt: str) -> nuqta_page_reader.Reading:
+        assert image == b"image" and max_tokens == 4096 and prompt == book_ocr._BOOK_PROMPT
+        assert runtime.arabic_book_model_id == "nuqta-arabic-ocr-4b" and runtime.arabic_book_timeout == 900
+        return nuqta_page_reader.Reading("النص العربي المشكول", True, "stop")
 
     monkeypatch.setattr(book_ocr, "_json_request", response)
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", read)
     runtime = PdfRuntime(arabic_book_api_base="http://nuqta-ocr:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b",
                          arabic_book_revision="pinned", arabic_book_timeout=900)
     assert runtime.arabic_book_enabled and book_ocr.check_book_server(runtime)
     assert book_ocr._read_book_server(b"image", runtime) == "النص العربي المشكول"
-    url, timeout, payload = calls[-1]
-    assert url.endswith("/chat/completions") and timeout == 900
-    assert payload["model"] == "nuqta-arabic-ocr-4b" and payload["temperature"] == 0
-    assert payload["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert calls[-1][0].endswith("/models")
 
 
 def test_book_ocr_complete_pages_are_retrievable_with_ocr_confidence() -> None:

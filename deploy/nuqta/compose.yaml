@@ -46,6 +46,10 @@ services:
       - "4096"
       - --temp
       - "0"
+      - --reasoning
+      - "off"
+      - --reasoning-format
+      - none
       - --n-gpu-layers
       - "0"
       - --no-mmproj-offload

@@ -16,6 +16,7 @@ from typing import Any
 import pymupdf
 
 from .extract import _unit, extract_pdf
+from .nuqta_page_reader import NuqtaRun
 from .runtime import LAYOUT_FILES, OCR_FILES, PdfRuntime, config_path, load_pdf_runtime, use_pdf_runtime
 from .scan import discard_hidden_scan_ocr
 from .sideways import insert_sideways
@@ -132,6 +133,7 @@ def extract_with_recovery(
     path: Path, max_pages: int | None = None, start_page: int = 1, *,
     retry_failed: bool = False, native_series: Callable[[int], bool] | None = None, force_nuqta: bool = False,
     on_ocr_progress: Callable[[int, int], None] | None = None,
+    nuqta_run: NuqtaRun | None = None,
 ) -> dict[str, Any]:
     """Recover text only. The caller handles symbols once, after layout and OCR."""
     deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
@@ -140,7 +142,8 @@ def extract_with_recovery(
         native = extract_pdf(path, max_pages=max_pages, start_page=start_page, allow_ocr=False)
         if not native.get("ok"):
             return native
-        return _recover_nuqta_pages(path, native, runtime, force=force_nuqta, on_ocr_progress=on_ocr_progress)
+        return _recover_nuqta_pages(path, native, runtime, force=force_nuqta, on_ocr_progress=on_ocr_progress,
+                                    run=nuqta_run or NuqtaRun())
     local_ready = bool(config_path() and runtime.local_model_dir and runtime.local_model_revision
                        and all((Path(runtime.local_model_dir) / name).is_file() for name in OCR_FILES))
     native = extract_pdf(path, max_pages=max_pages, start_page=start_page,
@@ -205,7 +208,7 @@ def extract_with_recovery(
 
 
 def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime, *, force: bool,
-                         on_ocr_progress: Callable[[int, int], None] | None = None) -> dict[str, Any]:
+                         on_ocr_progress: Callable[[int, int], None] | None = None, run: NuqtaRun) -> dict[str, Any]:
     from .nuqta_primary import read_scan_page
 
     plans = {plan["page"]: plan for plan in native.get("pageProcessing", [])}
@@ -223,10 +226,12 @@ def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime
                 on_ocr_progress(number, 0)
             try:
                 units, primary, complete = read_scan_page(pdf[number - 1], runtime,
-                                                         (lambda count: on_ocr_progress(number, count)) if on_ocr_progress else None)
-            except (OSError, RuntimeError, ValueError):
+                                                         (lambda count: on_ocr_progress(number, count)) if on_ocr_progress else None,
+                                                         run=run)
+            except (OSError, RuntimeError, ValueError) as exc:
                 units, complete = [], False
-                primary = {"status": "needs_review", "calls": 0, "layout_regions": [], "error": "nuqta_page_failed"}
+                primary = {"status": "needs_review", "calls": 0, "layout_regions": [], "error": "nuqta_page_failed",
+                           "reading_status": "processing_error", "error_type": type(exc).__name__}
             finally:
                 if on_ocr_progress:
                     on_ocr_progress(0, 0)

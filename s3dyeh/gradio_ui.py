@@ -96,6 +96,10 @@ def _preview(doc: ParseResult, number: str) -> tuple[str, str]:
     parts = [f'<div class="paper" dir="rtl"><div class="meta">{label}</div>']
     if page.status == "needs_ocr":
         parts.append(f'<p class="notice">{ui("ui.this_page_needs_ocr")}.</p>')
+        primary = page.processing.get("nuqta_primary", {})
+        if primary.get("status") == "needs_review" and not page.text.strip():
+            reason = escape(str(primary.get("reading_status", "incomplete")))
+            parts.append(f'<p class="notice">{ui("ui.nuqta_reading_failed")} ({reason}).</p>')
     elif page.status == "blank":
         parts.append(f"<p>{ui('ui.this_page_is_blank')}.</p>")
     if page.processing.get("visual_page_review", {}).get("required"):
@@ -444,7 +448,11 @@ def create_ui(
             if stop.is_set():
                 raise CancelledError()
             result = ready(doc, source.name)
-            if reused:
+            unread = [p for p in doc.pages if not p.text.strip() and p.processing.get("nuqta_primary", {}).get("status") == "needs_review"]
+            if unread:
+                detail = ui("ui.nuqta_incomplete_pages", count=len(unread), total=len(doc.pages))
+                result[status] = f'<div class="status error" role="alert">{escape(detail)}</div>'
+            elif reused:
                 result[status] = f'<div class="status">{escape(ui("ui.reused_verified_copy"))}</div>'
             elif standalone or managed or isinstance(vllm, VLLM):
                 stats = doc.usage.get("vllm", {})

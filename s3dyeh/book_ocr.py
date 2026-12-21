@@ -72,22 +72,10 @@ def check_book_server(runtime: PdfRuntime) -> bool:
 def _read_book_server(image: bytes, runtime: PdfRuntime, *, prompt: str = _BOOK_PROMPT, max_tokens: int = 4096) -> str:
     if not runtime.arabic_book_api_base or not runtime.arabic_book_model_id:
         return ""
-    payload = {"model": runtime.arabic_book_model_id, "temperature": 0, "top_k": 1,
-               "repeat_penalty": 1, "max_tokens": max_tokens, "stream": False,
-               "chat_template_kwargs": {"enable_thinking": False},
-               "messages": [{"role": "user", "content": [
-                   {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image).decode("ascii")}},
-                   {"type": "text", "text": prompt},
-               ]}]}
-    try:
-        result = _json_request(runtime.arabic_book_api_base.rstrip("/") + "/chat/completions",
-                               runtime.arabic_book_timeout, payload)
-        choice = result["choices"][0]
-        if choice["finish_reason"] != "stop" or not isinstance(choice["message"]["content"], str):
-            return ""
-        return choice["message"]["content"].strip()
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return ""
+    from .nuqta_page_reader import _server_read
+
+    reading = _server_read(image, runtime, max_tokens, prompt=prompt)
+    return reading.text if reading.complete else ""
 
 
 def _spans(mask: np.ndarray) -> np.ndarray:

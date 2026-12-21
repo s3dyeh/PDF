@@ -45,6 +45,57 @@ for attempt in $(seq 1 60); do
     sleep 5
 done
 
+# A loaded model can still fail to decode images. Check the real multimodal path before selecting it.
+docker exec -i s3dyeh-pdf-app python - <<'PY'
+import base64, json, time, urllib.error, urllib.request
+
+import pymupdf
+
+with pymupdf.open() as pdf:
+    page = pdf.new_page(width=240, height=120)
+    page.insert_text((20, 65), 'Oman 1978', fontsize=24)
+    image = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False).tobytes('png')
+payload = {
+    'model': 'nuqta-arabic-ocr-4b', 'stream': True, 'temperature': 0, 'max_tokens': 64,
+    'reasoning_effort': 'none', 'reasoning_format': 'none', 'chat_template_kwargs': {'enable_thinking': False},
+    'messages': [{'role': 'user', 'content': [
+        {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(image).decode('ascii')}},
+        {'type': 'text', 'text': 'Transcribe the text in this image exactly as written.'},
+    ]}],
+}
+try:
+    with urllib.request.urlopen('http://nuqta-ocr:8080/slots?fail_on_no_slot=1', timeout=10) as response:
+        assert any(not slot['is_processing'] for slot in json.load(response)), 'Nuqta inference slot is occupied'
+except urllib.error.HTTPError as error:
+    if error.code == 503:
+        raise SystemExit('Nuqta inference slot is occupied. Wait for the active request or restart an abandoned task.')
+    raise
+request = urllib.request.Request('http://nuqta-ocr:8080/v1/chat/completions',
+                                 data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+parts = []
+finished = False
+deadline = time.monotonic() + 300
+with urllib.request.urlopen(request, timeout=300) as response:
+    for line in response:
+        if time.monotonic() > deadline:
+            raise TimeoutError('Nuqta multimodal smoke test exceeded 300 seconds')
+        if not line.startswith(b'data:'):
+            continue
+        data = line[5:].strip()
+        if data == b'[DONE]':
+            break
+        choices = json.loads(data).get('choices') or []
+        if not choices:
+            continue
+        choice = choices[0]
+        parts.append(choice.get('delta', {}).get('content') or '')
+        if choice.get('finish_reason'):
+            finished = choice['finish_reason'] == 'stop'
+            break
+assert finished and '1978' in ''.join(parts), 'Nuqta loaded but failed to transcribe the test image'
+print('NUQTA MULTIMODAL OCR PASS')
+PY
+
 python3 - "$root" "$revision" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
@@ -54,7 +105,7 @@ data['ocr'] = {'resolveBlankPages': True, 'arabicBook': {
     'apiBase': 'http://nuqta-ocr:8080/v1',
     'modelId': 'nuqta-arabic-ocr-4b',
     'revision': revision + ':Q4_K_M:mmproj-f16',
-    'timeout': 300,
+    'timeout': 600,
     'cacheDirectory': '/tmp/s3dyeh-nuqta-cache',
     'tableCells': True,
 }}

@@ -8,10 +8,11 @@ import json
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from socket import socket
 from tempfile import NamedTemporaryFile
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 from .book_ocr import _run_book_cli, book_cache_path
@@ -21,6 +22,7 @@ from .runtime import PdfRuntime
 MARKDOWN_PROMPT = ("Convert this document to Markdown: headings, paragraphs, lists and tables "
                    "in reading order. Include only the diacritics visible in the image.")
 _MAX_RESPONSE = 2 * 1024 * 1024
+_SLOT_WAIT_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,51 @@ class Reading:
     reason: str
     calls: int = 1
     cache_hit: bool = False
+
+
+@dataclass
+class NuqtaRun:
+    """Remember a persistent service failure across the batches of one document."""
+
+    blocked_reason: str | None = None
+
+
+def _slot_status(runtime: PdfRuntime) -> str | None:
+    """Check the llama-server slot before uploading any image."""
+    if not runtime.arabic_book_api_base:
+        return "server_unavailable"
+    url = urlsplit(runtime.arabic_book_api_base)
+    base = url.path.rstrip("/").removesuffix("/v1")
+    connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    connection = connection_type(url.hostname, url.port, timeout=5)
+    try:
+        connection.request("GET", base + "/slots?fail_on_no_slot=1")
+        with connection.getresponse() as response:
+            if response.status == 503:
+                return "server_busy"
+            if response.status in {404, 405, 501}:
+                return None  # Other OpenAI-compatible servers need not expose slots.
+            if response.status != 200:
+                return "server_unavailable"
+            slots = json.loads(response.read(_MAX_RESPONSE))
+            if isinstance(slots, list) and slots and all(isinstance(slot, dict) and slot.get("is_processing") for slot in slots):
+                return "server_busy"
+    except (OSError, http.client.HTTPException):
+        return "server_unavailable"
+    except ValueError:
+        return None
+    finally:
+        connection.close()
+    return None
+
+
+def _wait_for_slot(runtime: PdfRuntime, on_text: Callable[[int], None] | None) -> str | None:
+    deadline = monotonic() + min(_SLOT_WAIT_SECONDS, runtime.arabic_book_timeout)
+    while (status := _slot_status(runtime)) == "server_busy" and monotonic() < deadline:
+        if on_text:
+            on_text(0)
+        sleep(min(2, max(0, deadline - monotonic())))
+    return status
 
 
 def _repeated_tail(text: str) -> str | None:
@@ -46,110 +93,175 @@ def _repeated_tail(text: str) -> str | None:
     return None
 
 
+def _closed_tables(text: str) -> bool:
+    return len(re.findall(r"<table\b", text, re.I)) == len(re.findall(r"</table\s*>", text, re.I))
+
+
 def _server_read(image: bytes, runtime: PdfRuntime, max_tokens: int,
-                 on_text: Callable[[int], None] | None = None) -> Reading:
+                 on_text: Callable[[int], None] | None = None, *, prompt: str = MARKDOWN_PROMPT) -> Reading:
+    if blocked := _wait_for_slot(runtime, on_text):
+        return Reading("", False, blocked, 0)
+    if not runtime.arabic_book_api_base:
+        return Reading("", False, "server_unavailable", 0)
     url = urlsplit(runtime.arabic_book_api_base.rstrip("/") + "/chat/completions")
     payload = {"model": runtime.arabic_book_model_id, "temperature": 0, "top_k": 1, "repeat_penalty": 1,
                "frequency_penalty": 0, "presence_penalty": 0, "max_tokens": max_tokens, "stream": True,
+               "reasoning_effort": "none", "reasoning_format": "none",
                "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": [
                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image).decode("ascii")}},
-                   {"type": "text", "text": MARKDOWN_PROMPT},
+                   {"type": "text", "text": prompt},
                ]}]}
     connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     deadline = monotonic() + runtime.arabic_book_timeout
     connection = connection_type(url.hostname, url.port, timeout=runtime.arabic_book_timeout)
     text = ""
     reason = "incomplete"
-    last_check = 0
-    thinking = 0
     try:
         connection.request("POST", url.path, body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
         sock = connection.sock
         response = connection.getresponse()
         with response:
             if response.status != 200:
-                return Reading("", False, f"http_{response.status}")
-            while True:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    reason = "timeout"
-                    break
-                if sock is not None:
-                    sock.settimeout(remaining)
-                line = response.readline(_MAX_RESPONSE + 1)
-                if not line:
-                    break
-                if len(line) > _MAX_RESPONSE:
-                    reason = "response_limit"
-                    break
-                if not line.startswith(b"data:"):
-                    continue
-                data = line[5:].strip()
-                if data == b"[DONE]":
-                    break
+                return Reading("", False, "server_busy" if response.status == 503 else f"http_{response.status}")
+            if "application/json" in (response.getheader("Content-Type") or ""):
                 try:
-                    choice = json.loads(data)["choices"][0]
-                except (ValueError, KeyError, TypeError, IndexError):
-                    continue
-                chunk = choice.get("delta", {}).get("content")
-                reasoning = choice.get("delta", {}).get("reasoning_content")
-                if isinstance(reasoning, str):
-                    thinking += len(reasoning)
-                    if thinking > 256 and not text:
-                        reason = "unexpected_thinking"
-                        break
-                if isinstance(chunk, str):
-                    text += chunk
-                if text.lstrip().startswith("<think>") and "</think>" not in text and len(text) > 256:
-                    text, reason = "", "unexpected_thinking"
-                    break
-                if len(text) > _MAX_RESPONSE:
-                    reason = "response_limit"
-                    break
-                if len(text) - last_check >= 128:
-                    last_check = len(text)
-                    if on_text:
-                        on_text(last_check)
-                    trimmed = _repeated_tail(text)
-                    if trimmed is not None:
-                        text, reason = trimmed, "repeated_output"
-                        break
-                if finish := choice.get("finish_reason"):
-                    reason = str(finish)
-                    break
-    except (TimeoutError, OSError, http.client.HTTPException):
-        reason = "timeout" if monotonic() >= deadline - 1 else "transport_error"
+                    choice = json.loads(response.read(_MAX_RESPONSE))["choices"][0]
+                    text = choice["message"].get("content") or ""
+                    reason = choice.get("finish_reason") or "incomplete"
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+                    reason = "invalid_response"
+            else:
+                text, reason = _read_events(response, sock, runtime.arabic_book_timeout, deadline, on_text)
+    except TimeoutError:
+        reason = "timeout"
+    except (OSError, http.client.HTTPException):
+        reason = "transport_error"
     finally:
         connection.close()
+    if not isinstance(text, str):
+        return Reading("", False, "invalid_response")
     text = re.sub(r"^\s*<think>.*?</think>\s*", "", text, flags=re.S).strip()
+    if text.startswith("<think>"):
+        text, reason = "", "unexpected_thinking"
     if on_text:
         on_text(len(text))
-    return Reading(text, reason == "stop" and bool(text), reason)
+    return Reading(text, reason == "stop" and bool(text), reason if text or reason != "stop" else "empty_response")
 
 
-def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Callable[[int], None] | None = None) -> Reading:
-    """Cache completed readings and never repeat an inference after an incomplete answer."""
+def _read_events(response: http.client.HTTPResponse, sock: socket | None, timeout: int, deadline: float,
+                 on_text: Callable[[int], None] | None) -> tuple[str, str]:
+    """Allow active decoding to finish and time out only when output stops progressing."""
+    text = ""
+    reason = "incomplete"
+    last_check = 0
+    thinking = 0
     try:
-        cached = book_cache_path(runtime, image, prompt=MARKDOWN_PROMPT, max_tokens=max_tokens)
+        while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                reason = "timeout"
+                break
+            if sock is not None:
+                try:
+                    sock.settimeout(remaining)
+                except OSError:
+                    # HTTPResponse may retain its reader after HTTPConnection closes its socket.
+                    pass
+            line = response.readline(_MAX_RESPONSE + 1)
+            if not line:
+                break
+            if len(line) > _MAX_RESPONSE:
+                reason = "response_limit"
+                break
+            if not line.startswith(b"data:"):
+                if line.startswith(b":") and on_text:
+                    on_text(len(text))
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            try:
+                event = json.loads(data)
+                if isinstance(event, dict) and event.get("error"):
+                    reason = "server_error"
+                    break
+                choice = event["choices"][0]
+            except (ValueError, KeyError, TypeError, IndexError):
+                continue
+            if not isinstance(choice, dict) or not isinstance(delta := choice.get("delta", {}), dict):
+                continue
+            chunk = delta.get("content")
+            reasoning = delta.get("reasoning_content")
+            if isinstance(reasoning, str):
+                thinking += len(reasoning)
+                if thinking > 256 and not text:
+                    reason = "unexpected_thinking"
+                    break
+            if isinstance(chunk, str) and chunk:
+                text += chunk
+                deadline = monotonic() + timeout
+            if text.lstrip().startswith("<think>") and "</think>" not in text and len(text) > 256:
+                text, reason = "", "unexpected_thinking"
+                break
+            if len(text) > _MAX_RESPONSE:
+                reason = "response_limit"
+                break
+            if len(text) - last_check >= 128:
+                last_check = len(text)
+                if on_text:
+                    on_text(last_check)
+                trimmed = _repeated_tail(text)
+                if trimmed is not None:
+                    text, reason = trimmed, "repeated_output"
+                    break
+            if finish := choice.get("finish_reason"):
+                reason = str(finish)
+                break
+    except TimeoutError:
+        reason = "timeout"
+    except (OSError, http.client.HTTPException):
+        reason = "transport_error"
+    return text, reason
+
+
+def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Callable[[int], None] | None = None,
+              run: NuqtaRun | None = None, *, prompt: str = MARKDOWN_PROMPT,
+              validator: Callable[[str], bool] | None = None) -> Reading:
+    """Cache complete responses and respect the document's service availability."""
+    try:
+        cached = book_cache_path(runtime, image, prompt=prompt, max_tokens=max_tokens)
     except OSError:
         cached = None
     if cached is not None:
         try:
             value = json.loads(cached.read_text(encoding="utf-8"))
-            if isinstance(value.get("text"), str) and value["text"]:
-                return Reading(value["text"], True, "stop", 0, True)
+            text = value.get("text")
+            if (isinstance(text, str) and text and (prompt != MARKDOWN_PROMPT or _closed_tables(text))
+                    and (validator is None or validator(text))):
+                return Reading(text, True, "stop", 0, True)
         except (OSError, ValueError, AttributeError):
             pass
+    if run and run.blocked_reason:
+        return Reading("", False, run.blocked_reason, 0)
     if runtime.arabic_book_api_base:
-        result = _server_read(image, runtime, max_tokens, on_text)
+        result = (_server_read(image, runtime, max_tokens, on_text) if prompt == MARKDOWN_PROMPT
+                  else _server_read(image, runtime, max_tokens, on_text, prompt=prompt))
     else:
         paths = (runtime.arabic_book_executable, runtime.arabic_book_model, runtime.arabic_book_projection)
         if not all(path and Path(path).is_file() for path in paths):
-            return Reading("", False, "model_unavailable", 0)
-        executable, model, projection = (str(path) for path in paths)
-        text, _ = _run_book_cli(executable, model, projection, image, runtime, prompt=MARKDOWN_PROMPT,
-                                max_tokens=max_tokens, minimum_chars=1)
-        result = Reading(text.strip(), bool(text.strip()), "stop" if text.strip() else "incomplete")
+            result = Reading("", False, "model_unavailable", 0)
+        else:
+            executable, model, projection = (str(path) for path in paths)
+            text, _ = _run_book_cli(executable, model, projection, image, runtime, prompt=prompt,
+                                    max_tokens=max_tokens, minimum_chars=1)
+            result = Reading(text.strip(), bool(text.strip()), "stop" if text.strip() else "incomplete")
+    if prompt == MARKDOWN_PROMPT and result.complete and not _closed_tables(result.text):
+        result = replace(result, complete=False, reason="incomplete_table")
+    if result.complete and validator is not None and not validator(result.text):
+        result = replace(result, complete=False, reason="invalid_response")
+    if run and result.reason in {"server_busy", "server_unavailable", "model_unavailable", "http_401", "http_403", "http_404",
+                                 "http_502", "http_504"}:
+        run.blocked_reason = result.reason
     if cached is not None and result.complete:
         try:
             cached.parent.mkdir(parents=True, exist_ok=True)

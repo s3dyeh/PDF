@@ -125,6 +125,38 @@ def test_nuqta_reads_multiple_tables_with_one_source_image_and_keeps_local_posit
     assert result.processing["nuqta_table_ocr"]["confirmed_cells"] == 1
 
 
+def test_primary_nuqta_rereads_only_missing_numeric_ink_in_one_grouped_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh import nuqta_page_reader
+
+    cells = [["Item", "2024", "2025"], ["A", "", "20"], ["B", "30", "40"], ["C", "50", "60"]]
+    bbox = [100, 60, 120, 70]
+    table = Table(1, "table", (10, 10, 200, 100), "", cells, 1, [["Item"], ["2024"], ["2025"]], "a.csv",
+                  ocr_unverified_cells=[[1, 1], [2, 0]],
+                  ocr_candidates={"1:1": {"values": [], "bbox": bbox, "missing_numeric_ink": True}})
+    calls = []
+
+    def model(image: bytes, runtime: PdfRuntime, tokens: int, callback: object, *, prompt: str) -> nuqta_page_reader.Reading:
+        calls.append(prompt)
+        with pymupdf.open("png", image) as png:
+            width, height = png[0].rect.width, png[0].rect.height
+            assert 1.9 < width / height < 2.2 and width * height <= 2_400_000
+        values = ["11.2" if (r, c) == ("2", "2") else cells[int(r) - 1][int(c) - 1]
+                  for _, r, c in re.findall(r"(T1R(\d+)C(\d+))", prompt)]
+        return nuqta_page_reader.Reading(json.dumps(values), True, "stop")
+
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
+    with pymupdf.open() as pdf:
+        source = pdf.new_page(width=250, height=120)
+        page = Page(0, "", "needs_ocr", [table], processing={"nuqta_primary": {"status": "needs_review"}})
+        result = review_table_page(source, page, _runtime(), run=nuqta_page_reader.NuqtaRun())
+        assert review_table_page(source, result, _runtime()) is result
+    fixed = result.tables[0]
+    assert len(calls) == 1 and fixed.cells[1][1] == "11.2" and fixed.value_boxes["1:1"] == bbox
+    assert fixed.ocr_unverified_cells == [[1, 1], [2, 0]]
+    assert result.processing["nuqta_table_ocr"]["mode"] == "missing_numeric_cells"
+    assert result.processing["nuqta_table_ocr"]["requested_cells"] == 1
+
+
 def test_repaired_v6_grid_keeps_original_cell_span_and_header_paths() -> None:
     cells = [["\ufffd", "2025", "2026"], ["Item", "1", "2"], ["", "3", "4"]]
     current = Table(1, "table", (0, 0, 100, 100), "", cells, 1, [["\ufffd"], ["2025"], ["2026"]],

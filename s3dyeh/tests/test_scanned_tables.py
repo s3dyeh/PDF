@@ -89,6 +89,30 @@ def test_nuqta_primary_uses_raster_grid_coordinates_and_rejects_shifted_matrices
         assert units[0]["locatorJson"]["requiresReview"] and not units[0]["locatorJson"].get("valueBoxes")
 
 
+def test_nuqta_recovers_an_omitted_ruled_table_with_one_source_crop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh import nuqta_page_reader
+    from s3dyeh.nuqta_primary import read_scan_page
+
+    document, expected = _scan()
+    image_sizes = []
+
+    def model(image: bytes, *args: object, **kwargs: object) -> nuqta_page_reader.Reading:
+        with pymupdf.open("png", image) as png:
+            image_sizes.append(png[0].rect.get_area())
+        if len(image_sizes) == 1:
+            return nuqta_page_reader.Reading("# Printed results", True, "stop")
+        rows = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in expected)
+        return nuqta_page_reader.Reading(f'<table dir="ltr">{rows}</table>', True, "stop")
+
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
+    runtime = PdfRuntime(arabic_book_api_base="http://nuqta:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b")
+    with document:
+        units, plan, complete = read_scan_page(document[0], runtime)
+    table = next(u["locatorJson"] for u in units if "cells" in u["locatorJson"])
+    assert complete and plan["calls"] == 2 and plan["table_recovery"]["accepted"]
+    assert table["cells"] == expected and len(table["valueBoxes"]) == 9
+
+
 def test_nuqta_primary_inherits_continuation_headers_without_losing_first_row() -> None:
     from s3dyeh.nuqta_primary import _geometry, _table_unit
 
@@ -116,6 +140,25 @@ def test_nuqta_uses_printed_rules_without_v6_inference_when_the_html_grid_agrees
     with document:
         grid = _geometry(document[0], pymupdf.Rect(8, 8, 252, 92), UnneededModel(), ReadingTable(expected, [], 1))
     assert grid.shape == (4, 4) and grid.source == "raster"
+
+
+def test_nuqta_preserves_headerless_first_row_and_exports_numeric_positions() -> None:
+    from s3dyeh.nuqta_primary import Grid, _table_unit
+
+    cells = [["Alpha", "12"], ["Beta", "34"]]
+    ink = {(0, 0): [1, 1, 11, 8], (0, 1): [21, 1, 29, 8], (1, 0): [1, 11, 12, 18], (1, 1): [20, 11, 29, 18]}
+    grid = Grid([0, 20, 30], [0, 10, 20], 0, [], {1}, ink, "raster")
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=30, height=20)
+        unit, complete = _table_unit(page, grid, cells, 1)
+    assert complete and unit["locatorJson"]["headerRowCount"] == 0
+    assert unit["locatorJson"]["valueBoxes"] == {"0:1": ink[0, 1], "1:1": ink[1, 1]}
+    metadata = unit["locatorJson"]
+    table = Table(1, unit["locator"], (0, 0, 30, 20), unit["textContent"], cells, 0, [], "test.csv",
+                  value_boxes=metadata["valueBoxes"], column_edges=metadata["columnEdges"])
+    doc = ParseResult([Page(0, unit["textContent"], "ocr_extracted", [table], 30, 20)])
+    block = doc.structured_content()["pages"][0]["blocks"][0]
+    assert block["value_boxes"] == metadata["valueBoxes"] and block["value_box_coordinate_space"] == "pdf_points"
 
 
 def test_scanned_table_reads_each_cell_independently_and_records_positions() -> None:
@@ -231,6 +274,15 @@ def test_matching_bilingual_scan_corrects_only_punctuation_and_flags_digit_confl
     assert fixed.ocr_unverified_cells == [[1, 1]]
     assert {check["status"] for check in fixed.ocr_cross_checks} == {"paired_punctuation", "conflicting_digits"}
     assert target.cells[1] == ["30", "99", "112", "ألف"]
+
+    nuqta_pages = [replace(pages[0], status="ocr_extracted", processing={"nuqta_primary": {"status": "completed"}}), pages[1]]
+    checked = reconcile_scanned_editions(nuqta_pages)[0]
+    fixed = checked.tables[0]
+    assert fixed.cells[1] == ["30", "99", "112", "ألف"] and fixed.value_boxes == target.value_boxes
+    assert fixed.ocr_unverified_cells == [[1, 1], [1, 2]] and fixed.requires_review
+    assert checked.status == "needs_ocr" and checked.processing["nuqta_primary"]["status"] == "needs_review"
+    evidence = ParseResult([checked]).pre_ingest()
+    assert not any(f.get("row") == 1 and f.get("column") in {1, 2} and not f.get("requires_review") for f in evidence.table_facts)
 
 
 def test_scanned_subtraction_row_withholds_an_unconfirmed_positive_sign() -> None:

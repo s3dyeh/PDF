@@ -413,6 +413,8 @@
   "ui.visual_page_requires_review": "تحتاج البطاقات والرسومات في هذه الصفحة إلى مراجعة الصفحة كاملة",
   "ui.vllm_review_progress": "مراجعة بصرية · {current} من {count}",
   "ui.nuqta_progress": "Nuqta يقرأ الصفحة {page} · {characters} حرف",
+  "ui.nuqta_reading_failed": "تعذرت قراءة هذه الصفحة باستخدام Nuqta. تحتاج إلى مراجعة OCR",
+  "ui.nuqta_incomplete_pages": "تعذرت قراءة {count} من أصل {total} صفحة باستخدام Nuqta. النتيجة غير مكتملة",
   "ui.automatic_processing": "معالجة تلقائية",
   "ui.vllm_available": "VLLM مفعّل. يرسل الوضع التلقائي الصفحات المرشّحة للرسومات والمراجعة كاملةً إلى المزوّد المحدد.",
   "ui.vllm_provider": "مزوّد VLLM",

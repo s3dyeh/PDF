@@ -12,6 +12,7 @@ import pymupdf
 
 from .digits import normalize_digits, numeric_literal, printed_numeric_ink
 from .nuqta_cells import NuqtaCellReader, _number_key, _text_key
+from .nuqta_page_reader import NuqtaRun, read_page
 from .pdf import Page, Table
 from .runtime import PdfRuntime
 
@@ -23,7 +24,7 @@ def _key(value: str) -> str:
     return _number_key(value) or _text_key(value)
 
 
-def review_targets(table: Table) -> list[tuple[int, int]]:
+def review_targets(table: Table, *, missing_only: bool = False) -> list[tuple[int, int]]:
     if not table.bbox or not table.cells:
         return []
     uncertain = {tuple(cell) for cell in table.ocr_unverified_cells}
@@ -32,12 +33,14 @@ def review_targets(table: Table) -> list[tuple[int, int]]:
                for dr in range(h) for dc in range(w) if dr or dc}
     return sorted((r, c) for r, c in uncertain - covered
                   if 0 <= r < len(table.cells) and 0 <= c < len(table.cells[r])
+                  and (not missing_only or table.ocr_candidates.get(f"{r}:{c}", {}).get("missing_numeric_ink") and not table.cells[r][c])
                   and (table.cells[r][c].strip() or f"{r}:{c}" in table.ocr_candidates))
 
 
 def needs_table_review(page: Page) -> bool:
     book = page.processing.get("arabic_book_ocr") or {}
-    return not (page.processing.get("nuqta_primary") or book.get("model") or book.get("model_error")) and any(review_targets(t) for t in page.tables)
+    primary = bool(page.processing.get("nuqta_primary"))
+    return not (book.get("model") or book.get("model_error")) and any(review_targets(t, missing_only=primary) for t in page.tables)
 
 
 def _anchors(table: Table, targets: list[tuple[int, int]]) -> dict[tuple[int, int], set[tuple[int, int]]]:
@@ -73,16 +76,17 @@ def _cell_id(table_id: str, position: tuple[int, int]) -> str:
     return f"{table_id}R{r + 1}C{c + 1}"
 
 
-def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime) -> Page:
+def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime, *, run: NuqtaRun | None = None) -> Page:
     """Use local grid positions and verified neighbours to match a single Nuqta reading."""
     if not runtime.nuqta_table_cells_enabled or not needs_table_review(page):
         return page
     started = perf_counter()
     plans = []
     remaining = _MAX_TARGETS
-    eligible = sum(len(review_targets(table)) for table in page.tables)
+    primary = bool(page.processing.get("nuqta_primary"))
+    eligible = sum(len(review_targets(table, missing_only=primary)) for table in page.tables)
     for table in sorted(page.tables, key=lambda t: (t.bbox[1], t.bbox[0]) if t.bbox else (0, 0)):
-        targets = review_targets(table)
+        targets = review_targets(table, missing_only=primary)
         # Prefer cells that contain independent local OCR candidates.
         targets.sort(key=lambda p: not bool(table.ocr_candidates.get(f"{p[0]}:{p[1]}", {}).get("values")))
         targets = targets[:remaining]
@@ -99,8 +103,13 @@ def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime) -> 
     bounds = (bounds + (-2, -2, 2, 2)) & native.rect
     if bounds.is_empty:
         return page
-    scale = min(4.0, math.sqrt(1_500_000 / bounds.get_area()))
-    image = native.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("png")
+    pixel_limit = 2_400_000 if primary else 1_500_000
+    scale = min(4.0, math.sqrt(pixel_limit / bounds.get_area()))
+    pixmap = native.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=bounds, alpha=False)
+    if pixmap.width * pixmap.height > pixel_limit:
+        scale *= math.sqrt(pixel_limit / (pixmap.width * pixmap.height)) * .999
+        pixmap = native.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=bounds, alpha=False)
+    image = pixmap.tobytes("png")
     specs = []
     expected = []
     for table_id, table, anchors in plans:
@@ -117,8 +126,17 @@ def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime) -> 
               "Transcribe only the cells listed, preserving all printed digits, signs, decimals and text. "
               "Do not infer values. Return only one JSON array of transcription strings in exactly the order of the listed "
               "identifiers. Use an empty string for unreadable cells and never omit an entry.\n" + "\n".join(specs))
-    reader = NuqtaCellReader(replace(runtime, arabic_book_timeout=min(runtime.arabic_book_timeout, _REVIEW_TIMEOUT)))
-    raw = reader._read(image, prompt, min(2048, 64 + 20 * len(expected)))
+    max_tokens = min(2048, 64 + 20 * len(expected))
+    reading_status = None
+    if primary:
+        reading = read_page(image, runtime, max_tokens, run=run, prompt=prompt,
+                            validator=lambda text: bool(_response(text, expected)))
+        raw = reading.text if reading.complete else ""
+        calls, available, reading_status = reading.calls, not (run and run.blocked_reason), reading.reason
+    else:
+        reader = NuqtaCellReader(replace(runtime, arabic_book_timeout=min(runtime.arabic_book_timeout, _REVIEW_TIMEOUT)))
+        raw = reader._read(image, prompt, max_tokens)
+        calls, available = reader.calls, reader.available
     readings = _response(raw, expected)
     replacements = {}
     confirmed = proposed = 0
@@ -128,6 +146,7 @@ def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime) -> 
         cells = [row.copy() for row in table.cells]
         paths = [path.copy() for path in table.column_header_paths]
         values = dict(table.value_boxes)
+        notes = dict(table.number_notes)
         unresolved = {tuple(cell) for cell in table.ocr_unverified_cells}
         checks = list(table.ocr_cross_checks)
         for (r, c), required in anchors.items():
@@ -137,10 +156,15 @@ def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime) -> 
             old = cells[r][c]
             candidate = table.ocr_candidates.get(f"{r}:{c}", {})
             alternatives = [old, *candidate.get("values", [])]
-            numeric = any(_number_key(v) is not None for v in alternatives) or sum(
+            numeric = bool(candidate.get("missing_numeric_ink")) or any(_number_key(v) is not None for v in alternatives) or sum(
                 _number_key(row[c]) is not None for row in table.cells[table.header_row_count:] if c < len(row)
             ) >= 2
             if numeric:
+                if primary:
+                    from .nuqta_primary import _numeric_note
+
+                    if annotated := _numeric_note(value):
+                        value, notes[f"{r}:{c}"] = annotated
                 if _number_key(value) is None or not (candidate.get("bbox") or values.get(f"{r}:{c}")):
                     continue
                 value = numeric_literal(printed_numeric_ink(normalize_digits(value)))
@@ -162,13 +186,15 @@ def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime) -> 
             checks.append({"row": r, "column": c, "original": old, "value": value,
                            "status": "nuqta_page_candidate" if corroborated else "nuqta_page_unverified"})
         if len(checks) > len(table.ocr_cross_checks):
-            replacements[table.locator] = replace(table, cells=cells, column_header_paths=paths, value_boxes=values,
+            replacements[table.locator] = replace(table, cells=cells, column_header_paths=paths, value_boxes=values, number_notes=notes,
                                                   ocr_unverified_cells=[list(p) for p in sorted(unresolved)],
                                                   ocr_cross_checks=checks, requires_review=table.requires_review or bool(unresolved),
                                                   text="\n".join(" | ".join(row) for row in cells))
     blocks = [replacements.get(block.locator, block) for block in page.blocks]
-    processing = {**page.processing, "nuqta_table_ocr": {"calls": reader.calls, "confirmed_cells": confirmed,
+    processing = {**page.processing, "nuqta_table_ocr": {"calls": calls, "confirmed_cells": confirmed,
                   "proposed_cells": proposed, "requested_cells": _MAX_TARGETS - remaining, "eligible_cells": eligible,
-                  "available": reader.available, "elapsed_seconds": round(perf_counter() - started, 2), "mode": "source_page"},
-                  "ocr_calls": {**page.processing.get("ocr_calls", {}), "nuqta_table_page": reader.calls}}
+                  "available": bool(available), "elapsed_seconds": round(perf_counter() - started, 2),
+                  "input_pixels": pixmap.width * pixmap.height,
+                  "mode": "missing_numeric_cells" if primary else "source_page", **({"reading_status": reading_status} if reading_status else {})},
+                  "ocr_calls": {**page.processing.get("ocr_calls", {}), "nuqta_table_page": calls}}
     return replace(page, blocks=blocks, text="\n\n".join(block.text for block in blocks if block.text), processing=processing)

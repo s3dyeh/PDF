@@ -10,6 +10,7 @@ __pycache__/
 tools/*
 !tools/train_historical_digits.py
 !tools/train_book_digits.py
+!tools/verify_nuqta_book.py
 dist/
 build/
 *.egg-info/

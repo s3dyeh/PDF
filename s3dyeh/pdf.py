@@ -411,6 +411,10 @@ class Page:
             parts.append(f'> {ui("ui.visual_page_requires_review")}.')
         if self.processing.get("overlay_review") == "pending":
             parts.append(f'> {ui("ui.overlay_text_requires_review")}.')
+        nuqta = self.processing.get("nuqta_primary", {})
+        if nuqta.get("status") == "needs_review" and not self.text.strip():
+            reason = nuqta.get("reading_status", "incomplete")
+            parts.append(f'> {ui("ui.nuqta_reading_failed")} ({reason}).')
         for block in layout_items(self, include_margins=add_markers):
             if isinstance(block, ParallelText):
                 parts.append(block.markdown())
@@ -1102,6 +1106,11 @@ def _serialize_block(block: Block, page: Page, index: int, structured: bool, bas
                 item["column_header_source"] = block.column_header_source
             if block.column_edges:
                 item["column_edges"] = block.column_edges
+            if block.value_boxes:
+                item["value_boxes"] = block.value_boxes
+                item["value_box_coordinate_space"] = "pdf_points"
+            if block.number_notes:
+                item["number_notes"] = block.number_notes
             if block.ocr_unverified_cells:
                 item["ocr_unverified_cells"] = block.ocr_unverified_cells
             if block.ocr_cross_checks:

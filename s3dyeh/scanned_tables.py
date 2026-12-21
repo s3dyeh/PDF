@@ -468,7 +468,7 @@ def _edition_match(target: Table, source: Table) -> tuple[int, list[tuple[int, i
     return matches, pairs
 
 
-def _withhold_conflicting_signs(table: Table) -> Table:
+def _withhold_conflicting_signs(table: Table, *, preserve_values: bool = False) -> Table:
     columns = _measurement_columns(table)
     cells = [row.copy() for row in table.cells]
     boxes = dict(table.value_boxes)
@@ -485,8 +485,9 @@ def _withhold_conflicting_signs(table: Table) -> Table:
         for c, value in numbers.items():
             if value is not None and value > 0:
                 checks.append(dict(row=r, column=c, original=row[c], status="conflicting_sign"))
-                row[c] = ""
-                boxes.pop(f"{r}:{c}", None)
+                if not preserve_values or f"{r}:{c}" not in boxes:
+                    row[c] = ""
+                    boxes.pop(f"{r}:{c}", None)
                 unresolved.add((r, c))
     if len(checks) == len(table.ocr_cross_checks):
         return table
@@ -507,6 +508,7 @@ def reconcile_scanned_editions(pages: list[Page]) -> list[Page]:
     tables = [
         table for page in pages for table in page.tables if table.column_edges and ":scanned-table:" in table.locator
     ]
+    nuqta_tables = {table.locator for page in pages if page.processing.get("nuqta_primary") for table in page.tables}
     replacements = {}
     for target in tables:
         if not _arabic_labels(target, _measurement_columns(target)):
@@ -548,6 +550,15 @@ def reconcile_scanned_editions(pages: list[Page]) -> list[Page]:
                 current, alternate = cells[r][a], source.cells[s][b]
                 number = literal_number(alternate)
                 key = f"{r}:{a}"
+                if (target.locator in nuqta_tables and (r, a) in unresolved and key in values
+                        and target.ocr_candidates.get(key, {}).get("missing_numeric_ink")
+                        and f"{s}:{b}" in source.value_boxes and [s, b] not in source.ocr_unverified_cells
+                        and number is not None and literal_number(current) == number):
+                    unresolved.discard((r, a))
+                    checks.append(dict(row=r, column=a, original=current, paired_value=alternate,
+                                       source=source.locator, source_page=source.page_number, source_row=s,
+                                       source_column=b, status="paired_numeric_confirmation"))
+                    continue
                 if (
                     number is not None
                     and literal_number(current) != number
@@ -599,7 +610,10 @@ def reconcile_scanned_editions(pages: list[Page]) -> list[Page]:
                         status="paired_punctuation" if same_digits else "conflicting_digits",
                     )
                 )
-                if same_digits and f"{r}:{a}" in values:
+                if target.locator in nuqta_tables and f"{r}:{a}" in values:
+                    # Bilingual publications sometimes contain genuinely different printed values.
+                    unresolved.add((r, a))
+                elif same_digits and f"{r}:{a}" in values:
                     cells[r][a] = alternate
                 else:
                     cells[r][a] = ""
@@ -613,20 +627,27 @@ def reconcile_scanned_editions(pages: list[Page]) -> list[Page]:
                 value_boxes=values,
                 text="\n".join(" | ".join(row) for row in cells),
                 original_text=target.original_text or target.text,
-                requires_review=bool(unresolved),
+                requires_review=bool(unresolved) or any(check.get("status") == "span_geometry_disagreement" for check in checks),
                 ocr_unverified_cells=[list(cell) for cell in sorted(unresolved)],
                 ocr_cross_checks=checks,
             )
     for table in tables:
-        checked = _withhold_conflicting_signs(replacements.get(table.locator, table))
+        checked = _withhold_conflicting_signs(replacements.get(table.locator, table), preserve_values=table.locator in nuqta_tables)
         if checked != table:
             replacements[table.locator] = checked
     result = []
     for page in pages:
         blocks = [replacements.get(block.locator, block) for block in page.blocks]
-        result.append(
-            replace(page, blocks=blocks, text="\n\n".join(b.text for b in blocks if b.text))
-            if blocks != page.blocks
-            else page
-        )
+        if blocks == page.blocks:
+            result.append(page)
+            continue
+        primary = page.processing.get("nuqta_primary")
+        review = primary and any(isinstance(block, Table) and block.requires_review for block in blocks)
+        completed = primary and not review and primary.get("reading_status") == "stop" and not primary.get("unverified_locators") \
+            and primary.get("tables_detected") == primary.get("tables_extracted")
+        status = "needs_ocr" if review else "ocr_extracted" if completed else page.status
+        processing = ({**page.processing, "nuqta_primary": {**primary, "status": "needs_review" if review else "completed"}}
+                      if review or completed else page.processing)
+        result.append(replace(page, blocks=blocks, text="\n\n".join(b.text for b in blocks if b.text),
+                              status=status, processing=processing))
     return result

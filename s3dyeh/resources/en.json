@@ -413,6 +413,8 @@
   "ui.visual_page_requires_review": "The cards and charts on this page require full-page review",
   "ui.vllm_review_progress": "Visual review · {current} of {count}",
   "ui.nuqta_progress": "Nuqta reading page {page} · {characters} characters",
+  "ui.nuqta_reading_failed": "Nuqta could not read this page. OCR review is required",
+  "ui.nuqta_incomplete_pages": "Nuqta could not read {count} of {total} pages. The result is incomplete",
   "ui.automatic_processing": "Automatic processing",
   "ui.vllm_available": "VLLM enabled. Auto sends eligible full pages to the configured provider for infographic detection and review.",
   "ui.vllm_provider": "VLLM provider",

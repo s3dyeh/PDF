@@ -23,6 +23,7 @@ from .currencies import MENTION
 from .documents import FORMATS, read_document
 from .extract import _comparison_context, _display_box, _ordered, extract_pdf
 from .layout import TILE_COUNT, Layout, Region, aligned_cells, match_region
+from .nuqta_page_reader import NuqtaRun
 from .pdf import Block, Formula, Image, Page, ParseResult, Table, _compose_figures, _crop, _figure, page_images
 from .pipeline import extract_with_recovery
 from .positioned_visual import PositionedVisual
@@ -436,6 +437,7 @@ def _page_result(
                     cell_spans=metadata.get("cellSpans", []),
                     original_text=unit.get("originalText"),
                     value_boxes=metadata.get("valueBoxes", {}),
+                    number_notes=metadata.get("numberNotes", {}),
                     column_edges=metadata.get("columnEdges", []),
                     column_header_source=metadata.get("columnHeaderSource"),
                     requires_review=metadata.get("requiresReview", False),
@@ -787,6 +789,7 @@ def _parse_pages(
     layout = None
     layout_ranges = _ranges("" if automatic_layout else layout_pages, total)
     runtime = load_pdf_runtime()
+    nuqta_run = NuqtaRun() if runtime.arabic_book_enabled else None
     assets = runtime.local_model_dir
     cache = _session.get()
     models = cache if cache is not None else {}
@@ -834,7 +837,7 @@ def _parse_pages(
                                     force_ocr=ocr_mode == "ocr"):
         if ocr_mode == "ocr" and runtime.arabic_book_enabled:
             result = extract_with_recovery(source, start_page=start, max_pages=end - start + 1, force_nuqta=True,
-                                           on_ocr_progress=on_ocr_progress)
+                                           on_ocr_progress=on_ocr_progress, nuqta_run=nuqta_run)
         elif ocr_mode == "ocr":
             from .recovery import extract_local
 
@@ -843,6 +846,7 @@ def _parse_pages(
             result = extract_with_recovery(
                 source, start_page=start, max_pages=end - start + 1, retry_failed=page_context,
                 native_series=native_series if not needs_vision else None,
+                **({"nuqta_run": nuqta_run} if nuqta_run is not None else {}),
                 **({"on_ocr_progress": on_ocr_progress} if on_ocr_progress else {}),
             )
         else:
@@ -888,7 +892,8 @@ def _parse_pages(
                     base_regions[number] = regions
             if runtime.table_structure_dir and ocr_mode != "ocr":
                 structure_regions[number] = regions
-            plan["layout_calls"] = (1 if plan.get("nuqta_primary") else 1 + TILE_COUNT if tier == "advanced" else 1) if use_layout else 0
+            plan["layout_calls"] = (int(plan["nuqta_primary"].get("layout_inferred", True)) if plan.get("nuqta_primary")
+                                    else 1 + TILE_COUNT if tier == "advanced" else 1) if use_layout else 0
             analyze_images = image_analysis and not blank
             if analyze_images:
                 plots[number] = detect_plots(page)
@@ -958,20 +963,22 @@ def _parse_pages(
                 models[key] = TableStructureModel(Path(runtime.table_structure_dir))
         pages = [recover_page(models[key], pdf[p.page_idx], p, structure_regions.get(p.page_idx + 1, []),
                               image_analysis, cited=references) if p.status != "blank" and not p.processing.get("nuqta_primary") else p for p in pages]
-    if any(table.column_edges for page in pages for table in page.tables):
-        from .scanned_tables import reconcile_scanned_editions
-
-        pages = reconcile_scanned_editions(pages)
-    if runtime.nuqta_table_cells_enabled and ocr_mode != "txt":
+    if runtime.nuqta_table_cells_enabled and ocr_mode != "txt" and not (nuqta_run and nuqta_run.blocked_reason):
         from .nuqta_table_review import needs_table_review, review_table_page
 
         selected = [i for i, page in enumerate(pages) if needs_table_review(page)]
         if selected and on_vision_progress:
             on_vision_progress(0, len(selected))
         for done, i in enumerate(selected, 1):
-            pages[i] = review_table_page(pdf[pages[i].page_idx], pages[i], runtime)
+            if nuqta_run and nuqta_run.blocked_reason:
+                break
+            pages[i] = review_table_page(pdf[pages[i].page_idx], pages[i], runtime, run=nuqta_run)
             if on_vision_progress:
                 on_vision_progress(done, len(selected))
+    if any(table.column_edges for page in pages for table in page.tables):
+        from .scanned_tables import reconcile_scanned_editions
+
+        pages = reconcile_scanned_editions(pages)
     pages = [validate_page(pdf[p.page_idx], p, image_analysis, cited=references) for p in pages]
     if ocr_mode != "ocr" and not needs_vision:
         pages = [recover_series(pdf[p.page_idx], p, references, prepared.get(p.page_idx + 1)) for p in pages]

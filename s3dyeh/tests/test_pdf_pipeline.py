@@ -55,6 +55,43 @@ def test_nuqta_is_the_only_ocr_engine_for_scans_and_failure_stays_for_review(
     assert not failed.pages[0].text
 
 
+def test_busy_nuqta_does_not_queue_each_remaining_scan_or_silently_export_empty_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path],
+) -> None:
+    from s3dyeh import nuqta_page_reader
+
+    source = tmp_path / "busy-nuqta.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=200, height=100)
+        image.insert_text((20, 45), "Printed source 123")
+        for _ in range(3):
+            page = document.new_page(width=200, height=100)
+            page.insert_image(page.rect, pixmap=image.get_pixmap())
+        document.new_page().insert_text((30, 40), "Native PDF text 456")
+        document.save(source)
+    pdf_runtime_config(ocr={"arabicBook": {
+        "apiBase": "http://nuqta-ocr:8080/v1", "modelId": "nuqta-arabic-ocr-4b", "revision": "test",
+    }})
+    calls = []
+
+    def busy(*args: object, **kwargs: object) -> nuqta_page_reader.Reading:
+        calls.append(1)
+        return nuqta_page_reader.Reading("", False, "server_busy", 0)
+
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", busy)
+    result = parse(source, auto_models=False, image_analysis=False)
+    assert calls == [1]
+    assert all(p.processing["nuqta_primary"]["reading_status"] == "server_busy" for p in result.pages[:3])
+    assert all("server_busy" in p.markdown() for p in result.pages[:3])
+    assert "Native PDF text 456" in result.pages[3].text
+    assert all(not p.text and p.status == "needs_ocr" for p in result.pages[:3])
+
+    # A new parse can use the service again once it has recovered.
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", lambda *a, **k: nuqta_page_reader.Reading("Read 123", True, "stop"))
+    recovered = parse(source, auto_models=False, image_analysis=False)
+    assert all(p.text == "Read 123" and p.status == "ocr_extracted" for p in recovered.pages[:3])
+
+
 def test_scanned_pdf_with_invisible_ocr_is_read_from_the_image(tmp_path: Path) -> None:
     from s3dyeh.scan import discard_hidden_scan_ocr
 

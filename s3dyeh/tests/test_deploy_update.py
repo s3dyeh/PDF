@@ -261,6 +261,44 @@ def test_nuqta_backend_failure_stops_stage(host: Host) -> None:
     assert not host.builds and not host.switches and host.override.read_bytes() == host.before
 
 
+@pytest.mark.parametrize("with_vllm", [False, True])
+def test_external_nuqta_enables_egress_and_preserves_env_files(host: Host, with_vllm: bool) -> None:
+    settings = json.loads((host.root / update.MODEL_CONFIG).read_text())
+    settings["ocr"] = {"arabicBook": {"apiBase": "https://ocr.example.test/nuqta/v1", "modelId": "nuqta-4b",
+                                      "revision": "test-revision", "apiKeyEnv": "NUQTA_API_KEY", "apiDialect": "vllm"}}
+    (host.root / update.EXTERNAL_NUQTA_CONFIG).write_text(json.dumps(settings))
+    env = host.root / update.NUQTA_ENV
+    env.write_text("NUQTA_API_KEY=fixture-token\n")
+    env.chmod(0o600)
+    if with_vllm:
+        env = host.root / update.VLLM_ENV
+        env.write_text("OPENAI_API_KEY=fixture-key\n")
+        env.chmod(0o600)
+    update.main("stage")
+    folder = update.read_release(host.root / "updates" / "candidate")
+    after = (folder / "after.yml").read_bytes()
+    selected = update.EXTERNAL_NUQTA_VLLM_CONFIG if with_vllm else update.EXTERNAL_NUQTA_CONFIG
+    assert selected.encode() in after and b"pdf_egress" in after
+    assert after.count(b"    env_file:") == 1
+    files = yaml.safe_load(after)["services"]["pdf"]["env_file"]
+    assert files == (["./vllm.env", "./nuqta.env"] if with_vllm else ["./nuqta.env"])
+    assert b"fixture-token" not in after
+    update.main("activate")
+    assert host.image == NEW
+    update.main("rollback")
+    assert host.override.read_bytes() == host.before
+
+
+def test_external_nuqta_missing_key_prevents_staging(host: Host) -> None:
+    settings = json.loads((host.root / update.MODEL_CONFIG).read_text())
+    settings["ocr"] = {"arabicBook": {"apiBase": "https://ocr.example.test/v1", "modelId": "nuqta-4b",
+                                      "revision": "test-revision", "apiKeyEnv": "NUQTA_API_KEY"}}
+    (host.root / update.EXTERNAL_NUQTA_CONFIG).write_text(json.dumps(settings))
+    with pytest.raises(RuntimeError, match="nuqta.env"):
+        update.main("stage")
+    assert not host.builds and not host.switches
+
+
 def test_update_from_previous_versioned_model_and_rollback(host: Host) -> None:
     previous_config = host.root / update.PREVIOUS_CONFIG
     previous_config.write_text('{"version": 1}')

@@ -45,15 +45,22 @@ def _slot_status(runtime: PdfRuntime) -> str | None:
     """Check the llama-server slot before uploading any image."""
     if not runtime.arabic_book_api_base:
         return "server_unavailable"
+    headers = runtime.arabic_book_headers()
+    if headers is None:
+        return "missing_api_key"
+    if not runtime.arabic_book_check_slots or runtime.arabic_book_api_dialect != "llama.cpp":
+        return None
     url = urlsplit(runtime.arabic_book_api_base)
     base = url.path.rstrip("/").removesuffix("/v1")
     connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     connection = connection_type(url.hostname, url.port, timeout=5)
     try:
-        connection.request("GET", base + "/slots?fail_on_no_slot=1")
+        connection.request("GET", base + "/slots?fail_on_no_slot=1", headers=headers)
         with connection.getresponse() as response:
-            if response.status == 503:
+            if response.status in {429, 503}:
                 return "server_busy"
+            if response.status in {401, 403}:
+                return f"http_{response.status}"
             if response.status in {404, 405, 501}:
                 return None  # Other OpenAI-compatible servers need not expose slots.
             if response.status != 200:
@@ -100,32 +107,42 @@ def _closed_tables(text: str) -> bool:
 def _server_read(image: bytes, runtime: PdfRuntime, max_tokens: int,
                  on_text: Callable[[int], None] | None = None, *, prompt: str = MARKDOWN_PROMPT,
                  response_schema: dict | None = None) -> Reading:
-    if blocked := _wait_for_slot(runtime, on_text):
-        return Reading("", False, blocked, 0)
     if not runtime.arabic_book_api_base:
         return Reading("", False, "server_unavailable", 0)
+    headers = runtime.arabic_book_headers()
+    if headers is None:
+        return Reading("", False, "missing_api_key", 0)
+    if blocked := _wait_for_slot(runtime, on_text):
+        return Reading("", False, blocked, 0)
     url = urlsplit(runtime.arabic_book_api_base.rstrip("/") + "/chat/completions")
-    payload = {"model": runtime.arabic_book_model_id, "temperature": 0, "top_k": 1, "repeat_penalty": 1,
+    payload = {"model": runtime.arabic_book_model_id, "temperature": 0,
                "frequency_penalty": 0, "presence_penalty": 0, "max_tokens": max_tokens, "stream": True,
-               "reasoning_effort": "none", "reasoning_format": "none",
                "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": [
                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image).decode("ascii")}},
                    {"type": "text", "text": prompt},
                ]}]}
+    llama = runtime.arabic_book_api_dialect == "llama.cpp"
+    if llama:
+        payload.update(top_k=1, repeat_penalty=1, reasoning_effort="none", reasoning_format="none")
     if response_schema is not None:
-        payload["response_format"] = {"type": "json_schema", "schema": response_schema}
+        payload["response_format"] = ({"type": "json_schema", "schema": response_schema} if llama else
+                                      {"type": "json_schema", "json_schema": {
+                                          "name": "nuqta_rows", "schema": response_schema, "strict": True}})
     connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     deadline = monotonic() + runtime.arabic_book_timeout
     connection = connection_type(url.hostname, url.port, timeout=runtime.arabic_book_timeout)
     text = ""
     reason = "incomplete"
+    response_started = False
     try:
-        connection.request("POST", url.path, body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        connection.request("POST", url.path, body=json.dumps(payload).encode(),
+                           headers={"Content-Type": "application/json", **headers})
         sock = connection.sock
         response = connection.getresponse()
+        response_started = True
         with response:
             if response.status != 200:
-                return Reading("", False, "server_busy" if response.status == 503 else f"http_{response.status}")
+                return Reading("", False, "server_busy" if response.status in {429, 503} else f"http_{response.status}")
             if "application/json" in (response.getheader("Content-Type") or ""):
                 try:
                     choice = json.loads(response.read(_MAX_RESPONSE))["choices"][0]
@@ -138,7 +155,7 @@ def _server_read(image: bytes, runtime: PdfRuntime, max_tokens: int,
     except TimeoutError:
         reason = "timeout"
     except (OSError, http.client.HTTPException):
-        reason = "transport_error"
+        reason = "transport_error" if response_started else "server_unavailable"
     finally:
         connection.close()
     if not isinstance(text, str):
@@ -194,7 +211,7 @@ def _read_events(response: http.client.HTTPResponse, sock: socket | None, timeou
             if not isinstance(choice, dict) or not isinstance(delta := choice.get("delta", {}), dict):
                 continue
             chunk = delta.get("content")
-            reasoning = delta.get("reasoning_content")
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(reasoning, str):
                 thinking += len(reasoning)
                 if thinking > 256 and not text:
@@ -267,7 +284,7 @@ def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Calla
         result = replace(result, complete=False, reason="incomplete_table")
     if result.complete and validator is not None and not validator(result.text):
         result = replace(result, complete=False, reason="invalid_response")
-    if run and result.reason in {"server_busy", "server_unavailable", "model_unavailable", "http_401", "http_403", "http_404",
+    if run and result.reason in {"server_busy", "server_unavailable", "model_unavailable", "missing_api_key", "http_401", "http_403", "http_404",
                                  "http_502", "http_504"}:
         run.blocked_reason = result.reason
     if cached is not None and result.complete:

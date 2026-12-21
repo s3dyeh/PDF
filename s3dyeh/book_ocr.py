@@ -18,7 +18,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import numpy as np
@@ -40,9 +39,9 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _json_request(url: str, timeout: int, payload: dict | None = None) -> dict:
+def _json_request(url: str, timeout: int, payload: dict | None = None, *, headers: dict | None = None) -> dict:
     request = Request(url, data=json.dumps(payload).encode("utf-8") if payload is not None else None,
-                      headers={"Content-Type": "application/json"})
+                      headers={"Content-Type": "application/json", **(headers or {})})
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=timeout) as response:
         data = response.read(2 * 1024 * 1024 + 1)
@@ -59,11 +58,11 @@ def check_book_server(runtime: PdfRuntime) -> bool:
     if not runtime.arabic_book_api_base or not runtime.arabic_book_model_id:
         return False
     base = runtime.arabic_book_api_base.rstrip("/")
-    url = urlsplit(base)
-    health = urlunsplit((url.scheme, url.netloc, "/health", "", ""))
+    headers = runtime.arabic_book_headers()
+    if headers is None:
+        return False
     try:
-        _json_request(health, 5)
-        models = _json_request(base + "/models", 5)
+        models = _json_request(base + "/models", 5, headers=headers)
         return any(row.get("id") == runtime.arabic_book_model_id for row in models.get("data", []))
     except (OSError, ValueError, TypeError, AttributeError):
         return False
@@ -343,6 +342,8 @@ def book_cache_path(runtime: PdfRuntime, image_bytes: bytes, *, prompt: str = _B
     if runtime.arabic_book_api_base and runtime.arabic_book_revision:
         digest.update(runtime.arabic_book_revision.encode("utf-8"))
         digest.update((runtime.arabic_book_model_id or "").encode("utf-8"))
+        if runtime.arabic_book_api_dialect != "llama.cpp":
+            digest.update(runtime.arabic_book_api_dialect.encode("ascii"))
     else:
         for path in (runtime.arabic_book_model, runtime.arabic_book_projection):
             if not path:
@@ -375,10 +376,11 @@ def recognize_visual_book(page: pymupdf.Page, runtime: PdfRuntime, evidence: dic
                 text, gpu_layers, cache_hit = value["text"], value.get("gpu_layers", 0), True
         except (OSError, ValueError):
             pass
-    if not cache_hit and runtime.arabic_book_api_base:
-        text = _read_book_server(image_bytes, runtime, max_tokens=max_tokens)
-    if not text and local_ready:
-        text, gpu_layers = _run_book_cli(executable, model, projection, image_bytes, runtime, max_tokens=max_tokens)
+    if not cache_hit:
+        if runtime.arabic_book_api_base:
+            text = _read_book_server(image_bytes, runtime, max_tokens=max_tokens)
+        elif local_ready:
+            text, gpu_layers = _run_book_cli(executable, model, projection, image_bytes, runtime, max_tokens=max_tokens)
     text = re.sub(r"^\s*<think>\s*</think>\s*", "", text).strip()
     if len(text) < 80 or not any("ARABIC" in unicodedata.name(c, "") for c in text if c.isalpha()):
         return None
@@ -395,7 +397,8 @@ def recognize_visual_book(page: pymupdf.Page, runtime: PdfRuntime, evidence: dic
         except OSError:
             pass
     text, checks = reconcile_identifiers(text, evidence)
-    metadata = {"model": runtime.arabic_book_model_id or Path(model).name, "method": "local-gguf-arabic-book",
+    metadata = {"model": runtime.arabic_book_model_id or Path(model).name,
+                "method": "remote-nuqta-arabic-book" if runtime.arabic_book_api_base else "local-gguf-arabic-book",
                 **checks, "model_text_chars": len(text), "gpu_layers": gpu_layers,
                 "cache_hit": cache_hit, "elapsed_seconds": round(perf_counter() - started, 2)}
     return text, metadata

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -55,6 +56,9 @@ class PdfRuntime:
     arabic_book_model: str | None = None
     arabic_book_projection: str | None = None
     arabic_book_api_base: str | None = None
+    arabic_book_api_key_env: str | None = None
+    arabic_book_api_dialect: str = "llama.cpp"
+    arabic_book_check_slots: bool = True
     arabic_book_model_id: str | None = None
     arabic_book_revision: str | None = None
     arabic_book_threads: int = 8
@@ -80,6 +84,14 @@ class PdfRuntime:
     @property
     def nuqta_table_cells_enabled(self) -> bool:
         return self.arabic_book_enabled and self.arabic_book_table_cells
+
+    def arabic_book_headers(self) -> dict[str, str] | None:
+        if not self.arabic_book_api_key_env:
+            return {}
+        key = os.environ.get(self.arabic_book_api_key_env, "").strip()
+        if not key or "\r" in key or "\n" in key:
+            return None
+        return {"Authorization": f"Bearer {key}"}
 
     @property
     def key_env(self) -> str | None:
@@ -177,6 +189,9 @@ def load_pdf_runtime() -> PdfRuntime:
         raise ValueError("vllm.model is required for the selected provider")
     book_paths = [_path(book.get(key), root) for key in ("executable", "model", "visionProjection")]
     book_api_base = _string(book.get("apiBase"))
+    book_api_key_env = _string(book.get("apiKeyEnv"))
+    book_dialect = _string(book.get("apiDialect")) or "llama.cpp"
+    book_check_slots = book.get("checkSlots", book_dialect == "llama.cpp")
     book_model_id = _string(book.get("modelId"))
     book_revision = _string(book.get("revision"))
     if book_paths[0] and not all(book_paths):
@@ -188,6 +203,12 @@ def load_pdf_runtime() -> PdfRuntime:
             raise ValueError("ocr.arabicBook requires an HTTP(S) apiBase, modelId and pinned revision")
     elif any(book_paths[1:]) and not book_paths[0]:
         raise ValueError("ocr.arabicBook requires a local executable or apiBase")
+    if book_api_key_env and (not book_api_base or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", book_api_key_env)):
+        raise ValueError("ocr.arabicBook.apiKeyEnv must name an environment variable for the remote backend")
+    if book_dialect not in {"llama.cpp", "vllm"}:
+        raise ValueError("ocr.arabicBook.apiDialect must be llama.cpp or vllm")
+    if type(book_check_slots) is not bool:
+        raise ValueError("ocr.arabicBook.checkSlots must be a boolean")
     book_threads, book_timeout = book.get("threads", 8), book.get("timeout", 600)
     book_gpu_layers = book.get("gpuLayers", 0)
     book_gpu_vision = book.get("gpuVision", True)
@@ -216,6 +237,9 @@ def load_pdf_runtime() -> PdfRuntime:
         arabic_book_model=book_paths[1],
         arabic_book_projection=book_paths[2],
         arabic_book_api_base=book_api_base,
+        arabic_book_api_key_env=book_api_key_env,
+        arabic_book_api_dialect=book_dialect,
+        arabic_book_check_slots=book_check_slots,
         arabic_book_model_id=book_model_id,
         arabic_book_revision=book_revision,
         arabic_book_threads=book_threads,
@@ -271,7 +295,7 @@ def inference_sessions(directory: Path, *models: str) -> tuple[ort.InferenceSess
     return tuple(ort.InferenceSession(str(directory / model), options, providers=providers) for model in models)
 
 
-def diagnostics(config: Path | None = None) -> dict:
+def diagnostics(config: Path | None = None, *, check_nuqta: bool = False) -> dict:
     """Describe installed local resources without loading the neural networks."""
     from importlib.util import find_spec
 
@@ -284,6 +308,11 @@ def diagnostics(config: Path | None = None) -> dict:
     selected = cached_model_config() if automatic else config
     with use_pdf_runtime(selected):
         rt = load_pdf_runtime()
+        service_available = None
+        if check_nuqta and rt.arabic_book_api_base:
+            from .book_ocr import check_book_server
+
+            service_available = check_book_server(rt)
 
         def present(*files: str) -> bool:
             return bool(rt.local_model_dir and all((Path(rt.local_model_dir) / name).is_file() for name in files))
@@ -303,6 +332,10 @@ def diagnostics(config: Path | None = None) -> dict:
             "arabic_book": {"enabled": rt.arabic_book_enabled,
                             "model": rt.arabic_book_model_id or (Path(rt.arabic_book_model).name if rt.arabic_book_model else None),
                             "backend": "server" if rt.arabic_book_api_base else "local" if rt.arabic_book_executable else None,
+                            "api_dialect": rt.arabic_book_api_dialect if rt.arabic_book_api_base else None,
+                            "key_available": rt.arabic_book_headers() is not None,
+                            "check_slots": rt.arabic_book_check_slots if rt.arabic_book_api_base else None,
+                            "service_available": service_available,
                             "table_cells": rt.nuqta_table_cells_enabled},
             **({"automatic_models": model_status()} if automatic else {}),
             "vllm": {

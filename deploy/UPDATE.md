@@ -43,6 +43,43 @@ The 4B model is loaded once by the private inference service and reused for subs
 
 Nuqta is the sole OCR engine whenever its service is configured. Starting in version 1.5.11, LayoutV4, printed raster rules and V6 establish the table geometry before recognition. The reader packs occupied source cells and text fragments into grouped images with stable row identifiers, preserving physical columns and merged-cell ownership. Nuqta transcribes the boxes into fixed-length JSON arrays, and the PDF library places those strings in the original grid. Groups fit within a 2.4 MP image and a bounded response budget. Missing rows, malformed output and suspicious numeric readings can be retried together once. Uncertain numeric values retain their source positions and review metadata. Pages with unresolved table geometry continue to use the page Markdown reader and its table recovery. The local recognition ONNX files and Tesseract assets are unnecessary in this runtime.
 
+Version 1.5.12 sends native-text artwork overlays (such as illustrated covers and section dividers) to the local layout and V6 pipeline first when whole-page VLLM review is available. Uncertain native tables can use the same visual-review path. Nuqta continues to recognize scanned pages, including scans with a native page number. The original positioned PDF text is retained for the artwork review.
+
+### Connect an existing external Nuqta service
+
+Version 1.5.13 supports an independently hosted Nuqta service using an authenticated OpenAI-compatible multimodal API. The PDF host runs the local LayoutV4 and V6 ONNX models and invokes the remote OCR service selectively. The Nuqta server manages its own model, GPU or CPU allocation, concurrency and memory.
+
+Copy the external configuration example to the private runtime and set the actual API endpoint, model identifier and revision of the already deployed model.
+
+```bash
+cd /opt/s3dyeh-pdf
+cp deploy/config-onnx-v6-nuqta-external.example.json /opt/s3dyeh-pdf-runtime/config-onnx-v6-nuqta-external.json
+```
+
+Use `apiDialect: "llama.cpp"` for llama-server or `apiDialect: "vllm"` for vLLM. An HTTPS reverse proxy can expose `/v1/models` and `/v1/chat/completions`, with `checkSlots: false`. For direct access to llama-server with an exposed `/slots` endpoint, enable `checkSlots` to avoid uploading images while inference is occupied. Configure the service with a context large enough for the grouped images and response budget. The service should accept a bearer API key and image data URLs.
+
+If `apiKeyEnv` is configured, create `/opt/s3dyeh-pdf-runtime/nuqta.env` with the corresponding variable. The file is loaded by the PDF container when the external profile is activated.
+
+```bash
+cd /opt/s3dyeh-pdf-runtime
+umask 077
+read -rsp 'Nuqta API key: ' nuqta_key; echo
+printf 'NUQTA_API_KEY=%s\n' "$nuqta_key" > nuqta.env
+unset nuqta_key
+chmod 600 nuqta.env
+```
+
+After setting the endpoint and revision, stage and activate the release as usual. The updater selects the external profile, provides outbound connectivity and preserves any configured VLLM environment file. The offline stage tests PDF and model routing with simulated OCR. Activation verifies the actual remote model listing from the PDF container and rolls back if the service check fails. This configuration uses the externally managed service and requires only the LayoutV4 and V6 model files on the PDF host.
+
+```bash
+cd /opt/s3dyeh-pdf
+bash deploy/update.sh stage
+bash deploy/update.sh activate
+docker exec s3dyeh-pdf-app python -m s3dyeh doctor --config /app/config.json --check-nuqta
+```
+
+The external profile is separate from the private Nuqta sidecar configuration. The sidecar may be managed independently. A previously generated external VLLM profile, `config-onnx-v6-nuqta-external-vllm.json`, contains the runtime settings selected when that profile was created. Keep versioned configurations needed for rollback and stage the external profile before deploying the new checkout.
+
 The [Nuqta 4B GGUF model card](https://huggingface.co/SalahALHaismawi/Nuqta-Arabic-OCR-4B-GGUF) reports approximately 2.5 minutes per full-size page on an eight-thread laptop CPU. Sparse pages use the faster 1 MP size and dense pages use the recommended 2.4 MP size. Version 1.5.10 uses the configured timeout as an idle-output allowance throughout streaming recognition. New Nuqta profiles use 600 seconds. The client checks for an available llama-server slot before sending images and stops further requests within a document if the service remains occupied or unavailable. Completed cached pages are still available, and unread pages show an explicit OCR review status. Thinking is disabled in both the server and client. The service defaults to five CPU cores, five inference and batch threads, and 6 GiB of RAM.
 
 To adopt the new reasoning settings and timeout, run `bash deploy/nuqta/prepare.sh` before staging the PDF update. Preparation verifies actual multimodal OCR with a small image and requires an available inference slot. Wait for active extraction jobs to finish before recreating the sidecar.

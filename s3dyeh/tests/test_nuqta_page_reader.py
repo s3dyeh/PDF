@@ -27,7 +27,7 @@ def test_busy_slot_is_checked_before_uploading_image(monkeypatch: pytest.MonkeyP
         def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        def request(self, method: str, path: str) -> None:
+        def request(self, method: str, path: str, *, headers: dict) -> None:
             requests.append((method, path))
 
         def getresponse(self) -> Response:
@@ -81,10 +81,14 @@ def test_completed_cached_page_survives_a_blocked_service(monkeypatch: pytest.Mo
 
 @pytest.mark.parametrize("finish", ["stop", "length"])
 @pytest.mark.parametrize("structured", [False, True])
-def test_nuqta_stream_preserves_partial_output(monkeypatch: pytest.MonkeyPatch, finish: str, structured: bool) -> None:
+@pytest.mark.parametrize("dialect", ["llama.cpp", "vllm"])
+def test_nuqta_stream_preserves_partial_output(monkeypatch: pytest.MonkeyPatch, finish: str, structured: bool,
+                                              dialect: str) -> None:
     sent = []
-    runtime = PdfRuntime(arabic_book_api_base="http://nuqta:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b",
-                         arabic_book_timeout=90)
+    runtime = PdfRuntime(arabic_book_api_base="https://ocr.example.test/nuqta/v1", arabic_book_model_id="nuqta-arabic-ocr-4b",
+                         arabic_book_timeout=90, arabic_book_api_dialect=dialect, arabic_book_check_slots=False,
+                         arabic_book_api_key_env="NUQTA_TEST_KEY")
+    monkeypatch.setenv("NUQTA_TEST_KEY", "test-token")
 
     class Response:
         status = 200
@@ -112,6 +116,8 @@ def test_nuqta_stream_preserves_partial_output(monkeypatch: pytest.MonkeyPatch, 
             pass
 
         def request(self, method: str, path: str, *, body: bytes, headers: dict) -> None:
+            assert (method, path) == ("POST", "/nuqta/v1/chat/completions")
+            assert headers["Authorization"] == "Bearer test-token"
             sent.append(json.loads(body))
 
         def getresponse(self) -> Response:
@@ -120,8 +126,7 @@ def test_nuqta_stream_preserves_partial_output(monkeypatch: pytest.MonkeyPatch, 
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(nuqta_page_reader.http.client, "HTTPConnection", Connection)
-    monkeypatch.setattr(nuqta_page_reader, "_wait_for_slot", lambda *a: None)
+    monkeypatch.setattr(nuqta_page_reader.http.client, "HTTPSConnection", Connection)
     schema = {"type": "object", "properties": {"R001": {"type": "array", "items": {"type": "string"},
                                                           "minItems": 1, "maxItems": 1}},
               "required": ["R001"], "additionalProperties": False}
@@ -133,12 +138,67 @@ def test_nuqta_stream_preserves_partial_output(monkeypatch: pytest.MonkeyPatch, 
     assert len(sent) == 1 and sent[0]["stream"] and sent[0]["max_tokens"] == 512
     assert sent[0]["messages"][0]["content"][1]["text"] == prompt
     if structured:
-        assert sent[0]["response_format"] == {"type": "json_schema", "schema": schema}
+        expected = ({"type": "json_schema", "schema": schema} if dialect == "llama.cpp" else
+                    {"type": "json_schema", "json_schema": {"name": "nuqta_rows", "schema": schema, "strict": True}})
+        assert sent[0]["response_format"] == expected
     else:
         assert "response_format" not in sent[0]
-    assert sent[0]["temperature"] == 0 and sent[0]["repeat_penalty"] == 1
-    assert sent[0]["reasoning_effort"] == sent[0]["reasoning_format"] == "none"
+    assert sent[0]["temperature"] == 0 and sent[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    if dialect == "llama.cpp":
+        assert sent[0]["repeat_penalty"] == 1
+        assert sent[0]["reasoning_effort"] == sent[0]["reasoning_format"] == "none"
+    else:
+        assert "reasoning_format" not in sent[0] and "reasoning_effort" not in sent[0]
     assert sent[0]["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_external_missing_key_blocks_the_document_without_uploading(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = PdfRuntime(arabic_book_api_base="https://ocr.example.test/v1", arabic_book_model_id="nuqta",
+                         arabic_book_api_key_env="NUQTA_TEST_KEY")
+    monkeypatch.delenv("NUQTA_TEST_KEY", raising=False)
+    monkeypatch.setattr(nuqta_page_reader.http.client, "HTTPSConnection", lambda *a, **k: pytest.fail("unexpected upload"))
+    run = nuqta_page_reader.NuqtaRun()
+    result = nuqta_page_reader.read_page(b"image", runtime, 512, run=run)
+    assert result == nuqta_page_reader.Reading("", False, "missing_api_key", 0)
+    assert run.blocked_reason == "missing_api_key"
+
+
+def test_external_rate_limit_stops_additional_uploads_for_the_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = []
+
+    class Response:
+        status = 429
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+    class Connection:
+        sock = None
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def request(self, method: str, path: str, **kwargs: object) -> None:
+            requests.append((method, path))
+
+        def getresponse(self) -> Response:
+            return Response()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(nuqta_page_reader.http.client, "HTTPSConnection", Connection)
+    runtime = PdfRuntime(arabic_book_api_base="https://ocr.example.test/v1", arabic_book_model_id="nuqta",
+                         arabic_book_api_dialect="vllm", arabic_book_check_slots=False)
+    run = nuqta_page_reader.NuqtaRun()
+    first = nuqta_page_reader.read_page(b"first", runtime, 512, run=run)
+    second = nuqta_page_reader.read_page(b"second", runtime, 512, run=run)
+    assert first.reason == second.reason == "server_busy"
+    assert first.calls == 1 and second.calls == 0
+    assert requests == [("POST", "/v1/chat/completions")]
 
 
 def test_sparse_page_has_a_smaller_bounded_request_and_skips_table_inference(monkeypatch: pytest.MonkeyPatch) -> None:

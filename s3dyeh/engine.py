@@ -847,6 +847,7 @@ def _parse_pages(
                 source, start_page=start, max_pages=end - start + 1, retry_failed=page_context,
                 native_series=native_series if not needs_vision else None,
                 **({"nuqta_run": nuqta_run} if nuqta_run is not None else {}),
+                **({"review_native_artwork": True} if nuqta_run is not None and reader_available and page_context else {}),
                 **({"on_ocr_progress": on_ocr_progress} if on_ocr_progress else {}),
             )
         else:
@@ -966,7 +967,8 @@ def _parse_pages(
     if runtime.nuqta_table_cells_enabled and ocr_mode != "txt" and not (nuqta_run and nuqta_run.blocked_reason):
         from .nuqta_table_review import needs_table_review, review_table_page
 
-        selected = [i for i, page in enumerate(pages) if needs_table_review(page)]
+        selected = [i for i, page in enumerate(pages) if needs_table_review(page)
+                    and (page.processing.get("nuqta_primary") or not (reader_available and page_context))]
         if selected and on_vision_progress:
             on_vision_progress(0, len(selected))
         for done, i in enumerate(selected, 1):

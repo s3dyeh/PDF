@@ -116,6 +116,7 @@ def main() -> None:
     search.add_argument("--limit", type=_page_number, default=defaults.SEARCH_RESULTS)
     doctor = commands.add_parser("doctor", help=message("cli.doctor"))
     doctor.add_argument("--config", type=Path)
+    doctor.add_argument("--check-nuqta", action="store_true", help="Check the configured Nuqta service and model over HTTP")
     models = commands.add_parser("models", help="Download or inspect the pinned local models")
     models.add_argument("action", choices=("download", "status"))
     models.add_argument("--cache-dir", type=Path)
@@ -149,7 +150,7 @@ def main() -> None:
         elif args.operation == "doctor":
             from .runtime import diagnostics
 
-            result = {"ok": True, **diagnostics(args.config)}
+            result = {"ok": True, **diagnostics(args.config, check_nuqta=args.check_nuqta)}
         elif args.operation == "repair-arabic":
             changed = repair_arabic_pdf(args.source, args.output)
             result = {"ok": True, "changedMappings": changed, "output": str(args.output)}

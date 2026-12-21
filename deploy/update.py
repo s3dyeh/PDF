@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = Path("/opt/s3dyeh-pdf-runtime")
@@ -31,10 +32,16 @@ MODEL_CONFIG = "config-onnx-v6.json"
 VLLM_CONFIG = "config-onnx-v6-vllm.json"
 NUQTA_CONFIG = "config-onnx-v6-nuqta4b.json"
 NUQTA_VLLM_CONFIG = "config-onnx-v6-nuqta4b-vllm.json"
-VLLM_CONFIGS = {VLLM_CONFIG, NUQTA_VLLM_CONFIG}
-NUQTA_CONFIGS = {NUQTA_CONFIG, NUQTA_VLLM_CONFIG}
-CONFIGS = (LEGACY_CONFIG, PREVIOUS_CONFIG, MODEL_CONFIG, VLLM_CONFIG, NUQTA_CONFIG, NUQTA_VLLM_CONFIG)
+EXTERNAL_NUQTA_CONFIG = "config-onnx-v6-nuqta-external.json"
+EXTERNAL_NUQTA_VLLM_CONFIG = "config-onnx-v6-nuqta-external-vllm.json"
+VLLM_CONFIGS = {VLLM_CONFIG, NUQTA_VLLM_CONFIG, EXTERNAL_NUQTA_VLLM_CONFIG}
+EXTERNAL_NUQTA_CONFIGS = {EXTERNAL_NUQTA_CONFIG, EXTERNAL_NUQTA_VLLM_CONFIG}
+NUQTA_CONFIGS = {NUQTA_CONFIG, NUQTA_VLLM_CONFIG, *EXTERNAL_NUQTA_CONFIGS}
+EGRESS_CONFIGS = VLLM_CONFIGS | EXTERNAL_NUQTA_CONFIGS
+CONFIGS = (LEGACY_CONFIG, PREVIOUS_CONFIG, MODEL_CONFIG, VLLM_CONFIG, NUQTA_CONFIG, NUQTA_VLLM_CONFIG,
+           EXTERNAL_NUQTA_CONFIG, EXTERNAL_NUQTA_VLLM_CONFIG)
 VLLM_ENV = "vllm.env"
+NUQTA_ENV = "nuqta.env"
 PRIVATE_NETWORK = "s3dyeh-pdf-private"
 EGRESS_NETWORK = "s3dyeh-pdf-egress"
 MODEL_DIRECTORY = "layout-v4"
@@ -124,7 +131,7 @@ def validate(override: Path, tag: str) -> str:
     # Detect changes to the merged runtime configuration between staging and activation.
     digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode())
     candidate = Path(mounts["/app/config.json"]["source"])
-    require((candidate.name in VLLM_CONFIGS) == ("pdf_egress" in service_networks), "VLLM config and egress must match")
+    require((candidate.name in EGRESS_CONFIGS) == ("pdf_egress" in service_networks), "Remote model configuration and egress must match")
     if candidate.name in set(CONFIGS) - {LEGACY_CONFIG}:
         digest.update(candidate.read_bytes())
     return digest.hexdigest()
@@ -160,7 +167,19 @@ if get('health')['active'] or (sys.argv[1]=='new' and get('_pdf_jobs')['busy']):
     compose("exec", "-T", "pdf", "python", "-c", code, "new" if ":git-" in tag else "legacy")
 
 
-def verify_nuqta() -> None:
+def verify_nuqta(*, external: bool = False) -> None:
+    if external:
+        code = """
+from pathlib import Path
+from s3dyeh.book_ocr import check_book_server
+from s3dyeh.runtime import load_pdf_runtime, use_pdf_runtime
+with use_pdf_runtime(Path('/app/config.json')):
+    runtime = load_pdf_runtime()
+    assert check_book_server(runtime), 'External Nuqta model or authentication check failed'
+print('NUQTA 4B PASS')
+"""
+        compose("exec", "-T", "pdf", "python", "-c", code, show=True, timeout=30)
+        return
     code = """
 import json, urllib.error, urllib.request
 base = 'http://nuqta-ocr:8080'
@@ -205,8 +224,9 @@ def verify(tag: str) -> None:
         title.endswith(" PDF | قارئ المستندات") and title.encode() in run(*curl, "-f", "-K", "-", url, data=auth),
         "Unexpected PDF page",
     )
-    if any(name.encode() in (RUNTIME / OVERRIDE).read_bytes() for name in NUQTA_CONFIGS):
-        verify_nuqta()
+    override = (RUNTIME / OVERRIDE).read_bytes()
+    if any(name.encode() in override for name in NUQTA_CONFIGS):
+        verify_nuqta(external=any(name.encode() in override for name in EXTERNAL_NUQTA_CONFIGS))
     print("LIVE PASS", tag, flush=True)
 
 
@@ -299,11 +319,13 @@ def candidate_config(settings: dict, base_config: str = MODEL_CONFIG) -> str:
         require(not env.stat().st_mode & 0o077, f"Restrict {VLLM_ENV} to mode 600")
     require(any(line.startswith("OPENAI_API_KEY=") and line.split("=", 1)[1].strip()
                 for line in env.read_text(encoding="utf-8").splitlines()), "Configure OPENAI_API_KEY in vllm.env")
-    selected = NUQTA_VLLM_CONFIG if base_config == NUQTA_CONFIG else VLLM_CONFIG
+    selected = {NUQTA_CONFIG: NUQTA_VLLM_CONFIG, EXTERNAL_NUQTA_CONFIG: EXTERNAL_NUQTA_VLLM_CONFIG}.get(base_config, VLLM_CONFIG)
     path = RUNTIME / selected
     if not path.is_file():
-        previous = RUNTIME / VLLM_CONFIG
-        vllm = json.loads(previous.read_bytes()).get("vllm") if base_config == NUQTA_CONFIG and previous.is_file() else None
+        previous = next((RUNTIME / name for name in (NUQTA_VLLM_CONFIG, VLLM_CONFIG) if (RUNTIME / name).is_file()), None)
+        vllm = settings.get("vllm") if settings.get("vllm", {}).get("enabled") else None
+        if not vllm and base_config in NUQTA_CONFIGS and previous:
+            vllm = json.loads(previous.read_bytes()).get("vllm")
         settings["vllm"] = vllm or {
             "enabled": True, "provider": "openai", "model": "gpt-6.1-terra", "pageContext": True, "timeout": 120,
         }
@@ -312,7 +334,7 @@ def candidate_config(settings: dict, base_config: str = MODEL_CONFIG) -> str:
     return selected
 
 
-def include_vllm_env(override: bytes) -> bytes:
+def include_env_file(override: bytes, filename: str) -> bytes:
     """Add the provider file to the existing service property, if needed."""
     fields = list(re.finditer(
         rb"(?m)^    env_file:[ \t]*([^\r\n]*)(?:\r?\n(?: {5,}[^\r\n]*| {4}-[^\r\n]*))*", override,
@@ -321,7 +343,7 @@ def include_vllm_env(override: bytes) -> bytes:
     if not fields:
         override, count = re.subn(
             rb"(?m)^    networks:[ \t]*\[[ \t]*pdf_only,[ \t]*pdf_egress[ \t]*\][ \t]*\r?$",
-            b"    networks: [pdf_only, pdf_egress]\n    env_file: [./vllm.env]", override,
+            b"    networks: [pdf_only, pdf_egress]\n    env_file: [./" + filename.encode() + b"]", override,
         )
         require(count == 1, "Expected the PDF egress service network in the override")
         return override
@@ -329,7 +351,7 @@ def include_vllm_env(override: bytes) -> bytes:
     field = fields[0]
     value = field[1].strip()
     body = field[0].split(b":", 1)[1]
-    path = rb"(?:\./|" + re.escape(RUNTIME.as_posix().encode()) + rb"/)?vllm\.env"
+    path = rb"(?:\./|" + re.escape(RUNTIME.as_posix().encode()) + rb"/)?" + re.escape(filename.encode())
     if re.search(
         rb"(?m)(?:^[ \t]*(?:-[ \t]*)?|[,\[{])[ \t]*(?:path:[ \t]*)?['\"]?"
         + path + rb"['\"]?(?=[ \t]*(?:$|[,}\]#\r]))", body,
@@ -341,17 +363,17 @@ def include_vllm_env(override: bytes) -> bytes:
         flow = re.fullmatch(rb"\[(.*)\]([ \t]*(?:#.*)?)", value)
         require(flow is not None, "Expected a single-line PDF env_file list")
         entries = flow[1].strip().rstrip(b",")
-        replacement = b"    env_file: [" + (entries + b", " if entries else b"") + b"./vllm.env]" + flow[2]
+        replacement = b"    env_file: [" + (entries + b", " if entries else b"") + b"./" + filename.encode() + b"]" + flow[2]
     elif not value or value.startswith(b"#"):
         item = re.search(rb"(?m)^( +)-", field[0])
         indent = item[1] if item else b"      "
-        replacement = field[0] + newline + indent + b"- ./vllm.env"
+        replacement = field[0] + newline + indent + b"- ./" + filename.encode()
     else:
-        replacement = newline.join([b"    env_file:", b"      - " + value, b"      - ./vllm.env"])
+        replacement = newline.join([b"    env_file:", b"      - " + value, b"      - ./" + filename.encode()])
     return override[:field.start()] + replacement + override[field.end():]
 
 
-def enable_egress(override: bytes) -> bytes:
+def enable_egress(override: bytes, env_files: tuple[str, ...] = (VLLM_ENV,)) -> bytes:
     if b"pdf_egress" not in override:
         override, count = re.subn(
             rb"(?m)^    networks:[ \t]*\[[ \t]*pdf_only[ \t]*\][ \t]*\r?$",
@@ -363,13 +385,38 @@ def enable_egress(override: bytes) -> bytes:
             b"networks:\n  pdf_egress:\n    name: s3dyeh-pdf-egress\n    driver: bridge", override,
         )
         require(count == 1, "Expected the PDF networks section in the override")
-    return include_vllm_env(override)
+    for filename in env_files:
+        override = include_env_file(override, filename)
+    return override
+
+
+def external_nuqta_env(settings: dict) -> tuple[str, ...]:
+    book = settings.get("ocr", {}).get("arabicBook", {})
+    base = book.get("apiBase")
+    require(isinstance(base, str) and bool(base.strip()), "Configure the external Nuqta API endpoint")
+    url = urlsplit(base)
+    require(url.scheme in {"https", "http"} and bool(url.hostname) and not url.username and not url.password
+            and not url.query and not url.fragment and bool(book.get("modelId")) and bool(book.get("revision")),
+            "Configure the external Nuqta API endpoint, modelId and revision")
+    require(book.get("apiDialect", "llama.cpp") in {"llama.cpp", "vllm"}, "Invalid external Nuqta API dialect")
+    require(type(book.get("checkSlots", True)) is bool, "Invalid external Nuqta slot-check setting")
+    key = book.get("apiKeyEnv")
+    if key is None:
+        return ()
+    require(isinstance(key, str) and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)), "Invalid Nuqta API key environment name")
+    env = RUNTIME / NUQTA_ENV
+    require(env.is_file(), f"Configure {NUQTA_ENV} with the Nuqta API key")
+    if os.name != "nt":
+        require(not env.stat().st_mode & 0o077, f"Restrict {NUQTA_ENV} to mode 600")
+    require(any(line.startswith(key + "=") and line.split("=", 1)[1].strip()
+                for line in env.read_text(encoding="utf-8").splitlines()), f"Configure {key} in {NUQTA_ENV}")
+    return (NUQTA_ENV,)
 
 
 def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
     override = RUNTIME / OVERRIDE
     digest = validate(override, old)
-    base_config = NUQTA_CONFIG if (RUNTIME / NUQTA_CONFIG).is_file() else MODEL_CONFIG
+    base_config = next((name for name in (EXTERNAL_NUQTA_CONFIG, NUQTA_CONFIG, MODEL_CONFIG) if (RUNTIME / name).is_file()), MODEL_CONFIG)
     config = RUNTIME / base_config
     require(config.is_file(), f"Upload the versioned model bundle and {base_config} before staging")
     settings = json.loads(config.read_bytes())
@@ -378,6 +425,8 @@ def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
         require(book.get("apiBase") == "http://nuqta-ocr:8080/v1" and book.get("modelId") == "nuqta-arabic-ocr-4b",
                 "Run deploy/nuqta/prepare.sh to configure the pinned Nuqta 4B service")
         verify_nuqta()
+    if base_config == EXTERNAL_NUQTA_CONFIG:
+        external_nuqta_env(settings)
     local = settings.get("local", {})
     require(
         local.get("modelDirectory") == f"/models/{MODEL_DIRECTORY}"
@@ -385,7 +434,7 @@ def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
         "The versioned configuration must select the LayoutV4 and table model directories",
     )
     model_dir = RUNTIME / "models" / MODEL_DIRECTORY
-    for name in (MODELS[:2] if base_config == NUQTA_CONFIG else MODELS):
+    for name in (MODELS[:2] if base_config in NUQTA_CONFIGS else MODELS):
         require((model_dir / name).is_file() and (model_dir / name).stat().st_size > 0, "Missing ONNX file " + name)
     require("PP-DocLayoutV4" in (model_dir / "layout.yml").read_text(encoding="utf-8"), "Expected PP-DocLayoutV4")
     for name in ("table_visual.onnx", "model_config.json"):
@@ -408,8 +457,12 @@ def stage(rev: str, tag: str, old: str, old_id: str) -> Path:
     require(count == 1 or (
         count == 0 and f"./{config_name}:/app/config.json:ro".encode() in after
     ), "Expected the PDF configuration mount in the override")
-    if config_name in VLLM_CONFIGS:
-        after = enable_egress(after)
+    if config_name in EGRESS_CONFIGS:
+        candidate = json.loads((RUNTIME / config_name).read_bytes())
+        env_files = (VLLM_ENV,) if config_name in VLLM_CONFIGS else ()
+        if config_name in EXTERNAL_NUQTA_CONFIGS:
+            env_files += external_nuqta_env(candidate)
+        after = enable_egress(after, env_files)
     folder = Path(tempfile.mkdtemp(prefix="release-", dir=RUNTIME / "updates"))
     save(folder / "before.yml", before)
     save(folder / "after.yml", after)

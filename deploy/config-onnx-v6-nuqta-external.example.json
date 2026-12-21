@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "local": {
+    "modelDirectory": "/models/layout-v4",
+    "modelRevision": "sha256:3cfe68797615df2fa24ec132a59a0650bf5ad5ebcea73191cf8a5dbc4f138b37",
+    "tableStructureDirectory": "/models/layout-v4/table-structure-v6",
+    "onnxProvider": "CPUExecutionProvider"
+  },
+  "ocr": {
+    "resolveBlankPages": true,
+    "arabicBook": {
+      "apiBase": "https://ocr.example.com/v1",
+      "apiDialect": "llama.cpp",
+      "apiKeyEnv": "NUQTA_API_KEY",
+      "modelId": "nuqta-arabic-ocr-4b",
+      "revision": "replace-with-deployed-model-revision",
+      "checkSlots": false,
+      "timeout": 600,
+      "cacheDirectory": "/tmp/s3dyeh-nuqta-cache",
+      "tableCells": true
+    }
+  },
+  "vllm": {
+    "enabled": false
+  }
+}

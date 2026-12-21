@@ -134,6 +134,7 @@ def extract_with_recovery(
     retry_failed: bool = False, native_series: Callable[[int], bool] | None = None, force_nuqta: bool = False,
     on_ocr_progress: Callable[[int, int], None] | None = None,
     nuqta_run: NuqtaRun | None = None,
+    review_native_artwork: bool = False,
 ) -> dict[str, Any]:
     """Recover text only. The caller handles symbols once, after layout and OCR."""
     deadline = monotonic() + PDF_PARSE_TIMEOUT_SECONDS - _LOCAL_RETURN_MARGIN_SECONDS
@@ -143,7 +144,7 @@ def extract_with_recovery(
         if not native.get("ok"):
             return native
         return _recover_nuqta_pages(path, native, runtime, force=force_nuqta, on_ocr_progress=on_ocr_progress,
-                                    run=nuqta_run or NuqtaRun())
+                                    run=nuqta_run or NuqtaRun(), review_native_artwork=review_native_artwork)
     local_ready = bool(config_path() and runtime.local_model_dir and runtime.local_model_revision
                        and all((Path(runtime.local_model_dir) / name).is_file() for name in OCR_FILES))
     native = extract_pdf(path, max_pages=max_pages, start_page=start_page,
@@ -207,8 +208,24 @@ def extract_with_recovery(
     return result
 
 
+def _native_artwork_overlay(page: pymupdf.Page, units: list[dict]) -> bool:
+    """Distinguish authored artwork with visible text from a scan with a native folio."""
+    from .extract import _BODY_END_RATIO, _BODY_START_RATIO
+    from .visual_pages import _MIN_VISUAL_DRAWINGS
+
+    body = page.cropbox.height
+    text_blocks = [unit for unit in units if unit.get("extractionMethod") in {"pymupdf", "s3dyeh-rtl"}
+                   and any(char.isalpha() for char in unit["textContent"])
+                   and (box := unit["locatorJson"].get("bbox"))
+                   and body * _BODY_START_RATIO < (box[1] + box[3]) / 2 < body * _BODY_END_RATIO]
+    if len(text_blocks) >= 2:
+        return True
+    return len(page.get_cdrawings()) >= _MIN_VISUAL_DRAWINGS
+
+
 def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime, *, force: bool,
-                         on_ocr_progress: Callable[[int, int], None] | None = None, run: NuqtaRun) -> dict[str, Any]:
+                         on_ocr_progress: Callable[[int, int], None] | None = None, run: NuqtaRun,
+                         review_native_artwork: bool = False) -> dict[str, Any]:
     from .nuqta_primary import read_scan_page
 
     plans = {plan["page"]: plan for plan in native.get("pageProcessing", [])}
@@ -221,6 +238,10 @@ def _recover_nuqta_pages(path: Path, native: dict[str, Any], runtime: PdfRuntime
             number = row["page"]
             plan = plans.get(number, {})
             if plan.get("route") == "blank" or (not force and number not in unresolved):
+                continue
+            if not force and review_native_artwork and plan.get("route") == "overlay" \
+                    and _native_artwork_overlay(pdf[number - 1], by_page[number]):
+                plan["recovery"] = "native_artwork_visual_review"
                 continue
             if on_ocr_progress:
                 on_ocr_progress(number, 0)

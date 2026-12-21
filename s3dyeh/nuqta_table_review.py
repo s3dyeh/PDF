@@ -11,7 +11,7 @@ from time import perf_counter
 import pymupdf
 
 from .digits import normalize_digits, numeric_literal, printed_numeric_ink
-from .nuqta_cells import NuqtaCellReader, _number_key, _text_key
+from .nuqta_cells import _number_key, _text_key
 from .nuqta_page_reader import NuqtaRun, read_page
 from .pdf import Page, Table
 from .runtime import PdfRuntime
@@ -129,16 +129,12 @@ def review_table_page(native: pymupdf.Page, page: Page, runtime: PdfRuntime, *, 
               "Do not infer values. Return only one JSON array of transcription strings in exactly the order of the listed "
               "identifiers. Use an empty string for unreadable cells and never omit an entry.\n" + "\n".join(specs))
     max_tokens = min(2048, 64 + 20 * len(expected))
-    reading_status = None
-    if primary:
-        reading = read_page(image, runtime, max_tokens, run=run, prompt=prompt,
-                            validator=lambda text: bool(_response(text, expected)))
-        raw = reading.text if reading.complete else ""
-        calls, available, reading_status = reading.calls, not (run and run.blocked_reason), reading.reason
-    else:
-        reader = NuqtaCellReader(replace(runtime, arabic_book_timeout=min(runtime.arabic_book_timeout, _REVIEW_TIMEOUT)))
-        raw = reader._read(image, prompt, max_tokens)
-        calls, available = reader.calls, reader.available
+    run = run or NuqtaRun()
+    review_runtime = runtime if primary else replace(runtime, arabic_book_timeout=min(runtime.arabic_book_timeout, _REVIEW_TIMEOUT))
+    reading = read_page(image, review_runtime, max_tokens, run=run, prompt=prompt,
+                        validator=lambda text: bool(_response(text, expected)))
+    raw = reading.text if reading.complete else ""
+    calls, available, reading_status = reading.calls, not run.blocked_reason, reading.reason
     readings = _response(raw, expected)
     replacements = {}
     confirmed = proposed = 0

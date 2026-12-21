@@ -99,25 +99,30 @@ for page in result.pages:
     print(page.page_idx + 1, page.status, page.processing)
 ```
 
-Page ranges use one-based physical page numbers. The Python `page_idx` is zero-based. Use `ocr_mode="txt"` for native text or `ocr_mode="ocr"` to force configured local OCR.
+Page ranges use one-based physical page numbers. The Python `page_idx` is zero-based. Use `ocr_mode="txt"` for native text or `ocr_mode="ocr"` to force the configured OCR backend.
 
 ### Arabic book OCR with Nuqta 4B
 
-For scanned Arabic books with dense diacritics, configure the persistent Nuqta 4B service in the PDF runtime JSON. The library recognizes page-shaped book scans, reads the original text and independently checks printed leading identifiers with its Arabic-book digit model. The existing table and native-text routes remain available for other inputs.
+Configure a running Nuqta 4B multimodal service on your network or an external host in the PDF runtime JSON. The service keeps the model in memory and accepts OpenAI-compatible chat completions with images. Native PDF text, LayoutV4 and the V6 table structure model handle digital documents. Nuqta supplies OCR for scanned pages and VLLM can review complex native artwork.
 
 ```json
 {
-  "apiBase": "http://nuqta-ocr:8080/v1",
+  "apiBase": "https://ocr.example.com/v1",
+  "apiDialect": "llama.cpp",
+  "apiKeyEnv": "NUQTA_API_KEY",
   "modelId": "nuqta-arabic-ocr-4b",
   "revision": "4b464825e9cd34d0a03de04d9905136f8f3d0401:Q4_K_M:mmproj-f16",
-  "timeout": 900,
+  "checkSlots": false,
+  "timeout": 600,
   "cacheDirectory": "/tmp/s3dyeh-nuqta-cache"
 }
 ```
 
-Place this object under `ocr.arabicBook` in the existing runtime configuration. For direct offline execution, use `executable`, `model` and `visionProjection` paths in that same object, with optional `threads`, `gpuLayers` and `gpuVision` settings. The server backend avoids loading the model anew for every page. Production setup is described in [deploy/UPDATE.md](deploy/UPDATE.md).
+Place this object under `ocr.arabicBook` in the existing runtime configuration. Set the exact service model identifier and the deployed model revision. Provide the optional bearer token through the environment variable named by `apiKeyEnv`. Use `apiDialect: "llama.cpp"` with llama-server or `apiDialect: "vllm"` with the vLLM OpenAI-compatible server. Enable `checkSlots` for a llama-server that exposes its slot endpoint. The local CLI backend can be configured explicitly with `executable`, `model` and `visionProjection`. Production setup is described in [deploy/UPDATE.md](deploy/UPDATE.md).
 
-For tables, the local structure and source geometry continue to determine rows, columns and merged cells. Nuqta OCR is invoked for uncertain printed cell content when configured, using an isolated source crop of that exact cell. A matching local candidate or two consistent isolated readings can recover a weak cell, and unresolved readings retain their review status. The optional `ocr.arabicBook.tableCells` setting defaults to `true`.
+For scanned tables, local geometry establishes rows, columns and merged cells. Nuqta reads groups of occupied cells in bounded structured requests, including a grouped retry for incomplete or suspicious values. The library retains the original cell positions and flags unresolved values. The optional `ocr.arabicBook.tableCells` setting defaults to `true` for additional table review. A completed OCR cache is keyed by the source pixels, model revision and decoding mode.
+
+To check the remote model and authentication without uploading a document, run `s3dyeh doctor --config config.json --check-nuqta` and inspect `arabic_book.service_available`.
 
 | Tier | Processing policy |
 | --- | --- |

@@ -57,6 +57,8 @@ def test_nuqta_cannot_override_a_confirmed_number_without_local_candidate(monkey
 
 
 def test_nuqta_reads_damaged_native_label_without_changing_v6_span(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh import nuqta_page_reader
+
     original_read = table_structure.read_cell
 
     def damaged(glyphs: list) -> str:
@@ -66,13 +68,13 @@ def test_nuqta_reads_damaged_native_label_without_changing_v6_span(monkeypatch: 
     monkeypatch.setattr(table_structure, "read_cell", damaged)
     calls = []
 
-    def model(image: bytes, runtime: PdfRuntime, *, prompt: str, max_tokens: int) -> str:
+    def model(image: bytes, runtime: PdfRuntime, max_tokens: int, callback: object, *, prompt: str) -> nuqta_page_reader.Reading:
         calls.append(image)
         assert runtime.arabic_book_timeout <= 90
-        return json.dumps(["Category" if key == "T1R1C1" else grid.cells[int(r) - 1][int(c) - 1]
-                           for key, r, c in re.findall(r"(T1R(\d+)C(\d+))", prompt)])
+        return nuqta_page_reader.Reading(json.dumps(["Category" if key == "T1R1C1" else grid.cells[int(r) - 1][int(c) - 1]
+                           for key, r, c in re.findall(r"(T1R(\d+)C(\d+))", prompt)]), True, "stop")
 
-    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
     with pymupdf.open() as document:
         page = document.new_page(width=250, height=120)
         for x, y, text in [(15, 22, "Category"), (110, 22, "2025"), (175, 22, "2026"),
@@ -94,6 +96,8 @@ def test_nuqta_reads_damaged_native_label_without_changing_v6_span(monkeypatch: 
 
 
 def test_nuqta_reads_multiple_tables_with_one_source_image_and_keeps_local_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh import nuqta_page_reader
+
     cells = [["Item", "2024", "2025"], ["A", "", "20"], ["B", "30", "40"], ["C", "50", "60"]]
     position = [100, 60, 120, 70]
     first = Table(1, "first", (10, 10, 200, 100), "", cells, 1, [["Item"], ["2024"], ["2025"]], "a.csv",
@@ -102,7 +106,7 @@ def test_nuqta_reads_multiple_tables_with_one_source_image_and_keeps_local_posit
                    ocr_unverified_cells=[[1, 1]], ocr_candidates={"1:1": {"values": ["11.2"], "bbox": position}})
     calls = []
 
-    def model(image: bytes, runtime: PdfRuntime, *, prompt: str, max_tokens: int) -> str:
+    def model(image: bytes, runtime: PdfRuntime, max_tokens: int, callback: object, *, prompt: str) -> nuqta_page_reader.Reading:
         calls.append(prompt)
         values = []
         for key, t, r, c in re.findall(r"(T(\d+)R(\d+)C(\d+))", prompt):
@@ -110,9 +114,9 @@ def test_nuqta_reads_multiple_tables_with_one_source_image_and_keeps_local_posit
             if t == "2" and (r, c) != ("2", "2"):
                 value = "9999"
             values.append(value)
-        return json.dumps(values)
+        return nuqta_page_reader.Reading(json.dumps(values), True, "stop")
 
-    monkeypatch.setattr(nuqta_cells, "_read_book_server", model)
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
     with pymupdf.open() as document:
         source = document.new_page(width=250, height=220)
         result = review_table_page(source, Page(0, "", "needs_ocr", [first, second]), _runtime())

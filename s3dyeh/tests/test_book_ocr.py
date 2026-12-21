@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
+
 import numpy as np
 import pymupdf
 import pytest
@@ -53,10 +56,8 @@ def test_book_server_uses_exact_configured_large_model(monkeypatch: pytest.Monke
 
     calls = []
 
-    def response(url: str, timeout: int, payload: dict | None = None) -> dict:
-        calls.append((url, timeout, payload))
-        if url.endswith("/health"):
-            return {"status": "ok"}
+    def response(url: str, timeout: int, payload: dict | None = None, *, headers: dict | None = None) -> dict:
+        calls.append((url, timeout, payload, headers))
         if url.endswith("/models"):
             return {"data": [{"id": "nuqta-arabic-ocr-4b"}]}
         pytest.fail(f"Unexpected health request {url}")
@@ -73,6 +74,30 @@ def test_book_server_uses_exact_configured_large_model(monkeypatch: pytest.Monke
     assert runtime.arabic_book_enabled and book_ocr.check_book_server(runtime)
     assert book_ocr._read_book_server(b"image", runtime) == "النص العربي المشكول"
     assert calls[-1][0].endswith("/models")
+
+
+def test_external_health_uses_only_authenticated_model_listing(monkeypatch: pytest.MonkeyPatch,
+                                                               pdf_runtime_config: Callable[..., Path]) -> None:
+    from s3dyeh.runtime import diagnostics, load_pdf_runtime
+
+    config = pdf_runtime_config(ocr={"arabicBook": {"apiBase": "https://ocr.example.test/nuqta/v1", "modelId": "remote-nuqta",
+                                                   "apiKeyEnv": "NUQTA_TEST_KEY", "apiDialect": "vllm", "revision": "test"}})
+    runtime = load_pdf_runtime()
+    assert runtime.arabic_book_api_dialect == "vllm" and not runtime.arabic_book_check_slots
+    monkeypatch.delenv("NUQTA_TEST_KEY", raising=False)
+    monkeypatch.setattr(book_ocr, "_json_request", lambda *a, **k: pytest.fail("request without configured key"))
+    assert not book_ocr.check_book_server(runtime)
+    monkeypatch.setenv("NUQTA_TEST_KEY", "test-token")
+
+    def response(url: str, timeout: int, *, headers: dict) -> dict:
+        assert url == "https://ocr.example.test/nuqta/v1/models"
+        assert headers == {"Authorization": "Bearer test-token"}
+        return {"data": [{"id": "remote-nuqta"}]}
+
+    monkeypatch.setattr(book_ocr, "_json_request", response)
+    assert book_ocr.check_book_server(runtime)
+    reported = diagnostics(config, check_nuqta=True)["arabic_book"]
+    assert reported["service_available"] and reported["key_available"] and reported["backend"] == "server"
 
 
 def test_book_ocr_complete_pages_are_retrievable_with_ocr_confidence() -> None:

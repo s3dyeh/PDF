@@ -12,6 +12,52 @@ from s3dyeh import parse, pipeline
 from s3dyeh.extract import _unit
 
 
+def test_native_artwork_overlays_are_deferred_to_visual_review_with_vllm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path],
+) -> None:
+    from s3dyeh import nuqta_primary
+
+    source = tmp_path / "artwork-and-scan.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=250, height=300)
+        image.insert_text((25, 150), "Scanned source content")
+        pixmap = image.get_pixmap()
+        cover = document.new_page(width=250, height=300)
+        cover.insert_image(cover.rect, pixmap=pixmap)
+        cover.insert_text((30, 100), "Culture statistics")
+        cover.insert_text((30, 180), "September 2026")
+        scan = document.new_page(width=250, height=300)
+        scan.insert_image(scan.rect, pixmap=pixmap)
+        scan.insert_text((100, 285), "2")
+        contact = document.new_page(width=250, height=300)
+        contact.insert_image(contact.rect, pixmap=pixmap)
+        contact.insert_text((100, 285), "3")
+        for i in range(30):
+            contact.draw_rect((30 + i, 70, 31 + i, 75), color=None, fill=(0, .2, .5))
+        document.save(source)
+    pdf_runtime_config(ocr={"arabicBook": {
+        "apiBase": "http://nuqta-ocr:8080/v1", "modelId": "nuqta-arabic-ocr-4b", "revision": "test",
+    }})
+    calls = []
+
+    def read_scan(page: pymupdf.Page, *args: object, **kwargs: object) -> tuple[list[dict], dict, bool]:
+        calls.append(page.number + 1)
+        return [], {"status": "needs_review", "calls": 1}, False
+
+    monkeypatch.setattr(nuqta_primary, "read_scan_page", read_scan)
+    result = pipeline.extract_with_recovery(source, review_native_artwork=True)
+    assert calls == [2]
+    assert [p.get("recovery") for p in result["pageProcessing"]] == [
+        "native_artwork_visual_review", "incomplete", "native_artwork_visual_review",
+    ]
+    assert result["needsVlmPages"] == [1, 2, 3]
+    assert any(u["textContent"] == "Culture statistics" for u in result["units"])
+
+    calls.clear()
+    pipeline.extract_with_recovery(source)
+    assert calls == [1, 2, 3]
+
+
 def test_nuqta_is_the_only_ocr_engine_for_scans_and_failure_stays_for_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path],
 ) -> None:

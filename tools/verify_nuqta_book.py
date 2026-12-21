@@ -22,15 +22,15 @@ def _iou(first: list[float], second: list[float]) -> float:
     return intersection / union if union else 0.0
 
 
-def _position_matches(actual: list[float], reference: list[float], *, cell_bounds: bool) -> bool:
-    if not cell_bounds:
-        return _iou(actual, reference) >= .8
+def _position_overlap(actual: list[float], reference: list[float], *, cell_bounds: bool) -> float:
     ink, cell = pymupdf.Rect(actual), pymupdf.Rect(reference)
-    return bool(ink.get_area() and (ink & cell).get_area() >= .8 * ink.get_area())
+    # A previous OCR revision may have retained extra rule or whitespace pixels in its ink box.
+    area = ink.get_area() if cell_bounds else min(ink.get_area(), cell.get_area())
+    return (ink & cell).get_area() / area if area else 0.0
 
 
 def _compare(doc: ParseResult, reference: list[dict]) -> dict:
-    """Measure reference agreement by physical table, row and column, even if tables are omitted."""
+    """Match values one-to-one by physical coordinates, including grids with added section rows."""
     expected = {page["page"]: page["tables"] for page in reference}
     counters = {"reference_tables": 0, "matched_tables": 0, "reference_full_tables": 0, "exact_cell_matrices": 0,
                 "exact_header_paths": 0, "reference_numeric_positions": 0, "matching_numeric_positions": 0,
@@ -55,21 +55,31 @@ def _compare(doc: ParseResult, reference: list[dict]) -> dict:
                 counters["reference_full_tables"] += 1
                 counters["exact_cell_matrices"] += table.cells == ref["cells"]
                 counters["exact_header_paths"] += table.column_header_paths == ref.get("columnHeaderPaths", [])
-            for position, bbox in ref.get("valueBoxes", {}).items():
-                actual = table.value_boxes.get(position)
-                if not actual or not _position_matches(actual, bbox, cell_bounds=ref.get("value_box_kind") == "cell"):
+            reference_boxes = ref.get("valueBoxes", {})
+            position_matches = sorted((_position_overlap(actual_box, reference_box, cell_bounds=ref.get("value_box_kind") == "cell"),
+                                       actual_position, reference_position)
+                                      for actual_position, actual_box in table.value_boxes.items()
+                                      for reference_position, reference_box in reference_boxes.items())
+            used_positions = set()
+            assigned_positions = set()
+            for score, actual_position, reference_position in reversed(position_matches):
+                if score < .8 or actual_position in used_positions or reference_position in assigned_positions:
                     continue
+                used_positions.add(actual_position)
+                assigned_positions.add(reference_position)
                 counters["matching_numeric_positions"] += 1
-                r, c = map(int, position.split(":"))
-                if r >= len(table.cells) or c >= len(table.cells[r]):
+                r, c = map(int, actual_position.split(":"))
+                rr, cc = map(int, reference_position.split(":"))
+                if r >= len(table.cells) or c >= len(table.cells[r]) or rr >= len(ref["cells"]) or cc >= len(ref["cells"][rr]):
                     continue
-                actual_text, reference_text = table.cells[r][c], ref["cells"][r][c]
+                actual_text, reference_text = table.cells[r][c], ref["cells"][rr][cc]
                 same_literal = _number_key(actual_text) == _number_key(reference_text) is not None
                 same_value = literal_number(actual_text) == literal_number(reference_text) is not None
                 counters["matching_position_and_literal"] += same_literal
                 counters["matching_position_and_value"] += same_value or same_literal
     total = counters["reference_numeric_positions"]
-    return {**counters, "position_and_value_agreement": counters["matching_position_and_value"] / total if total else None,
+    return {**counters, "position_agreement": counters["matching_numeric_positions"] / total if total else None,
+            "position_and_value_agreement": counters["matching_position_and_value"] / total if total else None,
             "position_and_literal_agreement": counters["matching_position_and_literal"] / total if total else None}
 
 

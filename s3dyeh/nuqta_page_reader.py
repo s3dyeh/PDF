@@ -98,7 +98,8 @@ def _closed_tables(text: str) -> bool:
 
 
 def _server_read(image: bytes, runtime: PdfRuntime, max_tokens: int,
-                 on_text: Callable[[int], None] | None = None, *, prompt: str = MARKDOWN_PROMPT) -> Reading:
+                 on_text: Callable[[int], None] | None = None, *, prompt: str = MARKDOWN_PROMPT,
+                 response_schema: dict | None = None) -> Reading:
     if blocked := _wait_for_slot(runtime, on_text):
         return Reading("", False, blocked, 0)
     if not runtime.arabic_book_api_base:
@@ -111,6 +112,8 @@ def _server_read(image: bytes, runtime: PdfRuntime, max_tokens: int,
                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image).decode("ascii")}},
                    {"type": "text", "text": prompt},
                ]}]}
+    if response_schema is not None:
+        payload["response_format"] = {"type": "json_schema", "schema": response_schema}
     connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     deadline = monotonic() + runtime.arabic_book_timeout
     connection = connection_type(url.hostname, url.port, timeout=runtime.arabic_book_timeout)
@@ -226,10 +229,11 @@ def _read_events(response: http.client.HTTPResponse, sock: socket | None, timeou
 
 def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Callable[[int], None] | None = None,
               run: NuqtaRun | None = None, *, prompt: str = MARKDOWN_PROMPT,
-              validator: Callable[[str], bool] | None = None) -> Reading:
+              validator: Callable[[str], bool] | None = None, response_schema: dict | None = None) -> Reading:
     """Cache complete responses and respect the document's service availability."""
     try:
-        cached = book_cache_path(runtime, image, prompt=prompt, max_tokens=max_tokens)
+        cache_prompt = prompt if response_schema is None else prompt + "\n" + json.dumps(response_schema, sort_keys=True)
+        cached = book_cache_path(runtime, image, prompt=cache_prompt, max_tokens=max_tokens)
     except OSError:
         cached = None
     if cached is not None:
@@ -244,8 +248,12 @@ def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Calla
     if run and run.blocked_reason:
         return Reading("", False, run.blocked_reason, 0)
     if runtime.arabic_book_api_base:
-        result = (_server_read(image, runtime, max_tokens, on_text) if prompt == MARKDOWN_PROMPT
-                  else _server_read(image, runtime, max_tokens, on_text, prompt=prompt))
+        if response_schema is not None:
+            result = _server_read(image, runtime, max_tokens, on_text, prompt=prompt, response_schema=response_schema)
+        elif prompt != MARKDOWN_PROMPT:
+            result = _server_read(image, runtime, max_tokens, on_text, prompt=prompt)
+        else:
+            result = _server_read(image, runtime, max_tokens, on_text)
     else:
         paths = (runtime.arabic_book_executable, runtime.arabic_book_model, runtime.arabic_book_projection)
         if not all(path and Path(path).is_file() for path in paths):

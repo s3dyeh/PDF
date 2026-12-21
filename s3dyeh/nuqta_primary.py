@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
@@ -20,6 +20,7 @@ from .documents import _Builder, _grid
 from .extract import _unit
 from .layout import Layout, Region
 from .nuqta_cells import _number_key
+from .nuqta_grouped import read_grouped, source_rows
 from .nuqta_page_reader import NuqtaRun, read_page
 from .runtime import LAYOUT_FILES, PdfRuntime
 from .scanned_tables import _period, _raster_regions, scan_grid
@@ -62,6 +63,7 @@ class Grid:
     numeric: set[int]
     ink: dict[tuple[int, int], list[float]]
     source: str
+    label_rows: set[int] = field(default_factory=set)
 
     @property
     def bounds(self) -> pymupdf.Rect:
@@ -84,14 +86,15 @@ def _structure(runtime: PdfRuntime) -> TableStructureModel | None:
 
 
 def _geometry(page: pymupdf.Page, box: pymupdf.Rect, model: TableStructureModel | None,
-              expected: ReadingTable | None = None) -> Grid | None:
+              expected: ReadingTable | None = None, *, include_label_rows: bool = False) -> Grid | None:
     box = (box + (-2, -2, 2, 2)) & page.rect
     if box.is_empty:
         return None
     scale = min(4.0, 2200 / max(box.width, box.height))
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=box, colorspace=pymupdf.csGRAY, alpha=False)
     gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
-    ruled = scan_grid(gray, scale)
+    label_rows: set[int] = set()
+    ruled = scan_grid(gray, scale, include_label_rows=include_label_rows, label_rows=label_rows)
     ruled_shape = (len(ruled[2]) - 1, len(ruled[1]) - 1) if ruled else None
     needs_v6 = not ruled or expected is None or bool(expected.spans) or ruled_shape != expected.shape
     prediction = model.predict(page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=box,
@@ -144,7 +147,15 @@ def _geometry(page: pymupdf.Page, box: pymupdf.Rect, model: TableStructureModel 
             if len(xx) >= 4:
                 ink[r, c] = [(pix.x + left + int(xx.min())) / scale, (pix.y + top + int(yy.min())) / scale,
                              (pix.x + left + int(xx.max()) + 1) / scale, (pix.y + top + int(yy.max()) + 1) / scale]
-    return Grid([(pix.x + x) / scale for x in xs], [(pix.y + y) / scale for y in ys], headers, spans, numeric, ink, source)
+    if not use_ruled:
+        label_rows.clear()
+    if label_rows:
+        heights = [bounds[3] - bounds[1] for (r, c), bounds in ink.items() if c in numeric and r not in label_rows]
+        if heights:
+            minimum = .55 * float(np.median(heights))
+            ink = {position: bounds for position, bounds in ink.items() if not (
+                position[0] in label_rows and position[1] in numeric and bounds[3] - bounds[1] < minimum)}
+    return Grid([(pix.x + x) / scale for x in xs], [(pix.y + y) / scale for y in ys], headers, spans, numeric, ink, source, label_rows)
 
 
 def _markdown_elements(raw: str) -> tuple[list[str | ReadingTable], bool]:
@@ -471,9 +482,79 @@ def _recover_missing_tables(page: pymupdf.Page, runtime: PdfRuntime, elements: l
     return merged, detail
 
 
+def _read_structure_page(page: pymupdf.Page, runtime: PdfRuntime, regions: list[Region],
+                         table_regions: list[Region], grids: list[Grid | None], model: TableStructureModel | None,
+                         layout_inferred: bool, on_text: Callable[[int], None] | None,
+                         run: NuqtaRun, started: float) -> tuple[list[dict], dict, bool]:
+    """Install OCR strings into locally determined cells without interpreting model-generated table markup."""
+    unresolved = [region.box for region, grid in zip(table_regions, grids, strict=True) if grid is None]
+    rows = source_rows(page, grids, unresolved, [region.box for region in table_regions])
+    reading = read_grouped(rows, runtime, run, on_text)
+    matrices = {i: [["" for _ in range(grid.shape[1])] for _ in range(grid.shape[0])]
+                for i, grid in enumerate(grids) if grid is not None}
+    units = []
+    number = page.number + 1
+    for row in rows:
+        values = reading.values.get(row.key)
+        if values is None:
+            continue
+        if row.table is not None and row.row is not None:
+            for column, value in zip(row.columns, values, strict=True):
+                matrices[row.table][row.row][column] = value
+        elif values and values[0].strip():
+            locator = f"page:{number}:nuqta-text:{row.key}"
+            text = values[0]
+            heading = re.fullmatch(r"#{1,6}[ \t]+(.+)", text)
+            unit = _unit(locator, locator, heading[1] if heading else text, extraction_method="s3dyeh-nuqta-page",
+                         page=number, bounds=list(row.bounds * page.derotation_matrix))
+            if heading or any(r.label in {"doc_title", "paragraph_title", "figure_title"} and
+                              (r.box & row.bounds).get_area() > .7 * row.bounds.get_area() for r in regions):
+                unit["locatorJson"]["kind"] = "paragraph_title"
+            units.append(unit)
+
+    complete = len(reading.values) == len(rows) and not unresolved
+    prior = None
+    for i, grid in enumerate(grids):
+        if grid is None:
+            continue
+        unit, accepted = _table_unit(page, grid, matrices[i], i + 1, prior)
+        if unit is not None:
+            checks = [{k: v for k, v in check.items() if k != "table"}
+                      for check in reading.numeric_checks if check["table"] == i]
+            if checks:
+                meta = unit["locatorJson"]
+                meta.setdefault("ocrCrossChecks", []).extend(checks)
+                uncertain = {tuple(cell) for cell in meta.get("ocrUnverifiedCells", [])}
+                uncertain.update((check["row"], check["column"]) for check in checks)
+                meta["ocrUnverifiedCells"] = [list(cell) for cell in sorted(uncertain)]
+                meta["requiresReview"] = True
+                accepted = False
+            units.append(unit)
+            if unit["locatorJson"]["headerRowCount"]:
+                prior = unit
+        complete = complete and accepted
+
+    units.sort(key=lambda unit: (unit["locatorJson"].get("bbox", [0, 0])[1], unit["locatorJson"].get("bbox", [0, 0])[0]))
+    complete = complete and bool(units)
+    plan = {"status": "completed" if complete else "needs_review", "mode": "grouped_cells", "calls": reading.calls,
+            "tables_detected": len(table_regions), "tables_extracted": sum("cells" in unit["locatorJson"] for unit in units),
+            "model_revision": model.revision if model and any(grid and "v6" in grid.source for grid in grids) else None,
+            "geometry_sources": [grid.source for grid in grids if grid],
+            "reading_status": reading.reason, "cache_hit": reading.calls == 0 and bool(reading.cache_hits) and len(reading.values) == len(rows),
+            "input_pixels": reading.pixels, "sparse_page": False, "layout_inferred": layout_inferred,
+            "rows_requested": len(rows), "rows_read": len(reading.values), "grouped_batches": reading.batches,
+            "numeric_rereads": len(reading.numeric_checks),
+            "unread_rows": [row.key for row in rows if row.key not in reading.values],
+            "unverified_locators": [u["locator"] for u in units if any(
+                (pymupdf.Rect(u["locatorJson"].get("bbox", [])) & box).get_area() > 0 for box in unresolved)],
+            "layout_regions": [{"label": r.label, "bbox": list(r.box), "score": r.score} for r in regions],
+            "elapsed_seconds": round(perf_counter() - started, 2)}
+    return units, plan, complete
+
+
 def read_scan_page(page: pymupdf.Page, runtime: PdfRuntime, on_text: Callable[[int], None] | None = None,
                    run: NuqtaRun | None = None) -> tuple[list[dict], dict, bool]:
-    """Read a scan once, with a bounded second attempt for missing OCR output or tables."""
+    """Use local geometry before OCR on table pages, and the native page reader on prose pages."""
     started = perf_counter()
 
     def render(pixels: int) -> tuple[bytes, int]:
@@ -486,8 +567,27 @@ def read_scan_page(page: pymupdf.Page, runtime: PdfRuntime, on_text: Callable[[i
             pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
         return pixmap.tobytes("png"), pixmap.width * pixmap.height
 
+    run = run or NuqtaRun()
+    if run.blocked_reason and not runtime.arabic_book_cache_dir:
+        regions = _raster_regions(page, [])
+        return [], {"status": "needs_review", "calls": 0, "tables_detected": len(regions), "tables_extracted": 0,
+                    "reading_status": run.blocked_reason, "cache_hit": False, "layout_inferred": False,
+                    "elapsed_seconds": round(perf_counter() - started, 2),
+                    "layout_regions": [{"label": r.label, "bbox": list(r.box), "score": r.score} for r in regions]}, False
+
+    layout = _layout(runtime)
+    regions = layout.regions(page) if layout else []
+    known = [r for r in regions if r.label == "table" and r.score >= .75]
+    table_regions = sorted(_raster_regions(page, known), key=lambda r: (r.box.y0, r.box.x0))
+    model = _structure(runtime) if table_regions else None
+    grids = [_geometry(page, region.box, model, include_label_rows=True) for region in table_regions]
+    if grids and all(grid is not None for grid in grids):
+        all_regions = [*regions, *(r for r in table_regions if r not in known)]
+        return _read_structure_page(page, runtime, all_regions, table_regions, grids, model, layout is not None,
+                                    on_text, run, started)
+
     cached_reading = None
-    if run and run.blocked_reason:
+    if run.blocked_reason:
         # Previously completed pages remain usable, but an unavailable service should not trigger another layout inference.
         if runtime.arabic_book_cache_dir:
             for pixels, tokens in ((2_400_000, 4096), (1_600_000, 4096), (1_000_000, 512), (1_000_000, 4096)):
@@ -503,11 +603,6 @@ def read_scan_page(page: pymupdf.Page, runtime: PdfRuntime, on_text: Callable[[i
                         "elapsed_seconds": round(perf_counter() - started, 2),
                         "layout_regions": [{"label": r.label, "bbox": list(r.box), "score": r.score} for r in regions]}, False
 
-    layout = _layout(runtime)
-    regions = layout.regions(page) if layout else []
-    known = [r for r in regions if r.label == "table" and r.score >= .75]
-    # A missing table in the OCR response must not suppress independently visible ruled frames.
-    table_regions = sorted(_raster_regions(page, known), key=lambda r: (r.box.y0, r.box.x0))
     text_regions = [r for r in regions if r.label in _TEXT_LABELS and r.score >= .4 and not r.box.is_empty]
     # Sparse title/cover pages benefit from the model's documented faster image size.
     small_text = [r for r in text_regions if r.box.get_area() < .25 * page.rect.get_area()]

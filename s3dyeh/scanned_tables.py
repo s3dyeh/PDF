@@ -52,7 +52,8 @@ def _bands(active: np.ndarray, gap: int = 3, minimum: int = 3) -> list[tuple[int
     return [(a, b) for a, b in result if b - a >= minimum]
 
 
-def scan_grid(gray: np.ndarray, scale: float) -> tuple[np.ndarray, list[int], list[int], set[int]] | None:
+def scan_grid(gray: np.ndarray, scale: float, *, include_label_rows: bool = False,
+              label_rows: set[int] | None = None) -> tuple[np.ndarray, list[int], list[int], set[int]] | None:
     """Locate column rules and recurring numeric baselines in a raster crop."""
     height, width = gray.shape
     ink = gray < 185
@@ -102,6 +103,42 @@ def scan_grid(gray: np.ndarray, scale: float) -> tuple[np.ndarray, list[int], li
     bands = [(a, b) for a, b in bands if b - a >= 0.38 * typical]
     if len(bands) < 2:
         return None
+    if include_label_rows and len(columns) < len(edges) - 1:
+        # The numeric baselines are a reliable axis even when section headings occupy only a wide stub.
+        # Add independent label lines in the gaps, keeping intersecting text together with its numeric row.
+        frame_rows = np.flatnonzero(horizontal[:, edges[0]:edges[-1]].sum(axis=1) >= .65 * (edges[-1] - edges[0]))
+        above = frame_rows[frame_rows <= bands[0][0]]
+        below = frame_rows[frame_rows >= bands[-1][1]]
+        top = int(above[0]) if above.size else max(0, bands[0][0] - round(typical))
+        bottom = int(below[-1]) + 1 if below.size else min(height, bands[-1][1] + round(typical))
+        label_projection = np.zeros(height, dtype=np.int32)
+        for col in set(range(len(edges) - 1)) - columns:
+            a, b = edges[col], edges[col + 1]
+            margin = max(2, round(scale))
+            label_projection += (clean[:, a + margin:b - margin] < 185).sum(axis=1)
+        label_projection[:top] = 0
+        label_projection[bottom:] = 0
+        labels = _bands(label_projection >= max(3, round(scale)), gap=max(2, round(.65 * scale)),
+                        minimum=max(3, round(.5 * scale)))
+        inserted = set()
+        for a, b in labels:
+            if b - a < .40 * typical:
+                continue
+            near = [i for i, (start, end) in enumerate(bands)
+                    if max(a, start) < min(b, end) or min(abs(a - end), abs(start - b)) < .18 * typical]
+            if len(near) == 1:
+                i = near[0]
+                previous = bands[i]
+                bands[i] = (min(a, previous[0]), max(b, previous[1]))
+                if previous in inserted:
+                    inserted.remove(previous)
+                    inserted.add(bands[i])
+            elif not near:
+                bands.append((a, b))
+                inserted.add((a, b))
+        bands.sort()
+        if label_rows is not None:
+            label_rows.update(i for i, band in enumerate(bands) if band in inserted)
     cuts = [
         max(0, bands[0][0] - round(typical)),
         *((a[1] + b[0]) // 2 for a, b in zip(bands, bands[1:])),

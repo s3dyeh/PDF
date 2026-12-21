@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import numpy as np
@@ -57,7 +58,7 @@ def test_raster_rules_recover_numeric_columns_and_baselines(open_stub: bool) -> 
         assert len(_raster_regions(page, [])) == 1
 
 
-def test_nuqta_primary_uses_raster_grid_coordinates_and_rejects_shifted_matrices(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nuqta_primary_uses_local_grid_and_rejects_wrong_box_counts(monkeypatch: pytest.MonkeyPatch) -> None:
     from s3dyeh import nuqta_page_reader
     from s3dyeh.nuqta_primary import read_scan_page
 
@@ -65,31 +66,31 @@ def test_nuqta_primary_uses_raster_grid_coordinates_and_rejects_shifted_matrices
     runtime = PdfRuntime(arabic_book_api_base="http://nuqta-ocr:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b")
     calls = []
 
-    def html_rows(rows: list[list[str]]) -> str:
-        return '<table dir="rtl">' + "".join("<tr>" + "".join(f"<td>{value}</td>" for value in row[::-1]) + "</tr>" for row in rows) + "</table>"
-
     def model(*args: object, **kwargs: object) -> nuqta_page_reader.Reading:
-        calls.append(1)
-        return nuqta_page_reader.Reading(html_rows(expected), True, "stop")
+        schema = kwargs["response_schema"]
+        calls.append(schema)
+        assert [item["minItems"] for item in schema["properties"].values()] == [4, 4, 4, 4]
+        return nuqta_page_reader.Reading(json.dumps(dict(zip(schema["required"], expected, strict=True))), True, "stop")
 
     monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
     monkeypatch.setattr(scanned_tables, "ArabicOCR", lambda *a, **k: pytest.fail("local cell OCR invoked"))
     with document:
         units, plan, complete = read_scan_page(document[0], runtime)
         table = next(u["locatorJson"] for u in units if "cells" in u["locatorJson"])
-        assert calls == [1] and plan["tables_extracted"] == 1 and complete
+        assert len(calls) == 1 and plan["tables_extracted"] == 1 and complete
+        assert plan["mode"] == "grouped_cells"
         assert table["cells"] == expected
         assert len(table["valueBoxes"]) == 9
         assert table["valueBoxes"]["1:1"][0] < table["valueBoxes"]["1:2"][0]
 
         monkeypatch.setattr(nuqta_page_reader, "_server_read", lambda *a, **k: nuqta_page_reader.Reading(
-            html_rows([row[:-1] for row in expected]), True, "stop"))
+            json.dumps(dict(zip(k["response_schema"]["required"], [row[:-1] for row in expected], strict=True))), True, "stop"))
         units, plan, complete = read_scan_page(document[0], runtime)
         assert not complete and plan["status"] == "needs_review"
-        assert units[0]["locatorJson"]["requiresReview"] and not units[0]["locatorJson"].get("valueBoxes")
+        assert not units and plan["rows_read"] == 0
 
 
-def test_nuqta_recovers_an_omitted_ruled_table_with_one_source_crop(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nuqta_recovers_only_the_omitted_row_in_one_grouped_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     from s3dyeh import nuqta_page_reader
     from s3dyeh.nuqta_primary import read_scan_page
 
@@ -99,18 +100,53 @@ def test_nuqta_recovers_an_omitted_ruled_table_with_one_source_crop(monkeypatch:
     def model(image: bytes, *args: object, **kwargs: object) -> nuqta_page_reader.Reading:
         with pymupdf.open("png", image) as png:
             image_sizes.append(png[0].rect.get_area())
+        keys = kwargs["response_schema"]["required"]
         if len(image_sizes) == 1:
-            return nuqta_page_reader.Reading("# Printed results", True, "stop")
-        rows = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in expected)
-        return nuqta_page_reader.Reading(f'<table dir="ltr">{rows}</table>', True, "stop")
+            assert len(keys) == 4
+            return nuqta_page_reader.Reading(json.dumps(dict(zip(keys[:3], expected[:3], strict=True))), True, "stop")
+        assert len(keys) == 1
+        return nuqta_page_reader.Reading(json.dumps({keys[0]: expected[3]}), True, "stop")
 
     monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
     runtime = PdfRuntime(arabic_book_api_base="http://nuqta:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b")
     with document:
         units, plan, complete = read_scan_page(document[0], runtime)
     table = next(u["locatorJson"] for u in units if "cells" in u["locatorJson"])
-    assert complete and plan["calls"] == 2 and plan["table_recovery"]["accepted"]
+    assert complete and plan["calls"] == 2 and plan["grouped_batches"][1]["rows"] == 1
     assert table["cells"] == expected and len(table["valueBoxes"]) == 9
+
+
+def test_nuqta_retries_suspicious_numeric_boxes_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh import nuqta_page_reader
+    from s3dyeh.nuqta_primary import read_scan_page
+
+    document, expected = _scan()
+    requests = []
+
+    def model(*args: object, **kwargs: object) -> nuqta_page_reader.Reading:
+        schema = kwargs["response_schema"]
+        keys = schema["required"]
+        requests.append(schema)
+        if len(requests) == 1:
+            rows = [row.copy() for row in expected]
+            rows[1][1] = "1"
+            rows[2][2] = "unreadable"
+            answer = dict(zip(keys, rows, strict=True))
+        else:
+            assert keys == ["R002V", "R003V"]
+            assert all(schema["properties"][key]["minItems"] == 1 for key in keys)
+            answer = dict(zip(keys, [["11.2"], ["50"]], strict=True))
+        return nuqta_page_reader.Reading(json.dumps(answer), True, "stop")
+
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", model)
+    runtime = PdfRuntime(arabic_book_api_base="http://nuqta:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b")
+    with document:
+        units, plan, complete = read_scan_page(document[0], runtime)
+    table = next(u["locatorJson"] for u in units if "cells" in u["locatorJson"])
+    assert len(requests) == 2 and plan["numeric_rereads"] == 2
+    assert table["cells"] == expected and table["ocrUnverifiedCells"] == [[1, 1], [2, 2]]
+    assert all(check["status"] == "grouped_numeric_reread" for check in table["ocrCrossChecks"])
+    assert not complete and table["requiresReview"]
 
 
 def test_nuqta_primary_inherits_continuation_headers_without_losing_first_row() -> None:

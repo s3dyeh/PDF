@@ -80,7 +80,8 @@ def test_completed_cached_page_survives_a_blocked_service(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize("finish", ["stop", "length"])
-def test_nuqta_stream_uses_documented_markdown_mode_and_keeps_partial_output(monkeypatch: pytest.MonkeyPatch, finish: str) -> None:
+@pytest.mark.parametrize("structured", [False, True])
+def test_nuqta_stream_preserves_partial_output(monkeypatch: pytest.MonkeyPatch, finish: str, structured: bool) -> None:
     sent = []
     runtime = PdfRuntime(arabic_book_api_base="http://nuqta:8080/v1", arabic_book_model_id="nuqta-arabic-ocr-4b",
                          arabic_book_timeout=90)
@@ -121,11 +122,20 @@ def test_nuqta_stream_uses_documented_markdown_mode_and_keeps_partial_output(mon
 
     monkeypatch.setattr(nuqta_page_reader.http.client, "HTTPConnection", Connection)
     monkeypatch.setattr(nuqta_page_reader, "_wait_for_slot", lambda *a: None)
-    result = nuqta_page_reader._server_read(b"image", runtime, 512)
+    schema = {"type": "object", "properties": {"R001": {"type": "array", "items": {"type": "string"},
+                                                          "minItems": 1, "maxItems": 1}},
+              "required": ["R001"], "additionalProperties": False}
+    prompt = "Read the boxes" if structured else nuqta_page_reader.MARKDOWN_PROMPT
+    result = nuqta_page_reader._server_read(b"image", runtime, 512, prompt=prompt,
+                                            response_schema=schema if structured else None)
     assert result.text == "<table><tr><td>12</td></tr></table>"
     assert result.complete is (finish == "stop") and result.reason == finish
     assert len(sent) == 1 and sent[0]["stream"] and sent[0]["max_tokens"] == 512
-    assert sent[0]["messages"][0]["content"][1]["text"] == nuqta_page_reader.MARKDOWN_PROMPT
+    assert sent[0]["messages"][0]["content"][1]["text"] == prompt
+    if structured:
+        assert sent[0]["response_format"] == {"type": "json_schema", "schema": schema}
+    else:
+        assert "response_format" not in sent[0]
     assert sent[0]["temperature"] == 0 and sent[0]["repeat_penalty"] == 1
     assert sent[0]["reasoning_effort"] == sent[0]["reasoning_format"] == "none"
     assert sent[0]["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")

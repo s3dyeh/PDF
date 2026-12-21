@@ -39,7 +39,9 @@ def review_targets(table: Table, *, missing_only: bool = False) -> list[tuple[in
 
 def needs_table_review(page: Page) -> bool:
     book = page.processing.get("arabic_book_ocr") or {}
-    primary = bool(page.processing.get("nuqta_primary"))
+    primary = page.processing.get("nuqta_primary") or {}
+    if primary.get("mode") == "grouped_cells":
+        return False
     return not (book.get("model") or book.get("model_error")) and any(review_targets(t, missing_only=primary) for t in page.tables)
 
 

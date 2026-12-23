@@ -11,15 +11,18 @@ from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pymupdf
 
 from .extract import _unit, extract_pdf
 from .nuqta_page_reader import NuqtaRun
-from .runtime import LAYOUT_FILES, OCR_FILES, PdfRuntime, config_path, load_pdf_runtime, use_pdf_runtime
+from .runtime import LAYOUT_FILES, OCR_FILES, Nuqta, PdfRuntime, config_path, load_pdf_runtime, use_pdf_runtime
 from .scan import discard_hidden_scan_ocr
 from .sideways import insert_sideways
+
+if TYPE_CHECKING:
+    from .vllm import VLLM
 
 PDF_PARSE_TIMEOUT_SECONDS = 90
 _LOCAL_RETURN_MARGIN_SECONDS = 5
@@ -29,36 +32,40 @@ _EXTRACTED_STATUSES = frozenset({"extracted", "ocr_extracted"})
 
 
 def extract_pdf_document(
-    path: Path, max_pages: int | None = None, start_page: int = 1, *, auto_models: bool = True
+    path: Path, max_pages: int | None = None, start_page: int = 1, *,
+    auto_models: bool = True, config: Path | None = None,
+    nuqta: Nuqta | Literal[False] | None = None, vllm: VLLM | None = None,
 ) -> dict[str, Any]:
-    """Extract PDF evidence with the cached public models if no runtime was supplied."""
-    with use_pdf_runtime(None, auto_models=auto_models and Path(path).is_file()):
+    """Extract PDF evidence using optional model clients supplied by the caller."""
+    with use_pdf_runtime(config, auto_models=auto_models and Path(path).is_file(), nuqta=nuqta):
         if not Path(path).is_file():
-            return _extract_pdf_document(path, max_pages, start_page)
+            return _extract_pdf_document(path, max_pages, start_page, vllm=vllm)
         with TemporaryDirectory(prefix="s3dyeh-scan-") as scratch, pymupdf.open(path) as pdf:
             end = len(pdf) if max_pages is None else min(len(pdf), start_page + max_pages - 1)
             ignored = discard_hidden_scan_ocr(pdf, range(max(1, start_page), end + 1)) if not pdf.needs_pass else set()
             if ignored:
                 path = Path(scratch) / "scan-source.pdf"
                 pdf.save(path, garbage=1)
-            result = _extract_pdf_document(path, max_pages, start_page)
+            result = _extract_pdf_document(path, max_pages, start_page, vllm=vllm)
             for plan in result.get("pageProcessing", []):
                 if plan["page"] in ignored:
                     plan["embedded_ocr_ignored"] = True
             return result
 
 
-def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) -> dict[str, Any]:
+def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int, *, vllm: VLLM | None = None) -> dict[str, Any]:
     """Expose visible QR values as located text units after OCR reconciliation."""
     from .qr import read_codes
 
-    result = extract_with_recovery(path, max_pages, start_page)
+    runtime = load_pdf_runtime()
+    remote_review = vllm is not None and vllm.page_context
+    result = extract_with_recovery(path, max_pages, start_page,
+                                   **({"review_native_artwork": True} if remote_review else {}))
     if not result.get("ok") or not result.get("pageProcessing") or "units" not in result:
         return result
     units = list(result["units"])
     table_model = None
     scan_layout = None
-    runtime = load_pdf_runtime()
     if runtime.table_structure_dir:
         from .table_structure import TableStructureModel, recover_units
 
@@ -111,6 +118,8 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
         from .table_structure import DEFAULT_MODEL_REVISION
 
         result.setdefault("parserVersions", {})["pdf-table-structure"] = getattr(table_model, "revision", DEFAULT_MODEL_REVISION)
+    if vllm is not None:
+        _review_pdf_evidence(path, result, vllm)
     from .table_sections import expand_table_cells, table_segments
 
     for unit in result["units"]:
@@ -127,6 +136,66 @@ def _extract_pdf_document(path: Path, max_pages: int | None, start_page: int) ->
             if segments:
                 meta["tableSegments"]=segments
     return result
+
+
+def _review_pdf_evidence(path: Path, result: dict[str, Any], reader: VLLM) -> None:
+    """Reuse the page reviewer for evidence API callers without rerunning OCR."""
+    from dataclasses import replace
+
+    from . import routing, usage
+    from .engine import _page_result
+    from .pdf import ParseResult
+
+    plans = {plan["page"]: plan for plan in result["pageProcessing"]}
+    by_page: defaultdict[int, list[dict]] = defaultdict(list)
+    for unit in result["units"]:
+        by_page[unit["locatorJson"]["page"]].append(unit)
+    with pymupdf.open(path) as pdf, usage.model_calls():
+        pages = []
+        for row in result["coverage"]["pages"]:
+            number = row["page"]
+            plan = plans[number]
+            if plan.get("route") == "blank" or plan.get("nuqta_primary"):
+                continue
+            native = pdf[number - 1]
+            units = by_page[number]
+            if (row["status"] != "needs_ocr" and not native.get_image_info() and not native.get_cdrawings()
+                    and not any(unit["locatorJson"].get("requiresReview") for unit in units)):
+                continue
+            processing = routing.start(plan, "auto")
+            if reason := routing.basic_reason(processing, row["status"], True):
+                routing.advance(processing, reason)
+            page = _page_result(native, units, row["status"], True, [])
+            pages.append(replace(page, processing=processing))
+        if not pages:
+            return
+        reviewed = routing.review_pages(
+            ParseResult(pages, len(pdf), "auto", "auto"), pdf, None, {}, lambda: reader,
+            fallback=True, available=True, review_only=True, page_context=reader.page_context, on_progress=None,
+        )
+        if reviewed.vision_reviews:
+            result["visionReviews"] = list(reviewed.vision_reviews)
+        verified = {review["locator"] for review in reviewed.vision_reviews
+                    if review.get("status") == "verified" and review.get("verified_grid")}
+        for page in reviewed.pages:
+            number = page.page_idx + 1
+            plans[number].update(page.processing)
+            for table in page.tables:
+                if table.requires_review or table.locator not in verified or not table.bbox:
+                    continue
+                if any(unit["locator"] == table.locator for unit in by_page[number]):
+                    continue
+                box = pymupdf.Rect(table.bbox) * pdf[number - 1].derotation_matrix
+                if any("cells" in unit["locatorJson"] and unit["locatorJson"].get("bbox")
+                       and (box & pymupdf.Rect(unit["locatorJson"]["bbox"])).get_area() > _OVERLAP_RATIO * box.get_area()
+                       for unit in by_page[number]):
+                    continue
+                unit = _unit(table.locator, table.locator, table.text, extraction_method="s3dyeh-vision-verified",
+                             page=number, bounds=list(box), cells=table.cells, header_row_count=table.header_row_count,
+                             column_header_paths=table.column_header_paths)
+                unit["locatorJson"].update(cellSpans=table.cell_spans, requiresReview=False)
+                by_page[number].append(unit)
+        result["units"] = [unit for row in result["coverage"]["pages"] for unit in by_page[row["page"]]]
 
 
 def extract_with_recovery(

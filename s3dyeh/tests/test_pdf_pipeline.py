@@ -101,6 +101,85 @@ def test_nuqta_is_the_only_ocr_engine_for_scans_and_failure_stays_for_review(
     assert not failed.pages[0].text
 
 
+def test_caller_owned_model_transports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import json
+
+    from s3dyeh import ModelRequest, Nuqta, VLLM, extract_pdf_document, parse_async
+    from s3dyeh import nuqta_page_reader
+    from s3dyeh.runtime import load_pdf_runtime
+
+    pytest.importorskip("jsonschema")
+    source = tmp_path / "external-clients.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=200, height=100)
+        image.insert_text((20, 45), "Printed source 123")
+        scan = document.new_page(width=200, height=100)
+        scan.insert_image(scan.rect, pixmap=image.get_pixmap())
+        artwork = document.new_page(width=420, height=350)
+        artwork.insert_text((30, 45), "Weekly readings")
+        artwork.draw_circle((180, 150), 60, fill=(0.2, 0.8, 0.4))
+        artwork.insert_text((155, 150), "321")
+        artwork.insert_text((260, 155), "812")
+        document.new_page().insert_text((30, 40), "Native PDF text 456")
+        document.save(source)
+    calls = []
+
+    def external_ocr(image: bytes) -> str:
+        assert image.startswith(b"\x89PNG")
+        calls.append("ocr")
+        return "Printed source 123"
+
+    def external_model(task: ModelRequest) -> str:
+        assert task.model == "caller-selected-vision"
+        assert task.image.startswith(b"\x89PNG") and task.schema
+        calls.append("vision")
+        return json.dumps({"headings": [], "text": [], "panels": [], "uncertain": []})
+
+    ocr = Nuqta(external_ocr)
+    vision = VLLM(model="caller-selected-vision", transport=external_model, page_context=True)
+    monkeypatch.setattr(nuqta_page_reader, "_server_read", lambda *a, **k: pytest.fail("internal OCR transport used"))
+    monkeypatch.setattr(VLLM, "_request", lambda *a, **k: pytest.fail("internal model transport used"))
+
+    evidence = extract_pdf_document(source, auto_models=False, nuqta=ocr, vllm=vision)
+    assert calls == ["ocr", "vision"] and evidence["ok"]
+    assert evidence["visionReviews"][0]["reason"] == "no_statistical_panel"
+    assert any(u["textContent"] == "Printed source 123" for u in evidence["units"])
+    assert not load_pdf_runtime().arabic_book_enabled
+
+    calls.clear()
+    parsed = asyncio.run(parse_async(source, auto_models=False, nuqta=ocr, vllm=vision))
+    assert calls == ["ocr", "vision"] and parsed.pages[0].status == "ocr_extracted"
+    assert "Native PDF text 456" in parsed.pages[2].text
+
+    calls.clear()
+    skipped = extract_pdf_document(source, auto_models=False, nuqta=ocr)
+    assert "visionReviews" not in skipped and "vision" not in calls
+
+
+def test_injected_ocr_unavailability_preserves_native_text(tmp_path: Path) -> None:
+    from s3dyeh import Nuqta, extract_pdf_document
+
+    source = tmp_path / "unavailable-client.pdf"
+    with pymupdf.open() as raster, pymupdf.open() as document:
+        image = raster.new_page(width=200, height=100)
+        image.insert_text((20, 45), "Printed source 123")
+        for _ in range(2):
+            scan = document.new_page(width=200, height=100)
+            scan.insert_image(scan.rect, pixmap=image.get_pixmap())
+        document.new_page().insert_text((30, 40), "Native PDF text 456")
+        document.save(source)
+    calls = []
+
+    def unavailable(image: bytes) -> str:
+        calls.append(image)
+        raise ConnectionError("unreachable")
+
+    result = extract_pdf_document(source, auto_models=False, nuqta=Nuqta(unavailable))
+    assert len(calls) == 1 and result["needsVlmPages"] == [1, 2]
+    assert any(u["textContent"] == "Native PDF text 456" for u in result["units"])
+
+
 def test_busy_nuqta_does_not_queue_each_remaining_scan_or_silently_export_empty_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pdf_runtime_config: Callable[..., Path],
 ) -> None:

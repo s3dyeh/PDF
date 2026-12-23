@@ -113,6 +113,59 @@ s3dyeh pre-ingest report.pdf evidence.json --config models.json --extract-triple
 
 The final CLI command enables the two optional evidence-stage tasks. Omitting its flags keeps pre-ingestion deterministic while parsing still follows the configured model policy.
 
+### Supply your own model clients
+
+An application can own both transports and pass clients to `parse`, `parse_async`, `DocumentParser`, or `extract_pdf_document`. `Nuqta` accepts a synchronous callable that receives PNG bytes and returns Markdown (including HTML tables). `VLLM` accepts a `transport` callable that receives a `ModelRequest` and returns the model's response text. Use `s3dyeh[vllm]` for local response-schema validation. Model identifiers, server URLs, authentication, timeouts, connection pooling and request options belong to the calling application.
+
+For example, a FastAPI application using Nuqta's multipart OCR endpoint and Ollama's native chat endpoint can configure its own HTTP client this way.
+
+```python
+import base64
+import os
+
+import httpx
+from s3dyeh import ModelRequest, Nuqta, VLLM, parse_async
+
+http = httpx.Client(timeout=120)
+nuqta_url = os.environ["NUQTA_OCR_URL"]  # Full OCR endpoint, e.g. .../ocr
+ollama_url = os.environ["OLLAMA_CHAT_URL"]  # Full chat endpoint, e.g. .../api/chat
+
+def read_ocr(image: bytes) -> str:
+    response = http.post(nuqta_url, params={"mode": "markdown"},
+                         files={"file": ("page.png", image, "image/png")})
+    response.raise_for_status()
+    data = response.json()
+    if not data["success"]:
+        raise RuntimeError("OCR failed")
+    return data["text"]
+
+def invoke_ollama(task: ModelRequest) -> str:
+    user = {"role": "user", "content": task.prompt}
+    if task.image is not None:
+        user["images"] = [base64.b64encode(task.image).decode("ascii")]
+    response = http.post(ollama_url, json={
+        "model": task.model,
+        "messages": [{"role": "system", "content": task.instructions}, user],
+        "stream": False,
+        "options": {"num_predict": task.max_tokens, "temperature": 0},
+        **({"format": task.schema} if task.schema is not None else {}),
+    })
+    response.raise_for_status()
+    data = response.json()
+    if not data.get("done") or data.get("done_reason") != "stop":
+        raise RuntimeError("Incomplete model response")
+    return data["message"]["content"]
+
+ocr = Nuqta(read_ocr, model="nuqta-4b")
+vision = VLLM(model=os.environ["OLLAMA_VISION_MODEL"], provider="ollama",
+              transport=invoke_ollama, page_context=True)
+
+async def extract(data: bytes):
+    return await parse_async(data, file_suffix="pdf", nuqta=ocr, vllm=vision)
+```
+
+Create and close the HTTP client in the application's lifecycle. The library renders and selects the input, invokes the supplied clients, checks OCR table geometry and validates the resulting evidence. A Markdown-only OCR client is used for grouped page readings, including bounded recovery crops. Explicit `nuqta=False` disables configured Nuqta, and `vllm=False` disables visual model review in `parse`. The evidence API accepts the same injected clients through `extract_pdf_document(path, nuqta=ocr, vllm=vision)`.
+
 ## 3. Reuse the same instance across parsing and RAG
 
 ```python

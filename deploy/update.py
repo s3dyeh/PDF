@@ -187,14 +187,17 @@ with urllib.request.urlopen(base + '/health', timeout=10) as reply:
     assert json.load(reply)
 with urllib.request.urlopen(base + '/v1/models', timeout=10) as reply:
     assert any(row['id'] == 'nuqta-arabic-ocr-4b' for row in json.load(reply)['data'])
-try:
-    with urllib.request.urlopen(base + '/slots?fail_on_no_slot=1', timeout=10) as reply:
-        slots = json.load(reply)
-        assert any(not slot['is_processing'] for slot in slots), 'Nuqta has no available inference slot'
-except urllib.error.HTTPError as error:
-    if error.code == 503:
-        raise SystemExit('Nuqta is occupied. Wait for the active OCR request before updating.')
-    raise
+with urllib.request.urlopen(base + '/props', timeout=10) as reply:
+    sleeping = json.load(reply).get('is_sleeping', False)
+if not sleeping:
+    try:
+        with urllib.request.urlopen(base + '/slots?fail_on_no_slot=1', timeout=10) as reply:
+            slots = json.load(reply)
+            assert any(not slot['is_processing'] for slot in slots), 'Nuqta has no available inference slot'
+    except urllib.error.HTTPError as error:
+        if error.code == 503:
+            raise SystemExit('Nuqta is occupied. Wait for the active OCR request before updating.')
+        raise
 print('NUQTA 4B PASS')
 """
     compose("exec", "-T", "pdf", "python", "-c", code, show=True, timeout=30)

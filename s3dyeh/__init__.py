@@ -1,6 +1,6 @@
 """S3dyeh PDF local parsing and OCR."""
 
-__version__ = "1.5.13"
+__version__ = "1.5.15"
 
 from .book import TableGroup, normalize_for_search
 from .comparison import compare
@@ -29,8 +29,9 @@ from .rag_markdown import rag_markdown
 from .rag_partition import RagChunking
 from .render import render
 from .review_plan import plan_statistical_review
+from .runtime import Nuqta
 from .vision import RegionReader
-from .vllm import VLLM
+from .vllm import ModelRequest, VLLM
 
 __all__ = [
     "Library",
@@ -44,6 +45,8 @@ __all__ = [
     "Formula",
     "TableGroup",
     "VLLM",
+    "ModelRequest",
+    "Nuqta",
     "Table",
     "TextRun",
     "Page",

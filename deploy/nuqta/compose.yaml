@@ -38,6 +38,10 @@ services:
       - "8192"
       - --parallel
       - "1"
+      - --cache-ram
+      - "${NUQTA_CACHE_RAM_MIB:-0}"
+      - --sleep-idle-seconds
+      - "${NUQTA_IDLE_SECONDS:-180}"
       - --threads
       - "${NUQTA_THREADS:-5}"
       - --threads-batch

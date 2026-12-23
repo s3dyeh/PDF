@@ -64,8 +64,11 @@ payload = {
     ]}],
 }
 try:
-    with urllib.request.urlopen('http://nuqta-ocr:8080/slots?fail_on_no_slot=1', timeout=10) as response:
-        assert any(not slot['is_processing'] for slot in json.load(response)), 'Nuqta inference slot is occupied'
+    with urllib.request.urlopen('http://nuqta-ocr:8080/props', timeout=10) as response:
+        sleeping = json.load(response).get('is_sleeping', False)
+    if not sleeping:
+        with urllib.request.urlopen('http://nuqta-ocr:8080/slots?fail_on_no_slot=1', timeout=10) as response:
+            assert any(not slot['is_processing'] for slot in json.load(response)), 'Nuqta inference slot is occupied'
 except urllib.error.HTTPError as error:
     if error.code == 503:
         raise SystemExit('Nuqta inference slot is occupied. Wait for the active request or restart an abandoned task.')

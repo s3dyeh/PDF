@@ -30,7 +30,7 @@ from .positioned_visual import PositionedVisual
 from .qr import add_qr_codes
 from .resources import VOCABULARY, YEAR_PATTERN, catalog, message
 from .ruled_tables import recover_printed_page
-from .runtime import LAYOUT_FILES, OCR_FILES, load_pdf_runtime, use_pdf_runtime
+from .runtime import LAYOUT_FILES, OCR_FILES, Nuqta, load_pdf_runtime, use_pdf_runtime
 from .scan import discard_hidden_scan_ocr, upright
 from .sideways import read_sideways
 from .statistical_checks import year
@@ -633,6 +633,7 @@ def parse(
     image_analysis: bool = True,
     formula_enable: bool = True,
     vllm: RegionReader | Literal[False] | None = None,
+    nuqta: Nuqta | Literal[False] | None = None,
     batch_size: int = defaults.PARSER_BATCH_SIZE,
     config: Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
@@ -686,7 +687,8 @@ def parse(
             return replace(result, usage=usage.report(result, requested, started, []))
         wants_models = auto_models and (tier != "flash" or ocr_mode != "txt" or bool(layout_pages.strip()))
         needs_models = tier in {"standard", "advanced"} or ocr_mode == "ocr" or layout_pages.strip().lower() not in {"", "auto"}
-        with _pdf_lock, use_pdf_runtime(config, auto_models=wants_models, require_models=needs_models), usage.model_calls() as calls:
+        with _pdf_lock, use_pdf_runtime(config, auto_models=wants_models, require_models=needs_models,
+                                        nuqta=nuqta), usage.model_calls() as calls:
             from .access import prepare_pages
 
             source, origins = prepare_pages(source, Path(scratch), split_long_pages)

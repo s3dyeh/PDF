@@ -80,6 +80,24 @@ docker exec s3dyeh-pdf-app python -m s3dyeh doctor --config /app/config.json --c
 
 The external profile is separate from the private Nuqta sidecar configuration. The sidecar may be managed independently. A previously generated external VLLM profile, `config-onnx-v6-nuqta-external-vllm.json`, contains the runtime settings selected when that profile was created. Keep versioned configurations needed for rollback and stage the external profile before deploying the new checkout.
 
+### Release idle Nuqta memory
+
+Version 1.5.14 configures the private llama-server to unload the model and its KV cache after 180 seconds without inference tasks (`NUQTA_IDLE_SECONDS`). It disables the additional in-memory prompt cache by default (`NUQTA_CACHE_RAM_MIB=0`), while the PDF OCR response cache remains available. The first OCR request after sleep will wait for the model to reload. The client and release checks recognize the sleeping state without forcing a short slot request to wake the service.
+
+After activating the updated PDF release and waiting for all OCR jobs to finish, recreate the local sidecar with the revised configuration:
+
+```bash
+cd /opt/s3dyeh-pdf
+docker compose -f deploy/nuqta/compose.yaml up -d --no-build nuqta-ocr
+```
+
+To check whether Nuqta is asleep without waking it, run the following from the PDF container. Check Docker memory statistics after the idle interval and allow for host file caching.
+
+```bash
+docker exec s3dyeh-pdf-app python -c 'import json,urllib.request; print(json.load(urllib.request.urlopen("http://nuqta-ocr:8080/props",timeout=5))["is_sleeping"])'
+docker stats --no-stream s3dyeh-pdf-nuqta s3dyeh-pdf-app
+```
+
 The [Nuqta 4B GGUF model card](https://huggingface.co/SalahALHaismawi/Nuqta-Arabic-OCR-4B-GGUF) reports approximately 2.5 minutes per full-size page on an eight-thread laptop CPU. Sparse pages use the faster 1 MP size and dense pages use the recommended 2.4 MP size. Version 1.5.10 uses the configured timeout as an idle-output allowance throughout streaming recognition. New Nuqta profiles use 600 seconds. The client checks for an available llama-server slot before sending images and stops further requests within a document if the service remains occupied or unavailable. Completed cached pages are still available, and unread pages show an explicit OCR review status. Thinking is disabled in both the server and client. The service defaults to five CPU cores, five inference and batch threads, and 6 GiB of RAM.
 
 To adopt the new reasoning settings and timeout, run `bash deploy/nuqta/prepare.sh` before staging the PDF update. Preparation verifies actual multimodal OCR with a small image and requires an available inference slot. Wait for active extraction jobs to finish before recreating the sidecar.

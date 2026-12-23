@@ -579,12 +579,13 @@ def read_scan_page(page: pymupdf.Page, runtime: PdfRuntime, on_text: Callable[[i
     regions = layout.regions(page) if layout else []
     known = [r for r in regions if r.label == "table" and r.score >= .75]
     table_regions = sorted(_raster_regions(page, known), key=lambda r: (r.box.y0, r.box.x0))
-    model = _structure(runtime) if table_regions else None
-    grids = [_geometry(page, region.box, model, include_label_rows=True) for region in table_regions]
-    if grids and all(grid is not None for grid in grids):
-        all_regions = [*regions, *(r for r in table_regions if r not in known)]
-        return _read_structure_page(page, runtime, all_regions, table_regions, grids, model, layout is not None,
-                                    on_text, run, started)
+    if runtime.nuqta_client is None:
+        model = _structure(runtime) if table_regions else None
+        grids = [_geometry(page, region.box, model, include_label_rows=True) for region in table_regions]
+        if grids and all(grid is not None for grid in grids):
+            all_regions = [*regions, *(r for r in table_regions if r not in known)]
+            return _read_structure_page(page, runtime, all_regions, table_regions, grids, model, layout is not None,
+                                        on_text, run, started)
 
     cached_reading = None
     if run.blocked_reason:

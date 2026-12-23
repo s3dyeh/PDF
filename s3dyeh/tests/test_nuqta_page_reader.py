@@ -41,7 +41,52 @@ def test_busy_slot_is_checked_before_uploading_image(monkeypatch: pytest.MonkeyP
     runtime = PdfRuntime(arabic_book_api_base="http://nuqta:8080/v1")
     result = nuqta_page_reader._server_read(b"image", runtime, 512)
     assert result == nuqta_page_reader.Reading("", False, "server_busy", 0)
-    assert requests == [("GET", "/slots?fail_on_no_slot=1")]
+    assert requests == [("GET", "/props"), ("GET", "/slots?fail_on_no_slot=1")]
+
+
+def test_sleeping_nuqta_wakes_through_ocr_with_full_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = []
+
+    class Response:
+        status = 200
+
+        def __init__(self, payload: dict) -> None:
+            self.payload = payload
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def getheader(self, name: str) -> str:
+            return "application/json"
+
+        def read(self, limit: int) -> bytes:
+            return json.dumps(self.payload).encode()
+
+    class Connection:
+        sock = None
+
+        def __init__(self, host: str, port: int | None, *, timeout: int) -> None:
+            self.timeout = timeout
+
+        def request(self, method: str, path: str, **kwargs: object) -> None:
+            requests.append((method, path, self.timeout))
+
+        def getresponse(self) -> Response:
+            if requests[-1][1] == "/props":
+                return Response({"is_sleeping": True})
+            return Response({"choices": [{"message": {"content": "OCR text"}, "finish_reason": "stop"}]})
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(nuqta_page_reader.http.client, "HTTPConnection", Connection)
+    runtime = PdfRuntime(arabic_book_api_base="http://nuqta:8080/v1", arabic_book_timeout=600)
+    result = nuqta_page_reader._server_read(b"image", runtime, 512)
+    assert result == nuqta_page_reader.Reading("OCR text", True, "stop")
+    assert requests == [("GET", "/props", 5), ("POST", "/v1/chat/completions", 600)]
 
 
 def test_trying_a_second_image_recovers_an_empty_model_response(monkeypatch: pytest.MonkeyPatch) -> None:

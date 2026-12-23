@@ -54,6 +54,19 @@ def _slot_status(runtime: PdfRuntime) -> str | None:
     base = url.path.rstrip("/").removesuffix("/v1")
     connection_type = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     connection = connection_type(url.hostname, url.port, timeout=5)
+    # A slot query wakes a sleeping llama-server and can time out during model reload.
+    # The OCR POST already allows for the longer cold-start time.
+    try:
+        connection.request("GET", base + "/props", headers=headers)
+        with connection.getresponse() as response:
+            if response.status == 200:
+                properties = json.loads(response.read(_MAX_RESPONSE))
+                if isinstance(properties, dict) and properties.get("is_sleeping") is True:
+                    return None
+    except (OSError, http.client.HTTPException, ValueError):
+        pass  # A proxy or an older server may not expose this optional endpoint.
+    finally:
+        connection.close()
     try:
         connection.request("GET", base + "/slots?fail_on_no_slot=1", headers=headers)
         with connection.getresponse() as response:
@@ -264,7 +277,24 @@ def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Calla
             pass
     if run and run.blocked_reason:
         return Reading("", False, run.blocked_reason, 0)
-    if runtime.arabic_book_api_base:
+    if runtime.nuqta_client is not None:
+        if prompt != MARKDOWN_PROMPT or response_schema is not None:
+            return Reading("", False, "unsupported_response_schema", 0)
+        try:
+            text = runtime.nuqta_client.read_markdown(image)
+        except Exception:
+            # The application owns the transport and its error types.
+            result = Reading("", False, "server_unavailable")
+        else:
+            if not isinstance(text, str):
+                result = Reading("", False, "invalid_response")
+            elif not text.strip():
+                result = Reading("", False, "empty_response")
+            else:
+                result = Reading(text.strip(), True, "stop")
+                if on_text:
+                    on_text(len(result.text))
+    elif runtime.arabic_book_api_base:
         if response_schema is not None:
             result = _server_read(image, runtime, max_tokens, on_text, prompt=prompt, response_schema=response_schema)
         elif prompt != MARKDOWN_PROMPT:

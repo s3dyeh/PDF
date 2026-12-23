@@ -8,9 +8,9 @@ import re
 import warnings
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Literal
 from urllib.parse import urlsplit
 
 from .resources import message
@@ -40,6 +40,25 @@ _ONNX_ERROR_LEVEL = 3
 
 DEFAULT_CONFIG_PATH: Path | None = None
 _CONFIG_OVERRIDE: ContextVar[Path | None] = ContextVar("pdf_parser_config", default=None)
+
+
+@dataclass(frozen=True, eq=False)
+class Nuqta:
+    """Application-owned OCR client; receive a PNG and return its Markdown transcription."""
+
+    read_markdown: Callable[[bytes], str]
+    model: str = "nuqta"
+    revision: str | None = None
+    cache_directory: Path | None = None
+
+    def __post_init__(self) -> None:
+        if not callable(self.read_markdown):
+            raise TypeError("Nuqta.read_markdown must be callable")
+        if self.cache_directory is not None and not self.revision:
+            raise ValueError("Nuqta caching requires a model revision")
+
+
+_NUQTA_OVERRIDE: ContextVar[Nuqta | Literal[False] | None] = ContextVar("pdf_nuqta_client", default=None)
 
 
 @dataclass(frozen=True)
@@ -76,14 +95,15 @@ class PdfRuntime:
     vllm_api_base: str | None = None
     vllm_api_key_env: str | None = None
     vllm_timeout: float = 120
+    nuqta_client: Nuqta | None = None
 
     @property
     def arabic_book_enabled(self) -> bool:
-        return bool(self.arabic_book_executable or self.arabic_book_api_base)
+        return bool(self.nuqta_client or self.arabic_book_executable or self.arabic_book_api_base)
 
     @property
     def nuqta_table_cells_enabled(self) -> bool:
-        return self.arabic_book_enabled and self.arabic_book_table_cells
+        return self.arabic_book_enabled and self.nuqta_client is None and self.arabic_book_table_cells
 
     def arabic_book_headers(self) -> dict[str, str] | None:
         if not self.arabic_book_api_key_env:
@@ -111,7 +131,8 @@ def config_path() -> Path | None:
 
 @contextmanager
 def use_pdf_runtime(
-    path: Path | None, *, auto_models: bool = False, require_models: bool = False
+    path: Path | None, *, auto_models: bool = False, require_models: bool = False,
+    nuqta: Nuqta | Literal[False] | None = None,
 ) -> Iterator[None]:
     selected = path if path is not None else config_path()
     if selected is None and auto_models:
@@ -126,11 +147,14 @@ def use_pdf_runtime(
             if enabled:
                 warnings.warn(f"Automatic S3DYEH models are unavailable; using native extraction. {exc}", RuntimeWarning, stacklevel=2)
     token = _CONFIG_OVERRIDE.set(selected) if selected is not None else None
+    nuqta_token = _NUQTA_OVERRIDE.set(nuqta) if nuqta is not None else None
     try:
         yield
     finally:
         if token is not None:
             _CONFIG_OVERRIDE.reset(token)
+        if nuqta_token is not None:
+            _NUQTA_OVERRIDE.reset(nuqta_token)
 
 
 def _section(data: dict, key: str) -> dict:
@@ -159,6 +183,23 @@ def _path(value: object, root: Path) -> str | None:
 
 
 def load_pdf_runtime() -> PdfRuntime:
+    runtime = _load_config_runtime()
+    nuqta = _NUQTA_OVERRIDE.get()
+    if nuqta is None:
+        return runtime
+    if nuqta is False:
+        return replace(runtime, arabic_book_executable=None, arabic_book_api_base=None,
+                       arabic_book_model=None, arabic_book_projection=None)
+    return replace(
+        runtime, nuqta_client=nuqta, arabic_book_executable=None, arabic_book_api_base=None,
+        arabic_book_model=None, arabic_book_projection=None, arabic_book_api_key_env=None,
+        arabic_book_model_id=nuqta.model, arabic_book_revision=nuqta.revision,
+        arabic_book_cache_dir=str(nuqta.cache_directory) if nuqta.cache_directory is not None else None,
+        tessdata_dir=None, ocr_revision=None, retry_ocr_consensus=False, extended_ocr_recovery=False,
+    )
+
+
+def _load_config_runtime() -> PdfRuntime:
     path = config_path()
     if path is None or not path.is_file():
         return PdfRuntime()

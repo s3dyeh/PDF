@@ -339,9 +339,11 @@ def book_cache_path(runtime: PdfRuntime, image_bytes: bytes, *, prompt: str = _B
     if not runtime.arabic_book_cache_dir:
         return None
     digest = hashlib.sha256(image_bytes)
-    if runtime.arabic_book_api_base and runtime.arabic_book_revision:
+    if (runtime.arabic_book_api_base or runtime.nuqta_client) and runtime.arabic_book_revision:
         digest.update(runtime.arabic_book_revision.encode("utf-8"))
         digest.update((runtime.arabic_book_model_id or "").encode("utf-8"))
+        if runtime.nuqta_client is not None:
+            digest.update(b"external-markdown-client")
         if runtime.arabic_book_api_dialect != "llama.cpp":
             digest.update(runtime.arabic_book_api_dialect.encode("ascii"))
     else:

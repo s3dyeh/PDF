@@ -330,6 +330,12 @@ for table in doc.tables:
 
 The trained table network is optional and uses the configured directory even when external VLLM calls are disabled. Its grid predictions and local geometry preserve the literal values, row labels, merged regions and physical positions. Review flags remain available when the engine cannot establish a trustworthy assignment.
 
+The local OCR path can recover borderless scanned tables in regions detected by PP-DocLayoutV4. It checks the Table Structure V6 strips against repeated ink and whitespace in the scan before reading individual cells. The parser exports the cell positions and retains the readings for review.
+
+When a scan loses a decimal separator but retains a gap, the ONNX reader can check each digit group independently. It corroborates fractional precision with explicit readings in the same column or across adjacent year columns that share one observed format. A whole-cell OCR vote that already separated both groups can be reused when the gap and fractional ink support the split. A short stroke at a cell's edge can trigger two finer reads to verify a minus sign fused to a digit. The parser retains the original reading and recovered value at the source position for review.
+
+A detached raised annotation can be excluded from a number's ink bounds when the recognized suffix and its position agree. Higher-resolution views can confirm a digit mistaken for a letter or a decimal split while preserving the other recognized digits.
+
 ### Override model configuration per document
 
 ```python

@@ -11,6 +11,8 @@ from importlib.resources import files
 import numpy as np
 from PIL import Image
 
+from .digits import printed_numeric_ink
+
 FEATURE_SIZE = 20
 _MAX_DISTANCE = 0.06
 _MIN_CLASS_MARGIN = 0.012
@@ -58,6 +60,20 @@ def glyph_components(image: np.ndarray, threshold: int = 180) -> list[tuple[int,
         ys, xs = zip(*points)
         components.append((min(xs), min(ys), max(xs) + 1, max(ys) + 1, len(points)))
     return sorted(components, key=lambda box: (box[0] + box[2]) / 2)
+
+
+def _glyph_columns(image: np.ndarray, threshold: int) -> list[tuple[int, int, int, int]]:
+    """Group split strokes in the same x slot and omit long rules and minus strokes."""
+    columns: list[tuple[int, int, int, int]] = []
+    for left, top, right, bottom, _ in glyph_components(image, threshold):
+        if right - left >= 2.5 * (bottom - top):
+            continue
+        if columns and left < columns[-1][2]:
+            a, b, c, d = columns.pop()
+            columns.append((min(a, left), min(b, top), max(c, right), max(d, bottom)))
+        else:
+            columns.append((left, top, right, bottom))
+    return columns
 
 
 class HistoricalDigits:
@@ -157,12 +173,54 @@ class HistoricalDigits:
             if found is None:
                 return None
             parts.append(found[0])
-        text = "".join(parts)
-        if text.endswith("-") and text[:-1]:
-            text = "-" + text[:-1]
+        text = printed_numeric_ink("".join(parts))
         if re.fullmatch(r"-?\d+(?:\.\d+)?|\d{2,4}[/\-]\d{2,4}", text):
             return text
         return None
+
+    def decimal_fragments(self, image: np.ndarray) -> tuple[np.ndarray, np.ndarray, int] | None:
+        """Locate a low, left-curling radix glyph relative to its neighboring printed digits."""
+        supported = []
+        for threshold in (150, 170, 190):
+            columns = _glyph_columns(image, threshold)
+            if not 3 <= len(columns) <= 14:
+                continue
+            height = float(np.percentile([bottom - top for _, top, _, bottom in columns], 75))
+            if height < 4:
+                continue
+            bodies = [box for box in columns if box[3] - box[1] >= 0.67 * height]
+            top, baseline = (float(np.median([box[i] for box in bodies])) for i in (1, 3))
+            options = []
+            for i, (left, upper, right, bottom) in enumerate(columns[1:-1], 1):
+                width, size = right - left, bottom - upper
+                if not (upper >= top + 0.1 * height and bottom >= baseline + 0.05 * height
+                        and 0.48 * height <= size <= 1.1 * height and 0.32 * size <= width <= size):
+                    continue
+                glyph = image[upper:bottom, left:right]
+                rows, cols = np.where(glyph < threshold)
+                band = max(1, round(size * 0.35))
+                head, tail = cols[rows < band], cols[rows >= size - band]
+                if head.size and tail.size and head.mean() - tail.mean() >= 0.08 * width:
+                    classified = self.classify(glyph)
+                    if classified is None or classified[0] == ".":
+                        options.append(i)
+            if len(options) != 1:
+                continue
+            index = options[0]
+            supported.append((columns[index], columns[:index], columns[index + 1:]))
+        if not supported:
+            return None
+        marks = [entry[0] for entry in supported]
+        if min(box[2] for box in marks) <= max(box[0] for box in marks):
+            return None
+        _, left, right = supported[0]
+
+        def fragment(boxes: list[tuple[int, int, int, int]]) -> np.ndarray:
+            x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+            return image[max(0, y0 - 1):y1 + 1, x0:x1]
+
+        return fragment(left), fragment(right), len(supported)
 
 
 @lru_cache(maxsize=1)

@@ -6,6 +6,10 @@ from unicodedata import decimal
 _NON_ASCII_DECIMAL = re.compile(r"(?![0-9])\d")
 NUMERIC_SIGNS = str.maketrans("٬٫−٪", ",.-%")
 _IN_NUMBER = re.compile(r"(?<=\d)[٬٫٪]|[−٫](?=\d)")
+_PRINTED_NUMBER = re.compile(
+    r"(?P<lead>[+\-−–—])?\s*(?P<whole>\d+(?:[,٬]\d{3})*)"
+    r"(?:\s*[.٫رو]\s*(?P<fraction>\d+))?\s*(?P<trail>[\-−–—])?\s*(?P<percent>[%٪])?"
+)
 
 
 def normalize_digits(text: str) -> str:
@@ -28,11 +32,11 @@ def numeric_literal(text: str) -> str:
 
 
 def printed_numeric_ink(text: str) -> str:
-    """Keep the physical digit order, including the historical Arabic radix glyph."""
-    if re.fullmatch(r"[+−–-]?\d+\s*ر\s*\d+[−–-]?", text):
-        text = re.sub(r"\s*ر\s*", ".", text)
-    if re.fullmatch(r"\d+(?:[.٫]\d+)?[−–-]", text):
-        text = "-" + text[:-1]
-    if re.fullmatch(r"[−–]\s*\d+(?:[.٫]\d+)?", text):
-        text = "-" + text[1:].strip()
-    return text
+    """Normalize an isolated reading, including historical radix glyphs and trailing minus signs."""
+    match = _PRINTED_NUMBER.fullmatch(text.strip())
+    if match is None or (match["lead"] and match["trail"]):
+        return text
+    sign = "+" if match["lead"] == "+" else "-" if match["lead"] or match["trail"] else ""
+    fraction = "." + normalize_digits(match["fraction"]) if match["fraction"] else ""
+    percent = "%" if match["percent"] else ""
+    return sign + numeric_literal(match["whole"]) + fraction + percent

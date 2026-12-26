@@ -1,3 +1,4 @@
+import io
 import json
 from dataclasses import replace
 
@@ -6,6 +7,7 @@ import pymupdf
 import pytest
 
 from s3dyeh import nuqta_cells, scanned_tables
+from s3dyeh.historical_digits import HistoricalDigits
 from s3dyeh.pdf import Page, ParseResult, Table
 from s3dyeh.runtime import PdfRuntime
 from s3dyeh.scanned_tables import (
@@ -18,17 +20,18 @@ from s3dyeh.scanned_tables import (
 )
 
 
-def _scan(omit_stub_border: bool = False) -> tuple[pymupdf.Document, list[list[str]]]:
+def _scan(omit_stub_border: bool = False, headings: list[str] | None = None, *, ruled: bool = True) -> tuple[pymupdf.Document, list[list[str]]]:
     document = pymupdf.open()
     page = document.new_page(width=260, height=100)
-    for x in (10, 100, 150, 200, 250):
-        if x != 10 or not omit_stub_border:
-            page.draw_line((x, 10), (x, 90), width=0.6)
-    for y in (10, 30, 90):
-        page.draw_line((10, y), (250, y), width=0.6)
+    if ruled:
+        for x in (10, 100, 150, 200, 250):
+            if x != 10 or not omit_stub_border:
+                page.draw_line((x, 10), (x, 90), width=0.6)
+        for y in (10, 30, 90):
+            page.draw_line((10, y), (250, y), width=0.6)
     rows = [
-        ["Item", "1976", "1977", "1978"],
-        ["Alpha", "11.2", "20", "30"],
+        headings or ["Item", "1976", "1977", "1978"],
+        ["Alpha", "11.2" if ruled else "-11.2", "20", "30"],
         ["Beta", "40", "50", "60"],
         ["Total", "51.2", "70", "90"],
     ]
@@ -56,6 +59,29 @@ def test_raster_rules_recover_numeric_columns_and_baselines(open_stub: bool) -> 
         assert numeric == {1, 2, 3}
         assert clean[:, x[1]].min() >= 185
         assert len(_raster_regions(page, [])) == 1
+
+
+def test_raster_detection_separates_ruled_tables_on_a_dark_spread() -> None:
+    from PIL import Image
+
+    document, _ = _scan()
+    with document, pymupdf.open() as spread:
+        pix = document[0].get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
+        ink = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+        gray = np.full((pix.height, 2 * pix.width + 20), 148, dtype=np.uint8)
+        for start in (0, pix.width + 20):
+            gray[:, start:start + pix.width] = ink.astype(np.float32) * 0.44 + np.linspace(24, 48, pix.width)
+        target = spread.new_page(width=gray.shape[1], height=gray.shape[0])
+        image = io.BytesIO()
+        Image.fromarray(gray).save(image, format="PNG")
+        target.insert_image(target.rect, stream=image.getvalue())
+        regions = sorted(_raster_regions(target, []), key=lambda region: region.box.x0)
+        assert len(regions) == 2 and regions[0].box.x1 < regions[1].box.x0
+        for region in regions:
+            crop = target.get_pixmap(matrix=pymupdf.Matrix(4, 4), clip=region.box + (-2, -2, 2, 2),
+                                     colorspace=pymupdf.csGRAY, alpha=False)
+            raster = np.frombuffer(crop.samples, dtype=np.uint8).reshape(crop.height, crop.width)
+            assert scan_grid(raster, 4) is not None
 
 
 def test_nuqta_primary_uses_local_grid_and_rejects_wrong_box_counts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,6 +264,120 @@ def test_scanned_table_reads_each_cell_independently_and_records_positions() -> 
     assert not any(f.get("row") == 1 and f.get("column") == 1 for f in facts)
 
 
+def test_local_scan_uses_onnx_strips_for_a_borderless_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    from s3dyeh.layout import Region
+    from s3dyeh.table_geometry import COLUMN_CLASS, ROW_CLASS
+
+    document, expected = _scan(ruled=False)
+    readings = iter(value for row in expected for value in row[1:])
+    labels = iter(row[0] for row in expected)
+    monkeypatch.setattr(scanned_tables, "ArabicOCR", lambda *_: object())
+    monkeypatch.setattr(scanned_tables, "_scan_label", lambda *_: (next(labels), True))
+    monkeypatch.setattr(scanned_tables, "_numeric_read", lambda *_: (next(readings), True, False, []))
+
+    class Structure:
+        def predict(self, pix: pymupdf.Pixmap) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            # The model merges the middle numeric columns and crosses one printed baseline.
+            cols = [(0, 0, 0.38, 1), (0.38, 0, 0.76, 1), (0.76, 0, 1, 1)]
+            rows = [(0, a, 1, b) for a, b in zip((0, .23, .51, .78), (.23, .51, .78, 1), strict=True)]
+            classes = [COLUMN_CLASS] * len(cols) + [ROW_CLASS] * len(rows)
+            return np.array(classes), np.array(cols + rows), np.ones(len(classes))
+
+    with document:
+        page = document[0]
+        region = Region("table", page.rect, .97)
+        result = scanned_tables.recover_scanned_tables(
+            page, Page(0, "", "needs_ocr", []), [region], None, False, structure=Structure(),
+        )
+    assert len(result.tables) == 1
+    table = result.tables[0]
+    assert table.cells == expected
+    assert table.header_row_count == 1
+    assert table.requires_review and len(table.value_boxes) == 9
+    assert table.value_boxes["1:1"][2] < table.value_boxes["1:2"][0]
+    assert table.value_boxes["1:1"][3] < table.value_boxes["2:1"][1]
+    assert result.processing["scanned_table_geometry"] == {"onnx": 1}
+    facts = ParseResult([result]).pre_ingest().retrieval_dict()["table_facts"]
+    assert not any("numeric_value" in fact for fact in facts)
+
+
+def test_onnx_radix_requires_fragment_agreement_and_an_isolated_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    crop = np.full((28, 74), 255, dtype=np.uint8)
+    crop[4:24, 4:13] = crop[4:24, 15:24] = crop[4:24, 26:35] = crop[4:24, 43:53] = 0
+    readings = iter((("-317", True), ("6", True), ("-317", True), ("86", True)))
+    monkeypatch.setattr(scanned_tables, "_recognize", lambda *a, **k: next(readings))
+    assert scanned_tables._read_spaced_radix(object(), crop, "-3176") == "-317.6"
+    assert scanned_tables._read_spaced_radix(object(), crop, "-317 6") is None
+    crop[4:24, 35:43] = 0
+    assert scanned_tables._read_spaced_radix(object(), crop, "-3176") is None
+
+
+def test_onnx_radix_reuses_verified_digit_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    crop = np.full((28, 74), 255, dtype=np.uint8)
+    crop[4:24, 4:13] = crop[4:24, 15:24] = crop[4:24, 26:35] = crop[4:24, 43:53] = 0
+    monkeypatch.setattr(scanned_tables, "_recognize", lambda *a, **k: pytest.fail("verified groups were read again"))
+    assert scanned_tables._read_spaced_radix(object(), crop, "-317 6", {1}) == "-317.6"
+
+
+def test_onnx_radix_uses_the_gap_that_matches_the_confirmed_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    crop = np.full((28, 80), 255, dtype=np.uint8)
+    crop[4:24, 4:13] = crop[4:24, 19:28] = crop[4:24, 32:51] = crop[4:24, 58:68] = 0
+    monkeypatch.setattr(scanned_tables, "_recognize", lambda *a, **k: pytest.fail("verified groups were read again"))
+    assert scanned_tables._read_spaced_radix(object(), crop, "1234 5", {1}) == "1234.5"
+
+
+def test_onnx_radix_retry_requires_the_verified_digits(monkeypatch: pytest.MonkeyPatch) -> None:
+    crop = np.full((28, 55), 255, dtype=np.uint8)
+    crop[4:24, 4:27] = crop[4:24, 35:46] = 0
+    reads = iter((("23", True), ("6", True), ("23 8", True),
+                  ("23", True), ("6", True), ("23 6", True), ("23 3", True)))
+    monkeypatch.setattr(scanned_tables, "_recognize", lambda *a, **k: next(reads))
+    assert scanned_tables._read_spaced_radix(object(), crop, "238", {1}, finer=lambda _: crop) == "23.8"
+    assert scanned_tables._read_spaced_radix(object(), crop, "238", {1}, finer=lambda _: crop) is None
+
+
+def test_visual_number_drops_only_a_physically_separate_raised_note() -> None:
+    crop = np.full((35, 55), 255, dtype=np.uint8)
+    crop[14:30, 5:37] = crop[2:8, 42:47] = 0
+    raster, value = scanned_tables._numeric_raised_note(crop, "-48 2 ^")
+    assert value == "-48 2"
+    assert not np.any(raster[:14] < 185)
+    assert np.array_equal(raster[14:], crop[14:])
+    crop[2:8, 30:35] = 0
+    assert scanned_tables._numeric_raised_note(crop, "-48 2 ^") is None
+
+
+def test_visual_digit_reread_changes_only_the_letter(monkeypatch: pytest.MonkeyPatch) -> None:
+    readings = iter((("1305", True), ("1305", True), ("1385", True)))
+    monkeypatch.setattr(scanned_tables, "_recognize", lambda *a, **k: next(readings))
+    def source(_: float) -> np.ndarray:
+        return np.zeros((5, 5), dtype=np.uint8)
+
+    assert scanned_tables._read_digit_lookalike(object(), "130S", source) == "1305"
+    assert scanned_tables._read_digit_lookalike(object(), "130S", source) is None
+
+
+def test_onnx_radix_shares_precision_only_within_a_consistent_year_series() -> None:
+    cells = [
+        ["2006", "2005", "2004", "Total", "2001", "2002", "2003"],
+        ["14.5", "41.0", "", "", "1.24", "3.4", ""],
+        ["9.2", "51.2", "", "", "1.25", "3.6", ""],
+    ]
+    precision = scanned_tables._visual_radix_precisions(cells, 1, set(range(7)))
+    assert precision == {0: {1}, 1: {1}, 2: {1}, 4: {2}, 5: {1}}
+
+
+def test_onnx_attached_minus_requires_two_matching_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    crop = np.full((28, 33), 255, dtype=np.uint8)
+    crop[4:24, 13:22] = crop[13:17, 5:13] = 0
+    assert scanned_tables._dash_at_edge(crop)
+    reads = iter((("-14.9", True), ("-14.9", True), ("-14.9", True), ("14.9", True)))
+    monkeypatch.setattr(scanned_tables, "_recognize", lambda *a, **k: next(reads))
+    assert scanned_tables._read_fused_minus(object(), "14.9", lambda _: crop, 1.25) == "-14.9"
+    assert scanned_tables._read_fused_minus(object(), "14.9", lambda _: crop, 1.25) is None
+    assert not scanned_tables._dash_at_edge(crop[:, 13:])
+
+
 def test_nuqta_repairs_only_the_unresolved_source_cell_in_scanned_grid(monkeypatch: pytest.MonkeyPatch) -> None:
     document, expected = _scan()
     values = iter(value for row in expected for value in row[1:])
@@ -261,11 +401,45 @@ def test_nuqta_repairs_only_the_unresolved_source_cell_in_scanned_grid(monkeypat
     assert table.value_boxes["1:1"][0] < table.value_boxes["1:2"][0]
 
 
+def test_ruled_scan_recovers_a_table_with_measure_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    document, expected = _scan(headings=["Area", "Land", "Water", "Total"])
+    measures = iter(value for row in expected for value in row[1:])
+    labels = iter(row[0] for row in expected)
+    monkeypatch.setattr(scanned_tables, "_numeric_read", lambda *a: (next(measures), True, False, []))
+    monkeypatch.setattr(scanned_tables, "_scan_label", lambda *a: (next(labels), True))
+    with document:
+        table = recover_scan_table(document[0], pymupdf.Rect(8, 8, 252, 92), object(), 1, False)
+    assert table is not None
+    assert table.cells == expected and table.header_row_count == 1
+    assert table.column_header_paths == [["Area"], ["Land"], ["Water"], ["Total"]]
+    assert len(table.value_boxes) == 9
+
+
 def test_historical_arabic_decimal_and_trailing_sign_keep_printed_digit_order() -> None:
     assert _numeric_ink("27ر1") == "27.1"
     assert _numeric_ink("4ر6-") == "-4.6"
     assert _numeric_ink("-4ر6") == "-4.6"
     assert _numeric_ink("1978") == "1978"
+    assert _numeric_ink("٣٢ و ٥ —") == "-32.5"
+    assert _numeric_ink("٣٢ و ٥") == "32.5"
+    assert _numeric_ink("32 و 5 أشخاص") == "32 و 5 أشخاص"
+    assert _numeric_ink("1978–1979") == "1978–1979"
+
+
+def test_cell_reader_retains_a_detached_minus_that_ocr_omits() -> None:
+    class OCR:
+        def _recognize(self, crop: np.ndarray, *, visual_order: bool = False) -> tuple[str, float]:
+            return "316", 0.99
+
+    crop = np.full((33, 100), 255, dtype=np.uint8)
+    for x in (15, 28, 41):
+        crop[8:25, x:x + 7] = 0
+    crop[15:17, 59:80] = 0
+    assert _numeric_read(OCR(), crop, None)[:2] == ("-316", True)
+    crop[15:17, 59:80] = 255
+    assert _numeric_read(OCR(), crop, None)[:2] == ("316", True)
+    crop[1:3, 59:80] = 0
+    assert _numeric_read(OCR(), crop, None)[:2] == ("316", True)
 
 
 def test_matching_bilingual_scan_corrects_only_punctuation_and_flags_digit_conflicts() -> None:
@@ -359,6 +533,76 @@ def test_historical_glyph_agreement_preserves_decimal_and_retains_alternative_re
     value, confirmed, glyph, alternatives = _numeric_read(OCR(), crop, Glyphs(["16.8", None, None, None]))
     assert not value and not confirmed and not glyph
     assert alternatives == ["16.8", "16"]
+
+
+def test_decimal_curl_splits_one_reading_without_rewriting_a_full_height_digit(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OCR:
+        def _recognize(self, image: np.ndarray, *, visual_order: bool = False) -> tuple[str, float]:
+            columns = (image[:, :, 0] < 185).any(axis=0)
+            runs = np.count_nonzero(np.diff(np.r_[False, columns]) == 1) // 2
+            return {1: "4", 2: "12"}.get(runs, "1284"), 0.99
+
+    crop = np.full((28, 51), 255, dtype=np.uint8)
+    for x in (4, 14, 37):
+        crop[6:19, x:x + 5] = 0
+    crop[9:15, 27:30] = 0
+    crop[14:17, 26:29] = 0
+    crop[16:21, 24:27] = 0
+    model = object.__new__(HistoricalDigits)
+    monkeypatch.setattr(HistoricalDigits, "read", lambda *args: "1284")
+    monkeypatch.setattr(HistoricalDigits, "classify", lambda *args: None)
+
+    assert _numeric_read(OCR(), crop, model)[:2] == ("12.4", True)
+    crop[:, 24:30] = 255
+    crop[6:19, 24:30] = 0
+    assert _numeric_read(OCR(), crop, model)[:2] == ("1284", True)
+
+
+def test_numeric_views_accept_a_supported_radix_and_confirm_digit_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    clean, contrast, detail, verification = (np.full((3, 3), i, dtype=np.uint8) for i in range(4))
+    values = ["-52.7", "-5297", "-527", "4125"]
+
+    def read(ocr: object, crop: np.ndarray, *args: object) -> tuple[str, bool, bool, list[str]]:
+        return values[int(crop[0, 0])], True, False, []
+
+    monkeypatch.setattr(scanned_tables, "_numeric_read", read)
+    model = object.__new__(HistoricalDigits)
+    assert scanned_tables._read_number_views(object(), clean, contrast, model)[:2] == ("-52.7", True)
+    values[:] = ["4120", "4120", "4125", "4125"]
+    assert scanned_tables._read_number_views(
+        object(), clean, contrast, model, finer=lambda factor: detail if factor < 2 else verification,
+    )[:2] == ("4125", True)
+    values[3] = "4126"
+    assert scanned_tables._read_number_views(
+        object(), clean, contrast, model, finer=lambda factor: detail if factor < 2 else verification,
+    )[:2] == ("4120", True)
+    values[:] = ["-12.4", "-12.4", "12.4", "12.4"]
+    monkeypatch.setattr(scanned_tables, "_detached_minus", lambda image: image is contrast)
+    assert scanned_tables._read_number_views(
+        object(), clean, contrast, model, finer=lambda factor: detail if factor < 2 else verification,
+    )[:2] == ("-12.4", True)
+    monkeypatch.setattr(scanned_tables, "_numeric_read", lambda *args: ("4120", True, True, []))
+    assert scanned_tables._read_number_views(
+        object(), clean, contrast, model, finer=lambda _: pytest.fail("a verified glyph does not need another render"),
+    )[:2] == ("4120", True)
+
+
+def test_finer_cells_reuse_a_table_render_in_source_coordinates() -> None:
+    document, _ = _scan()
+    with document:
+        page = document[0]
+        frame = pymupdf.Rect(8.2, 8.4, 252.8, 91.8)
+        raster_cache = {}
+        for clip in (pymupdf.Rect(104.1, 34.8, 145.2, 47.7), pymupdf.Rect(155.2, 52.1, 195.8, 65.7)):
+            recovered = scanned_tables._finer_number(page, frame, 4, raster_cache, clip, 1.5)
+            direct = page.get_pixmap(matrix=pymupdf.Matrix(6, 6), clip=clip, colorspace=pymupdf.csGRAY, alpha=False)
+            gray = np.frombuffer(direct.samples, dtype=np.uint8).reshape(direct.height, direct.width)
+            expected = scanned_tables._number_contrast(gray)
+            assert recovered.shape == expected.shape
+            actual_ink, expected_ink = recovered < 185, expected < 185
+            # MuPDF can slightly change antialiasing at different clip boundaries.
+            assert (actual_ink & expected_ink).sum() / (actual_ink | expected_ink).sum() > 0.97
+        assert set(raster_cache) == {1.5}
 
 
 def test_paired_published_value_can_confirm_a_physically_positioned_glyph_candidate() -> None:

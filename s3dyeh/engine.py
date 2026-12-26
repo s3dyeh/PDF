@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
 from time import perf_counter
-from typing import Any, BinaryIO, Callable, Iterable, Iterator, Literal, Mapping
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, Literal, Mapping
 
 import pymupdf
 
@@ -39,6 +39,9 @@ from .vision import RegionReader, _cells, _latex
 from .visual import reconcile_pie_frames, verify_panels
 from .visual_pages import visual_review_reason
 from .vllm import VLLM
+
+if TYPE_CHECKING:
+    from .table_structure import TableStructureModel
 
 # Extraction tolerances and evidence requirements.
 _TABLE_UNIT_CAPTION_GAP_POINTS = 2
@@ -795,6 +798,20 @@ def _parse_pages(
     assets = runtime.local_model_dir
     cache = _session.get()
     models = cache if cache is not None else {}
+
+    def table_structure_model() -> TableStructureModel:
+        from .table_structure import TableStructureModel
+
+        key = ("table_structure_v2", runtime)
+        if key not in models:
+            if runtime.arabic_book_enabled:
+                from .nuqta_primary import _structure
+
+                models[key] = _structure(runtime)
+            else:
+                models[key] = TableStructureModel(Path(runtime.table_structure_dir))
+        return models[key]
+
     has_layout = bool(assets and all((Path(assets) / f).is_file() for f in LAYOUT_FILES))
     # Flash can use an OCR-only installation. Explicit layout requests still
     # require the model, and Basic validates the configured directory.
@@ -910,7 +927,9 @@ def _parse_pages(
             if not runtime.arabic_book_enabled and assets and ocr_mode != "txt" and use_layout and all((Path(assets) / name).is_file() for name in OCR_FILES):
                 from .scanned_tables import recover_scanned_tables
 
-                pages[-1] = recover_scanned_tables(page, pages[-1], regions, Path(assets), analyze_images)
+                structure = table_structure_model() if runtime.table_structure_dir else None
+                pages[-1] = recover_scanned_tables(page, pages[-1], regions, Path(assets), analyze_images,
+                                                  structure=structure)
             if preserve_styles:
                 pages[-1] = native_styles(page, pages[-1])
             if analyze_images:
@@ -954,17 +973,10 @@ def _parse_pages(
     # Check all extracted matrices before filtering for visual review.
     references = frozenset(ref for p in pages for image in p.images for ref in image.source_tables)
     if runtime.table_structure_dir and ocr_mode != "ocr" and any(p.status != "blank" and not p.processing.get("nuqta_primary") for p in pages):
-        from .table_structure import TableStructureModel, recover_page
+        from .table_structure import recover_page
 
-        key = ("table_structure_v2", runtime)
-        if key not in models:
-            if runtime.arabic_book_enabled:
-                from .nuqta_primary import _structure
-
-                models[key] = _structure(runtime)
-            else:
-                models[key] = TableStructureModel(Path(runtime.table_structure_dir))
-        pages = [recover_page(models[key], pdf[p.page_idx], p, structure_regions.get(p.page_idx + 1, []),
+        structure = table_structure_model()
+        pages = [recover_page(structure, pdf[p.page_idx], p, structure_regions.get(p.page_idx + 1, []),
                               image_analysis, cited=references) if p.status != "blank" and not p.processing.get("nuqta_primary") else p for p in pages]
     if runtime.nuqta_table_cells_enabled and ocr_mode != "txt" and not (nuqta_run and nuqta_run.blocked_reason):
         from .nuqta_table_review import needs_table_review, review_table_page

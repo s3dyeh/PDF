@@ -9,7 +9,7 @@ from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from time import monotonic
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
 import pymupdf
@@ -17,6 +17,9 @@ from PIL import Image, ImageOps
 
 from . import defaults
 from .ocr_worker import OcrTimeoutError, read_pixmap
+
+if TYPE_CHECKING:
+    from .ocr import ArabicOCR
 
 # Extraction tolerances and evidence requirements.
 _OCR_CONSENSUS_DPI_COUNT = 2
@@ -149,7 +152,7 @@ def verified_decorative_background(page: pymupdf.Page, tessdata: str, model_dire
 
 
 @lru_cache(maxsize=2)
-def _local_ocr(model_directory: str):
+def _local_ocr(model_directory: str) -> ArabicOCR:
     from .ocr import ArabicOCR
     return ArabicOCR(Path(model_directory))
 
@@ -259,10 +262,15 @@ def read_enhanced_region(page: pymupdf.Page, box: pymupdf.Rect, tessdata: str, d
     """Independently read low-contrast ink, preserving the original pixel origin."""
     pix = page.get_pixmap(clip=box, dpi=dpi, alpha=False, colorspace=pymupdf.csRGB)
     raster = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-    enhanced = ImageOps.autocontrast(ImageOps.grayscale(raster), cutoff=_OCR_AUTOCONTRAST_CUTOFF_PERCENT).convert("RGB")
+    enhanced = enhance_scan_contrast(raster).convert("RGB")
     encoded = BytesIO()
     enhanced.save(encoded, format="PNG")
     return _ocr_pixmap(pymupdf.Pixmap(encoded.getvalue()), pymupdf.Rect(pix.irect), box, tessdata, dpi)
+
+
+def enhance_scan_contrast(raster: Image.Image, *, cutoff: float = _OCR_AUTOCONTRAST_CUTOFF_PERCENT) -> Image.Image:
+    """Stretch grayscale contrast without resampling or moving source ink."""
+    return ImageOps.autocontrast(ImageOps.grayscale(raster), cutoff=cutoff)
 
 
 def _ocr_pixmap(pix: pymupdf.Pixmap, origin: pymupdf.Rect, box: pymupdf.Rect, tessdata: str, dpi: int) -> list[Line]:

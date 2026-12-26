@@ -135,9 +135,10 @@ class ArabicOCR:
             return text, score
         return "", 0.0
 
-    def lines(self, page: pymupdf.Page) -> Iterator[dict[str, Any]]:
-        scale = min(_PAGE_ZOOM, MAX_RENDERED_PAGE_EDGE / max(page.rect.width, page.rect.height))
-        image = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
+    def lines(self, page: pymupdf.Page, *, zoom: float = _PAGE_ZOOM, clip: pymupdf.Rect | None = None) -> Iterator[dict[str, Any]]:
+        bounds = page.rect if clip is None else clip
+        scale = min(zoom, MAX_RENDERED_PAGE_EDGE / max(bounds.width, bounds.height))
+        image = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, colorspace=pymupdf.csRGB, alpha=False)
         width, height = (
             max(_MODEL_STRIDE, round(n / _MODEL_STRIDE) * _MODEL_STRIDE) for n in (image.width, image.height)
         )
@@ -150,7 +151,8 @@ class ArabicOCR:
         scores = self.detector.run(None, {self.detector.get_inputs()[0].name: batch})[0][0, 0]
         h, w = scores.shape
         retries = 0
-        transform = pymupdf.Rect(0, 0, 1, 1).torect(page.rect)
+        transform = pymupdf.Rect(0, 0, 1, 1).torect(bounds)
+        to_page = page.rect.torect(pymupdf.Rect(0, 0, defaults.COORDINATE_SCALE, defaults.COORDINATE_SCALE))
         for index, box in enumerate(_regions(scores)):
             if index >= _MAX_DETECTED_LINES:
                 yield {"page_idx": page.number, "type": "ocr_review", "issue": "line_limit"}
@@ -199,7 +201,7 @@ class ArabicOCR:
                 yield {
                     "type": "text",
                     "page_idx": page.number,
-                    "bbox": [round(f * defaults.COORDINATE_SCALE) for f in relative],
+                    "bbox": [round(f) for f in region * to_page],
                     "text": space_arabic_digits(text),
                     "score": score,
                     "retried": retried,

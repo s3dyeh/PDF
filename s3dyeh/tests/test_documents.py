@@ -214,6 +214,50 @@ def test_loopback_service() -> None:
         assert client.delete(url).status_code == 200 and client.get(url).status_code == 404
 
 
+def test_loopback_reports_progress_before_extraction_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from threading import Event
+    from typing import Any
+
+    from fastapi.testclient import TestClient
+
+    from s3dyeh.server import DocumentParser, create_app
+
+    reported, finish = Event(), Event()
+    original = DocumentParser.parse
+
+    def paused(parser: DocumentParser, source: bytes, **options: Any) -> ParseResult:
+        options["on_progress"](1, 2)
+        reported.set()
+        assert finish.wait(5)
+        return original(parser, source, **options)
+
+    monkeypatch.setattr(DocumentParser, "parse", paused)
+    with TestClient(create_app()) as client:
+        headers = {"Content-Type": "application/octet-stream"}
+
+        def submit() -> str:
+            return "/tasks/" + client.post("/tasks?suffix=txt", headers=headers, content=b"report").json()["id"]
+
+        try:
+            running = submit()
+            assert reported.wait(5)
+            queued = submit()
+            assert client.get(running).json() == {"state": "running", "progress": {"completed": 1, "total": 2}}
+            assert client.get(queued).json() == {"state": "queued", "progress": {"completed": 0, "total": None}}
+            assert client.delete(queued).is_success
+        finally:
+            finish.set()
+        for _ in range(100):
+            status = client.get(running).json()
+            if status["state"] == "ready":
+                break
+            time.sleep(0.01)
+        assert status["state"] == "ready"
+        assert status["progress"] == {"completed": status["pages"], "total": status["pages"]}
+
+
 def test_legacy() -> None:
     pytest.importorskip("striprtf")
     xlwt = pytest.importorskip("xlwt")
@@ -330,24 +374,34 @@ def test_client_contract_and_source_selection(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(ValueError):
         Client().status("../doc")
     with pymupdf.open() as pdf:
-        pdf.new_page(width=400, height=500).insert_text((30, 40), "Sample content")
+        pdf.new_page(width=400, height=500).insert_text((30, 40), "Sample content\nPublished: October 2025")
         data = pdf.tobytes()
     sdk = Client()
     with TestClient(create_app()) as transport:
 
         def call(method: str, path: str, body: bytes | None = None, **params: Any) -> bytes:
             response = transport.request(
-                method, path, params=params, content=body, headers={"Content-Type": "application/octet-stream"}
+                method, path, params={key: value for key, value in params.items() if value is not None},
+                content=body, headers={"Content-Type": "application/octet-stream"},
             )
             assert response.is_success, response.text[:200]
             return response.content
 
         monkeypatch.setattr(sdk, "_request", call)
-        key = sdk.submit(data, ocr_mode="txt")
+        key = sdk.submit(data, file_name="تقرير.pdf", ocr_mode="txt")
         assert sdk.wait(key, interval=0.01)["pages"] == 1
         entry = sdk.read(key, page=1)["blocks"][0]
         assert sdk.image(key, entry["citation"]).startswith(b"\x89PNG")
-        assert "Sample" in sdk.result(key).pages[0].text
+        result = sdk.result(key)
+        assert "Sample" in result.pages[0].text
+        assert result.metadata()["file_name"] == "تقرير.pdf"
+        assert result.metadata()["file_size_bytes"] == len(data)
+        assert sdk.download(key, "metadata_md").decode("utf-8") == result.metadata_markdown()
+        assert "publication_date" not in result.metadata()["publication"]
+        assert sdk.metadata(key, nodes=("dates",), ocr=False)["publication"]["publication_date"]["source_page"] == 1
+        assert "**Published** October 2025 · source p. 1" in sdk.metadata(key, ocr=False, markdown=True)
+        assert "publication_date" not in sdk.result(key).metadata()["publication"]
+        assert transport.post(f"/tasks/{key}/metadata?nodes=unknown").status_code == 422
         with pymupdf.open(stream=sdk.download(key, "pdf", layout="original"), filetype="pdf") as original:
             assert original[0].rect.width == 400
         sdk.remove(key)

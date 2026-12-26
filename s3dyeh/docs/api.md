@@ -27,11 +27,13 @@ with DocumentParser(tier="auto", ocr_mode="txt") as parser:
     result = parser.parse(Path("report.pdf"), page_range="1-5")
 ```
 
+File paths and named streams supply a source basename. For bytes or an unnamed stream, pass `file_name="report.pdf"` if the original name is available. Unavailable names are recorded as `null` in JSON.
+
 ## Source-oriented objects
 
 | Object | Main fields |
 | --- | --- |
-| `ParseResult` | `pages`, `total_pages`, `tables`, `images`, `charts`, `formulas`, `qr_codes`, `document_id`, `usage` |
+| `ParseResult` | `pages`, `total_pages`, `tables`, `images`, `charts`, `formulas`, `qr_codes`, `document_id`, `file_name`, `file_size_bytes`, `usage` |
 | `Page` | `page_idx` (zero-based), `text`, `status`, `blocks`, `processing` |
 | `Block` | `page_number` (one-based), `locator`, `bbox`, `text`, `kind`, `role`, `normalized_text` |
 | `Table` | `cells`, `header_row_count`, `column_header_paths`, `cell_spans`, `value_boxes`, `requires_review`, `locator`, `bbox` |
@@ -44,6 +46,8 @@ Bounding boxes on Python PDF source blocks use visible PDF points measured from 
 | Method | Return or effect |
 | --- | --- |
 | `result.markdown()` | Source Markdown as text |
+| `result.metadata()` | Publication details, contents, file identity, extraction coverage, counts, and source references |
+| `result.metadata_markdown()` | Document profile as Markdown with relative links to the export |
 | `result.to_dict()` / `result.to_json()` | Portable middle JSON representation |
 | `result.structured_content()` | Structured source content |
 | `result.save(directory)` | Write a complete export to a new or empty directory |
@@ -55,7 +59,21 @@ Bounding boxes on Python PDF source blocks use visible PDF points measured from 
 | `result.window(page=..., locator=..., query=..., limit=...)` | Read a bounded part of the saved result |
 | `result.crop(source, locator, dpi=...)` | Source PNG crop with document-identity verification |
 
-The supported render names include `markdown`, `html`, `zip`, `docx`, `epub`, `pdf`, `latex_zip`, `structured_content`, `rag_md`, `pre_ingestion`, and `pre_ingestion_clean`. Return types depend on the target; Markdown and HTML are text, archive and file formats are bytes, and structured targets return structured data.
+Pass `cell=(row, column)` to crop a positioned numeric cell by its zero-based table coordinates. Gradio's **Review** tab uses the existing statistical review plan, unverified OCR cells and table flags. It shows a source table crop when the cell position is unavailable.
+
+The supported render names include `markdown`, `metadata_md`, `html`, `zip`, `docx`, `epub`, `pdf`, `latex_zip`, `structured_content`, `rag_md`, `pre_ingestion`, and `pre_ingestion_clean`. Markdown and HTML return text. Archive and file formats return bytes, and structured targets return structured data.
+
+Directory and ZIP exports include `metadata.md`. To add descriptive PDF metadata, call `enrich_metadata(result, source)` after `parse` completes. The original PDF must match the extraction. The `nodes` argument selects `identity` (title, publisher and issue), `dates` (publication date, data period and copyright date), and `contents` (chapter and section references). The returned result can be rendered or saved with the existing export methods. Each call can add nodes to a previously enriched result.
+
+The dates node reads printed evidence on title pages, covers and imprints. It distinguishes issue dates, data periods and copyright dates using nearby labels and visible datelines. Month names come from locale data. When both Hijri and Gregorian years are printed, it records the printed Gregorian value. An edition year can be refined by a more precise dateline. When a publication date or period is missing, or a cover supplies only a year, it uses the configured recognizer on eligible pages within the extraction range. It can crop a cover footer or the leading text of a scanned imprint. Two readings of the same physical page must agree on the field and date for an OCR value to be accepted. Use `ocr=False` for native text only. Fields with insufficient evidence are omitted.
+
+For HTTP, submit a PDF with `POST /tasks` and wait for `GET /tasks/{key}` to return `ready`. Then request `POST /tasks/{key}/metadata?nodes=identity,dates,contents&format=md`. Use `format=json` for structured evidence. The SDK exposes the same operation as `client.metadata(key, nodes=("dates",), markdown=True)`. An extraction task can serve multiple metadata requests with different nodes.
+
+The Markdown cites physical PDF pages for publication details. Structured fields retain the supporting text from both OCR readings when used. Printed page references for chapters and sections come from the document's contents and can differ from physical PDF pages.
+
+The `metadata` field in `middle_json.json` and `structured_content.json` also carries extraction coverage, embedded PDF properties, and identifiers for automated imports. Its `document_id` is the SHA-256 of the original file and matches the evidence document ID. Keep locators with their originating export, since parsing options can change block boundaries. Page records map parsed pages to physical source pages, including when long pages are split.
+
+Character and word counts use extracted text blocks and individual table cells on the parsed pages, excluding derived outline entries. Characters are Unicode code points. Words are whitespace-separated tokens containing a letter or number. Paragraph count measures body text blocks. Tables count individual source table parts, and images include charts. Use `ParseResult.load` and `enrich_metadata` with the original PDF to enrich a saved extraction.
 
 ## Evidence and retrieval
 
@@ -86,6 +104,8 @@ matches = library.search("revenue", limit=10)
 ```
 
 `Library` retains document results in a local SQLite store. `Client` provides submission, polling, read, source image, and download operations for the local HTTP service. Start the optional service with `pip install 's3dyeh[server]'` and `s3dyeh serve --port 8765`. The optional graphical reader uses `s3dyeh gradio`.
+
+`client.status(key)` and `GET /tasks/{key}` include `progress.completed` and `progress.total` for the selected pages. The total is `null` until the parser reports a page count. While final processing runs, all pages can be counted before the task becomes `ready`.
 
 ## Extension protocols
 

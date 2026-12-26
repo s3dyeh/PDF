@@ -7,11 +7,12 @@ import hashlib
 import re
 from contextvars import ContextVar
 from dataclasses import replace
-from pathlib import Path
+from os import fstat
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import RLock
 from time import perf_counter
-from typing import Any, BinaryIO, Callable, Iterable, Iterator, Literal, Mapping
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Iterator, Literal, Mapping
 
 import pymupdf
 
@@ -39,6 +40,9 @@ from .vision import RegionReader, _cells, _latex
 from .visual import reconcile_pie_frames, verify_panels
 from .visual_pages import visual_review_reason
 from .vllm import VLLM
+
+if TYPE_CHECKING:
+    from .table_structure import TableStructureModel
 
 # Extraction tolerances and evidence requirements.
 _TABLE_UNIT_CAPTION_GAP_POINTS = 2
@@ -624,6 +628,7 @@ def parse(
     path: Source,
     *,
     file_suffix: str = "",
+    file_name: str = "",
     split_long_pages: bool = False,
     preserve_styles: bool = False,
     page_range: str = "",
@@ -653,11 +658,14 @@ def parse(
         suffix = file_suffix.lower().lstrip(".")
         if suffix and not re.fullmatch("[a-z0-9]{1,12}", suffix):
             raise ValueError(message("error.invalid_file_suffix"))
+        input_name = path if isinstance(path, (str, Path)) else getattr(path, "name", "")
+        name = file_name or (str(input_name) if isinstance(input_name, (str, Path)) else "")
+        source_name = PureWindowsPath(name).name if name else None
         if isinstance(path, (str, Path)):
             source = Path(path)
         else:
             data = path if isinstance(path, bytes) else path.read()
-            suffix = suffix or Path(str(getattr(path, "name", ""))).suffix.lower().lstrip(".")
+            suffix = suffix or Path(source_name or "").suffix.lower().lstrip(".")
             if not suffix:
                 if data.startswith(b"%PDF-"):
                     suffix = "pdf"
@@ -676,6 +684,7 @@ def parse(
             source.write_bytes(data)
         suffix = suffix or source.suffix.lower().lstrip(".")
         with source.open("rb") as stream:
+            source_size = fstat(stream.fileno()).st_size
             identity = hashlib.file_digest(stream, "sha256").hexdigest()
         if suffix in FORMATS:
             pages = read_document(source, suffix, image_analysis)
@@ -683,7 +692,8 @@ def parse(
             if on_progress:
                 on_progress(len(selected), len(selected))
             selected = [replace(p, processing=routing.start(p.processing, tier)) for p in selected]
-            result = ParseResult(selected, len(pages), tier, "native", suffix, identity)
+            result = ParseResult(selected, len(pages), tier, "native", suffix, identity,
+                                 file_name=source_name, file_size_bytes=source_size)
             return replace(result, usage=usage.report(result, requested, started, []))
         wants_models = auto_models and (tier != "flash" or ocr_mode != "txt" or bool(layout_pages.strip()))
         needs_models = tier in {"standard", "advanced"} or ocr_mode == "ocr" or layout_pages.strip().lower() not in {"", "auto"}
@@ -691,9 +701,11 @@ def parse(
                                         nuqta=nuqta), usage.model_calls() as calls:
             from .access import prepare_pages
 
+            runtime = load_pdf_runtime()
+            nuqta_run = NuqtaRun() if runtime.arabic_book_enabled and ocr_mode != "txt" else None
+            original = source
             source, origins = prepare_pages(source, Path(scratch), split_long_pages)
             with pymupdf.open(source) as pdf:
-                source_title = ((pdf.metadata or {}).get("title") or "").strip()
                 ignored = set()
                 if ocr_mode != "txt":
                     selected = (n for first, last in _ranges(page_range, len(pdf)) for n in range(first, last + 1))
@@ -717,12 +729,25 @@ def parse(
                     on_vision_progress,
                     identity,
                     on_ocr_progress,
+                    nuqta_run=nuqta_run,
                 )
                 for page in result.pages:
                     if page.page_idx + 1 in ignored:
                         page.processing["embedded_ocr_ignored"] = True
+                embedded = pdf.metadata or {}
+                if source != original and suffix == "pdf":
+                    with pymupdf.open(original) as original_pdf:
+                        embedded = original_pdf.metadata or {}
+                source_title = (embedded.get("title") or "").strip()
+                source_properties = {
+                    label: value for key, label in (
+                        ("author", "author"), ("subject", "subject"), ("keywords", "keywords"),
+                        ("creationDate", "created_at"), ("modDate", "modified_at"),
+                    ) if (value := (embedded.get(key) or "").strip())
+                }
             result = replace(
-                result, file_suffix=suffix or "pdf", document_id=identity, page_sources=origins, source_title=source_title
+                result, file_suffix=suffix or "pdf", document_id=identity, page_sources=origins, source_title=source_title,
+                file_name=source_name, file_size_bytes=source_size, source_properties=source_properties,
             )
             return replace(result, usage=usage.report(result, requested, started, calls))
 
@@ -771,6 +796,8 @@ def _parse_pages(
     on_vision_progress: Callable[[int, int], None] | None = None,
     document_id: str = "",
     on_ocr_progress: Callable[[int, int], None] | None = None,
+    *,
+    nuqta_run: NuqtaRun | None = None,
 ) -> ParseResult:
     pages = []
     plots = {}
@@ -791,10 +818,23 @@ def _parse_pages(
     layout = None
     layout_ranges = _ranges("" if automatic_layout else layout_pages, total)
     runtime = load_pdf_runtime()
-    nuqta_run = NuqtaRun() if runtime.arabic_book_enabled else None
     assets = runtime.local_model_dir
     cache = _session.get()
     models = cache if cache is not None else {}
+
+    def table_structure_model() -> TableStructureModel:
+        from .table_structure import TableStructureModel
+
+        key = ("table_structure_v2", runtime)
+        if key not in models:
+            if runtime.arabic_book_enabled:
+                from .nuqta_primary import _structure
+
+                models[key] = _structure(runtime)
+            else:
+                models[key] = TableStructureModel(Path(runtime.table_structure_dir))
+        return models[key]
+
     has_layout = bool(assets and all((Path(assets) / f).is_file() for f in LAYOUT_FILES))
     # Flash can use an OCR-only installation. Explicit layout requests still
     # require the model, and Basic validates the configured directory.
@@ -910,7 +950,9 @@ def _parse_pages(
             if not runtime.arabic_book_enabled and assets and ocr_mode != "txt" and use_layout and all((Path(assets) / name).is_file() for name in OCR_FILES):
                 from .scanned_tables import recover_scanned_tables
 
-                pages[-1] = recover_scanned_tables(page, pages[-1], regions, Path(assets), analyze_images)
+                structure = table_structure_model() if runtime.table_structure_dir else None
+                pages[-1] = recover_scanned_tables(page, pages[-1], regions, Path(assets), analyze_images,
+                                                  structure=structure)
             if preserve_styles:
                 pages[-1] = native_styles(page, pages[-1])
             if analyze_images:
@@ -954,17 +996,10 @@ def _parse_pages(
     # Check all extracted matrices before filtering for visual review.
     references = frozenset(ref for p in pages for image in p.images for ref in image.source_tables)
     if runtime.table_structure_dir and ocr_mode != "ocr" and any(p.status != "blank" and not p.processing.get("nuqta_primary") for p in pages):
-        from .table_structure import TableStructureModel, recover_page
+        from .table_structure import recover_page
 
-        key = ("table_structure_v2", runtime)
-        if key not in models:
-            if runtime.arabic_book_enabled:
-                from .nuqta_primary import _structure
-
-                models[key] = _structure(runtime)
-            else:
-                models[key] = TableStructureModel(Path(runtime.table_structure_dir))
-        pages = [recover_page(models[key], pdf[p.page_idx], p, structure_regions.get(p.page_idx + 1, []),
+        structure = table_structure_model()
+        pages = [recover_page(structure, pdf[p.page_idx], p, structure_regions.get(p.page_idx + 1, []),
                               image_analysis, cited=references) if p.status != "blank" and not p.processing.get("nuqta_primary") else p for p in pages]
     if runtime.nuqta_table_cells_enabled and ocr_mode != "txt" and not (nuqta_run and nuqta_run.blocked_reason):
         from .nuqta_table_review import needs_table_review, review_table_page

@@ -1566,9 +1566,9 @@ def recover_units(
     if scan_regions is not None and scan_assets:
         from .scanned_tables import recover_scanned_tables
 
-        result = recover_scanned_tables(page, result, scan_regions, scan_assets, False)
+        result = recover_scanned_tables(page, result, scan_regions, scan_assets, False, structure=model)
         if result.processing.get("scanned_tables"):
-            plan["scanned_tables"] = result.processing["scanned_tables"]
+            plan.update({key: result.processing[key] for key in ("scanned_tables", "scanned_table_geometry")})
         if result.processing.get("nuqta_table_ocr"):
             plan["nuqta_table_ocr"] = result.processing["nuqta_table_ocr"]
             plan["ocr_calls"] = {**plan.get("ocr_calls", {}),

@@ -496,5 +496,22 @@
   "ui.uploaded": "تم رفع",
   "ui.vision_extracted_table_awaiting_review": "جدول مستخرج بنموذج الرؤية، يحتاج مراجعة",
   "ui.waiting_for_a_file": "بانتظار ملف",
-  "ui.waiting_for_the_previous_request": "بانتظار انتهاء الطلب السابق"
+  "ui.waiting_for_the_previous_request": "بانتظار انتهاء الطلب السابق",
+  "review.ambiguous_headers": "عناوين الأعمدة ملتبسة",
+  "review.arithmetic_mismatch": "الإجمالي المطبوع يختلف عن مجموع مكوّناته",
+  "review.column_total": "إجمالي العمود يختلف عن مجموع محتوياته",
+  "review.gender_total": "الإجمالي يختلف عن مجموع القيم حسب الجنس",
+  "review.nationality_total": "الإجمالي يختلف عن مجموع القيم حسب الجنسية",
+  "review.invalid_numeric_cell": "تعذّرت قراءة قيمة الخلية كرقم",
+  "review.packed_numbers": "تظهر عدة أرقام في خلية واحدة",
+  "review.parser_flag": "أشار المحلّل إلى أن الجدول يحتاج مراجعة",
+  "review.unverified_ocr_cell": "تعذّر تأكيد قراءة هذه الخلية بالتعرّف الضوئي",
+  "ui.review_tab": "المراجعة",
+  "ui.review_load": "عرض العناصر التي تحتاج مراجعة",
+  "ui.review_empty": "لا توجد عناصر في الجداول تحتاج مراجعة",
+  "ui.review_table": "صفحة {page} · جدول {table}",
+  "ui.review_cell": "صف {row} · عمود {column}",
+  "ui.review_source_cell": "الخلية في المصدر",
+  "ui.review_source_table": "الجدول في المصدر",
+  "ui.review_source_unavailable": "قصاصة المصدر غير متاحة"
 }

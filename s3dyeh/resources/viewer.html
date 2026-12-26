@@ -22,11 +22,23 @@ if(!offset)el('text').replaceChildren();for(const b of x.blocks){let title=docum
 offset=x.next_offset;el('next').hidden=offset===null;el('reader').hidden=false}
 el('search').onsubmit=e=>{e.preventDefault();offset=0;read().catch(fail)};el('next').onclick=()=>read().catch(fail);
 el('upload').onsubmit=async e=>{e.preventDefault();el('start').disabled=true;el('metrics').hidden=true;el('links').replaceChildren();el('reader').hidden=true;el('status').textContent='${extracting}…';
-try{const f=el('file').files[0],opts=new URLSearchParams({suffix:f.name.split('.').pop(),pages:el('pages').value});
+try{const f=el('file').files[0],opts=new URLSearchParams({suffix:f.name.split('.').pop(),file_name:f.name,pages:el('pages').value});
 const x=await call('/tasks?'+opts,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});task='/tasks/'+x.id;
-for(;;){const job=await call(task);if(job.state==='failed')throw Error(job.error);if(job.state==='ready'){el('usage').textContent=JSON.stringify(job.usage,null,2);el('metrics').hidden=false;el('status').textContent=job.pages+' ${page} · '+job.tables+' ${table} · '+job.images+' ${image}';break}await new Promise(r=>setTimeout(r,${poll_ms}))}
+for(;;){
+const job=await call(task);if(job.state==='failed')throw Error(job.error);
+if(job.state==='ready'){el('usage').textContent=JSON.stringify(job.usage,null,2);el('metrics').hidden=false;el('status').textContent=job.pages+' ${page} · '+job.tables+' ${table} · '+job.images+' ${image}';break}
+const {completed,total}=job.progress;
+el('status').textContent=job.state==='queued' ? '${waiting_for_the_previous_request}'
+    : total===null ? '${opening_document}' : completed===total ? '${preparing_result}'
+    : '${progress}'.replace('{current}',completed).replace('{count}',total);
+await new Promise(r=>setTimeout(r,${poll_ms}))}
 const formatLabels=${format_labels};
 for(const kind of ${formats}){const a=document.createElement('a');a.href=task+'/result?format='+kind;a.textContent=formatLabels[kind];
+if(kind==='metadata_md'&&f.name.toLowerCase().endsWith('.pdf')){
+const endpoint=task+'/metadata?format=md';a.onclick=async e=>{e.preventDefault();if(a.hasAttribute('aria-busy'))return;a.setAttribute('aria-busy','true');
+try{const response=await fetch(endpoint,{method:'POST'});if(!response.ok){const error=await response.json();throw Error(error.detail||response.status)}
+const url=URL.createObjectURL(await response.blob()),download=document.createElement('a');download.href=url;download.download='metadata.md';download.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+catch(error){fail(error)}finally{a.removeAttribute('aria-busy')}}}
 if(kind==='rag_md')a.dataset.rag=kind;
 el('links').append(a)}
 const refresh=()=>el('links').querySelectorAll('a[data-rag]').forEach(link=>{

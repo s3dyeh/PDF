@@ -496,5 +496,22 @@
   "ui.uploaded": "Uploaded",
   "ui.vision_extracted_table_awaiting_review": "Vision-extracted table awaiting review",
   "ui.waiting_for_a_file": "Waiting for a file",
-  "ui.waiting_for_the_previous_request": "Waiting for the previous request"
+  "ui.waiting_for_the_previous_request": "Waiting for the previous request",
+  "review.ambiguous_headers": "Ambiguous column headers",
+  "review.arithmetic_mismatch": "Printed total differs from its components",
+  "review.column_total": "Column total differs from its components",
+  "review.gender_total": "Total differs from the sum by gender",
+  "review.nationality_total": "Total differs from the sum by nationality",
+  "review.invalid_numeric_cell": "The cell value could not be read as a number",
+  "review.packed_numbers": "Multiple numbers appear in one cell",
+  "review.parser_flag": "The extractor flagged this table",
+  "review.unverified_ocr_cell": "OCR could not confirm this cell",
+  "ui.review_tab": "Review",
+  "ui.review_load": "Show items for review",
+  "ui.review_empty": "No table items need review",
+  "ui.review_table": "Page {page} · Table {table}",
+  "ui.review_cell": "Row {row} · Column {column}",
+  "ui.review_source_cell": "Source cell",
+  "ui.review_source_table": "Source table",
+  "ui.review_source_unavailable": "Source crop is unavailable"
 }

@@ -19,6 +19,7 @@ READER_FORMATS = (
 )
 _EXTENSIONS = {
     "markdown": "md",
+    "metadata_md": "metadata.md",
     "rag_md": "rag.md",
     "rag_md_review": "rag.review.md",
     "structured_content": "json",

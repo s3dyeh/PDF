@@ -1,6 +1,6 @@
 """S3dyeh PDF local parsing and OCR."""
 
-__version__ = "1.5.15"
+__version__ = "1.5.19"
 
 from .book import TableGroup, normalize_for_search
 from .comparison import compare
@@ -8,6 +8,7 @@ from .digits import normalize_digits
 from .documentation import documentation
 from .engine import DocumentParser, parse, parse_async, parse_many
 from .library import Client, Library
+from .metadata_job import METADATA_NODES, MetadataNode, enrich_metadata
 from .models import download_models, model_status
 from .pdf import (
     Block,
@@ -31,7 +32,7 @@ from .render import render
 from .review_plan import plan_statistical_review
 from .runtime import Nuqta
 from .vision import RegionReader
-from .vllm import ModelRequest, VLLM
+from .vllm import VLLM, ModelRequest
 
 __all__ = [
     "Library",
@@ -47,6 +48,8 @@ __all__ = [
     "VLLM",
     "ModelRequest",
     "Nuqta",
+    "MetadataNode",
+    "METADATA_NODES",
     "Table",
     "TextRun",
     "Page",
@@ -55,6 +58,7 @@ __all__ = [
     "RagChunking",
     "compare",
     "documentation",
+    "enrich_metadata",
     "download_models",
     "model_status",
     "plan_statistical_review",

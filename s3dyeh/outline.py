@@ -57,6 +57,7 @@ class OutlineEntry:
     target: int
     depth: int
     bounds: Bounds | None = None
+    label: str = ""
 
     @property
     def locator(self) -> str:
@@ -121,7 +122,7 @@ def _contents_entries(page: Page, lines: list[_Line]) -> list[OutlineEntry]:
             continue
         kind, title = heading
         bounds = tuple(pymupdf.Rect(line.source) | pymupdf.Rect(aligned[0].source))
-        entries.append(OutlineEntry(title, kind, page.number + 1, len(entries), folio, _DEPTH[kind], bounds))
+        entries.append(OutlineEntry(title, kind, page.number + 1, len(entries), folio, _DEPTH[kind], bounds, line.text))
     return entries
 
 
@@ -139,7 +140,7 @@ def _bookmark_entries(document: Document) -> list[OutlineEntry]:
             continue
         heading = _typed_heading(label)
         kind, title = heading or ("section" if depth == 1 else "subsection", label)
-        entries.append(OutlineEntry(title, kind, target, ordinal, target, depth))
+        entries.append(OutlineEntry(title, kind, target, ordinal, target, depth, label=label))
     return entries if _in_order(entries) else []
 
 
@@ -159,6 +160,7 @@ class PdfDocumentOutline:
         self._printed = not entries
         if self._printed:
             entries = self._printed_entries()
+        self.entries = tuple(entries)
         self._anchors: dict[int, list[OutlineEntry]] = defaultdict(list)
         self._paths: list[tuple[int, list[dict[str, str]]]] = []
         stack: list[OutlineEntry] = []
@@ -168,6 +170,10 @@ class PdfDocumentOutline:
                 stack.pop()
             stack.append(entry)
             self._paths.append((entry.target, [item.reference() for item in stack]))
+
+    @property
+    def uses_printed_contents(self) -> bool:
+        return self._printed
 
     def _page_lines(self, index: int) -> list[_Line]:
         try:

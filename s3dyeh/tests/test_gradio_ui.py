@@ -1,10 +1,43 @@
+import base64
+import io
+import re
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
 import pymupdf
 import pytest
+from PIL import Image as PILImage
 
 from s3dyeh import Image, Page, ParseResult, parse
+
+
+def test_review_source_preview_crops_numeric_cells_and_falls_back_to_table() -> None:
+    from s3dyeh.examples.sample import example_source
+    from s3dyeh.gradio_ui import _review_items, _review_preview, ui
+
+    with example_source(None) as source:
+        result = parse(source, tier="basic", ocr_mode="txt", auto_models=False)
+        (table,) = result.tables
+        table.value_boxes["1:2"] = [270, 115, 350, 140]
+        table.ocr_unverified_cells.append([1, 2])
+        entry, *_ = _review_items(result)
+        assert entry.cell == (1, 2) and entry.value == "135" and entry.reasons == ("unverified_ocr_cell",)
+        entry = replace(entry, value='<img src="test">')
+
+        def size(html: str) -> tuple[int, int]:
+            match = re.search(r'src="data:image/png;base64,([^"]+)"', html)
+            assert match
+            with PILImage.open(io.BytesIO(base64.b64decode(match[1]))) as crop:
+                return crop.size
+
+        html = _review_preview(result, str(source), entry)
+        assert ui("ui.review_source_cell") in html and "&lt;img" in html
+        table_html = _review_preview(result, str(source), replace(entry, has_cell_box=False))
+        assert ui("ui.review_source_table") in table_html and size(html)[0] < size(table_html)[0]
+        assert ui("ui.review_source_unavailable") in _review_preview(result, None, entry)
+        with pytest.raises(ValueError):
+            result.crop(source, table.locator, cell=(2, 2))
 
 
 def test_parallel_preview_wraps_text_inside_each_column(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,9 +132,15 @@ def test_gradio_uses_automatic_reading(tmp_path: Path, monkeypatch: pytest.Monke
     assert not any(c["props"].get("elem_id") == "tier" for c in app.config["components"])
     fn = next(dep for dep in app.fns.values() if dep.api_name == "extract")
     assert [c.elem_id for c in fn.inputs] == ["upload", "range", "auto"]
+    review_load = next(dep for dep in app.fns.values() if getattr(dep.fn, "__name__", "") == "inspect")
+    review_button = next(c for c in fn.outputs if c.elem_id == "review-load")
     for target, auto in [(fn.inputs[0], True), (next(c for c in fn.outputs if c.elem_id == "run"), False)]:
         result = list(fn.fn("book.pdf", "1،3", auto, gr.EventData(target, {})))[-1]
         assert result[fn.outputs[0]] is parser.parse.return_value
+        assert result[review_button]["interactive"] is True
+        items, selection, empty_review = review_load.fn(parser.parse.return_value, None)
+        assert not items and not selection["interactive"]
+        assert gradio_ui.ui("ui.review_empty") in empty_review
         kwargs = parser.parse.call_args.kwargs
         assert kwargs["tier"] == "auto" and not kwargs.get("layout_pages")
         assert kwargs["ocr_mode"] == "auto" and kwargs["preserve_styles"] is True

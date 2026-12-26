@@ -408,13 +408,13 @@ def recognize_visual_book(page: pymupdf.Page, runtime: PdfRuntime, evidence: dic
 
 def _run_book_cli(executable: str, model: str, projection: str, image_bytes: bytes,
                   runtime: PdfRuntime, *, prompt: str = _BOOK_PROMPT, max_tokens: int = 4096,
-                  minimum_chars: int = 80) -> tuple[str, int]:
+                  minimum_chars: int = 80, image_max_tokens: int = 4096) -> tuple[str, int]:
     text, gpu_layers = "", 0
     with TemporaryDirectory(prefix="s3dyeh-book-ocr-") as name:
         image = Path(name) / "page.png"
         image.write_bytes(image_bytes)
         command = [executable, "-m", model, "--mmproj", projection, "--image", str(image),
-                   "--temp", "0", "-c", "8192", "--image-max-tokens", "4096", "-n", str(max_tokens),
+                   "--temp", "0", "-c", "8192", "--image-max-tokens", str(image_max_tokens), "-n", str(max_tokens),
                    "-t", str(runtime.arabic_book_threads), "-tb", str(runtime.arabic_book_threads),
                    "--no-warmup", "-p", prompt]
         attempts = [runtime.arabic_book_gpu_layers] if not runtime.arabic_book_gpu_layers else [runtime.arabic_book_gpu_layers, 0]

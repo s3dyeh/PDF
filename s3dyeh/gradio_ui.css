@@ -173,8 +173,12 @@
 #reader details .grid {direction:ltr}
 #reader details .grid td {white-space:normal;word-break:normal}
 #reader details summary {display:list-item;padding:5px 0}
-#reader .notice {background:#fff5df;padding:8px 14px;color:#844308!important;border-radius:8px}
-#reader .paper :is(h2,h3) {color:var(--ink);margin:0 0 12px}
+#reader .notice,#review-panel .notice {background:#fff5df;padding:8px 14px;color:#844308!important;border-radius:8px}
+#reader .paper h2,#reader .paper h3,#review-panel h3 {color:var(--ink);margin:0 0 12px}
+#review-panel .paper {padding:12px;color:var(--ink);overflow-wrap:anywhere}
+#review-panel .review-comparison {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:16px;align-items:start}
+#review-panel figure {margin:0}
+#review-panel img {display:block;max-width:100%;max-height:60vh;object-fit:contain}
 #reader .meta,#reader .page-end {font-size:14px;color:var(--subtle);margin-bottom:14px}
 #reader .page-end {margin:24px 0 0;text-align:center;border-top:1px solid var(--line);padding:12px}
 #reader .paper figure {margin:0}
@@ -202,6 +206,7 @@
     #workspace .viewer-head {padding:12px 16px}
     #workspace #toolbar {padding:12px;gap:9px}
     #reader .paper {padding:14px;max-height:70dvh}
+    #review-panel .review-comparison {grid-template-columns:minmax(0,1fr)}
     #workspace #sidebar {display:contents}
     #workspace #exports {grid-row:3}
     #workspace #viewer {grid-row:2}

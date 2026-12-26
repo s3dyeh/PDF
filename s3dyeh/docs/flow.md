@@ -20,7 +20,7 @@ flowchart TD
     J -->|No| L[Native page geometry]
     K --> M[Assemble text, tables, figures and locations]
     L --> M
-    M --> N[V4 table structure and source numeric alignment, when configured]
+    M --> N[Table Structure V6 and source numeric alignment, when configured]
     N --> O[Validate table structure and source evidence]
     O --> P{Optional visual review needed and enabled?}
     P -->|Yes| Q[Call the configured VLLM for eligible image tasks]
@@ -53,11 +53,23 @@ When a PDF has usable embedded text, S3DYEH reads the original text layer and dr
 
 The automatic policy uses `flash`, `basic`, `standard` and `advanced` stages on individual pages. Simple pages may finish immediately. The parser can advance to layout or selective visual review when configured and required. Pages with missing evidence remain identifiable in the result. The chosen route, stage path and reasons are stored in `Page.processing`. Read the [customization guide](customization.md) to control tiers, models and callbacks.
 
+Use embedded text for a digital PDF or force the configured recognizer for an Arabic scan.
+
+```python
+from pathlib import Path
+from s3dyeh import parse
+
+digital = parse("report.pdf", ocr_mode="txt")
+scan = parse("arabic-scan.pdf", ocr_mode="ocr", config=Path("models.json"))
+```
+
+The second example expects a runtime that configures an Arabic recognizer. Use `ocr_mode="auto"` for mixed documents so each page can follow its own route.
+
 ### 4. Layout and table reconstruction
 
 PP-DocLayoutV4 detects page regions such as text, tables, titles, figures and formulas, and supplies reading-order relations. It runs when the page is selected for visual layout and the appropriate local assets are configured. Native PDF geometry still provides evidence for reading order and tables.
 
-For the trained table backend, the V4 Table Transformer proposes grid boundaries and merged cells. The native PDF rules, text/glyph positions, numeric baselines and printed values refine those proposals. Its source-evidence checks govern which replacement grids are accepted. Numeric cells retain the source measurements and their locations when available. `Table.cells`, `column_header_paths`, `cell_spans`, and `value_boxes` expose the resulting structure.
+The default Table Structure V6 backend proposes grid boundaries and merged cells. The native PDF rules, text/glyph positions, numeric baselines and printed values refine those proposals. Its source-evidence checks govern which replacement grids are accepted. Numeric cells retain the source measurements and their locations when available. `Table.cells`, `column_header_paths`, `cell_spans`, and `value_boxes` expose the resulting structure.
 
 ### 5. Verification and optional review
 
@@ -118,7 +130,7 @@ Use `parse()` for the full page, export and evidence APIs. Inspect the [Python A
 | Is native text usable? | PDF words, glyph maps, visible positions and printed drawing evidence determine whether native extraction is sufficient. |
 | Is additional OCR necessary? | Scan detection, mixed raster panels and damaged text identify recovery targets. With local assets enabled, candidate OCR is checked against layout, content and numeric evidence. |
 | Does the page require a layout pass? | Complex drawing regions, rotation, overlapping blocks, narrow columns, formulas or ambiguous reading order can trigger PP-DocLayoutV4. Explicit layout selections also control inference. |
-| Can table structure be recovered? | Native lines and positioned words establish candidate rows and columns. The V4 transformer proposes grid and spanning cells. Source geometry, exact numeric evidence, header correspondence and cell assignment checks determine which structures are retained. |
+| Can table structure be recovered? | Native lines and positioned words establish candidate rows and columns. Table Structure V6 proposes grid and spanning cells. Source geometry, exact numeric evidence, header correspondence and cell assignment checks determine which structures are retained. |
 | Should the model read a region or page? | The same configured VLLM receives a selected PNG crop or eligible page context. Local verification compares proposed readings against evidence. Candidate uncertainty and failures remain visible. |
 | Is evidence eligible for retrieval? | Table hierarchy, labels, arithmetic consistency, repeated series, source references and quality checks gate individual cells and passages. A problematic row or column can be withheld while unrelated evidence is retained. |
 

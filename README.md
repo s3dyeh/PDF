@@ -43,7 +43,16 @@ for table in result.tables:
 result.save("report-export")
 ```
 
-The export creates Markdown, HTML, structured JSON, CSV tables, and available image and table preview assets in `report-export/`. Use a new or empty output directory.
+The export writes Markdown, HTML, structured JSON, CSV tables, available previews, and `metadata.md` with a file and content summary. Request descriptive PDF metadata after extraction with `enrich_metadata`. Its `identity`, `dates`, and `contents` nodes can run together or separately. The dates node can OCR eligible cover and imprint pages and cite the physical PDF pages. Save the enriched result to export the descriptive metadata alongside the extracted content.
+
+```python
+from s3dyeh import enrich_metadata
+
+enriched = enrich_metadata(result, "report.pdf", nodes=("identity", "dates", "contents"))
+print(enriched.metadata_markdown())
+```
+
+Use `result.metadata()` for the full metadata dictionary, including publication sources, extraction coverage, and graph identifiers. Join records to the evidence graph with `document_id`. Counts describe the pages included in the parse.
 
 You can try the library without providing your own PDF. The package includes a synthetic report and runnable examples.
 

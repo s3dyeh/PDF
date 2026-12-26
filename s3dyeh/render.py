@@ -389,6 +389,8 @@ def render(result: ParseResult, target: str, **options: Any) -> Any:
     key = normalize_format(target)
     if key in {"md", "markdown"}:
         return result.markdown(**options)
+    if key == "metadata_md":
+        return result.metadata_markdown()
     if key in {"json", "middle_json"}:
         return result.to_dict()
     if key == "structured_content":

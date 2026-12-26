@@ -13,7 +13,7 @@ import pymupdf
 
 from . import defaults
 from .book import normalize_for_search
-from .pdf import ParseResult
+from .pdf import ParseResult, Table
 from .resources import message
 
 _MAX_PAGE_SLICES = 200
@@ -155,7 +155,9 @@ def window(
     return {"blocks": items, "next_offset": None}
 
 
-def crop(result: ParseResult, source: Path, locator: str, dpi: int) -> bytes:
+def crop(
+    result: ParseResult, source: Path, locator: str, dpi: int, *, cell: tuple[int, int] | None = None,
+) -> bytes:
     from tempfile import TemporaryDirectory
 
     from .engine import _pdf_lock
@@ -165,7 +167,11 @@ def crop(result: ParseResult, source: Path, locator: str, dpi: int) -> bytes:
     result.verify_source(source)
     n, i = _select(result, locator)
     p = next(p for p in result.pages if p.page_idx + 1 == n)
-    box = p.blocks[i - 1].bbox if i else (0, 0, p.width, p.height)
+    block = p.blocks[i - 1] if i else None
+    box = block.bbox if block else (0, 0, p.width, p.height)
+    if cell is not None:
+        row, column = cell
+        box = block.value_boxes.get(f"{row}:{column}") if isinstance(block, Table) else None
     if not box or not p.width or result.parse_mode == "native":
         raise ValueError(message("error.page_has_no_source_geometry"))
     with _pdf_lock, TemporaryDirectory() as tmp:

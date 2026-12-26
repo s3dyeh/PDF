@@ -259,10 +259,14 @@ def _read_events(response: http.client.HTTPResponse, sock: socket | None, timeou
 
 def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Callable[[int], None] | None = None,
               run: NuqtaRun | None = None, *, prompt: str = MARKDOWN_PROMPT,
-              validator: Callable[[str], bool] | None = None, response_schema: dict | None = None) -> Reading:
+              validator: Callable[[str], bool] | None = None, response_schema: dict | None = None,
+              text_evidence_only: bool = False) -> Reading:
     """Cache complete responses and respect the document's service availability."""
+    closed_tables = prompt == MARKDOWN_PROMPT and not text_evidence_only
     try:
         cache_prompt = prompt if response_schema is None else prompt + "\n" + json.dumps(response_schema, sort_keys=True)
+        if text_evidence_only:
+            cache_prompt += "\n[text evidence]"
         cached = book_cache_path(runtime, image, prompt=cache_prompt, max_tokens=max_tokens)
     except OSError:
         cached = None
@@ -270,7 +274,7 @@ def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Calla
         try:
             value = json.loads(cached.read_text(encoding="utf-8"))
             text = value.get("text")
-            if (isinstance(text, str) and text and (prompt != MARKDOWN_PROMPT or _closed_tables(text))
+            if (isinstance(text, str) and text and (not closed_tables or _closed_tables(text))
                     and (validator is None or validator(text))):
                 return Reading(text, True, "stop", 0, True)
         except (OSError, ValueError, AttributeError):
@@ -307,10 +311,11 @@ def read_page(image: bytes, runtime: PdfRuntime, max_tokens: int, on_text: Calla
             result = Reading("", False, "model_unavailable", 0)
         else:
             executable, model, projection = (str(path) for path in paths)
+            options = {"image_max_tokens": 512} if text_evidence_only else {}
             text, _ = _run_book_cli(executable, model, projection, image, runtime, prompt=prompt,
-                                    max_tokens=max_tokens, minimum_chars=1)
+                                    max_tokens=max_tokens, minimum_chars=1, **options)
             result = Reading(text.strip(), bool(text.strip()), "stop" if text.strip() else "incomplete")
-    if prompt == MARKDOWN_PROMPT and result.complete and not _closed_tables(result.text):
+    if closed_tables and result.complete and not _closed_tables(result.text):
         result = replace(result, complete=False, reason="incomplete_table")
     if result.complete and validator is not None and not validator(result.text):
         result = replace(result, complete=False, reason="invalid_response")

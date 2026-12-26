@@ -204,6 +204,7 @@ class Client:
         source: Path | str | bytes,
         *,
         suffix: str = "",
+        file_name: str = "",
         pages: str = "",
         tier: defaults.ParsingTier = defaults.DEFAULT_TIER,
         ocr_mode: str = "auto",
@@ -215,13 +216,16 @@ class Client:
         if not isinstance(source, bytes):
             path = Path(source)
             suffix = suffix or path.suffix
+            file_name = file_name or path.name
             source = path.read_bytes()
+        suffix = suffix or Path(file_name).suffix
         return json.loads(
             self._request(
                 "POST",
                 "/tasks",
                 source,
                 suffix=suffix.lstrip(".") or "pdf",
+                file_name=file_name,
                 pages=pages,
                 tier=tier,
                 ocr_mode=ocr_mode,
@@ -277,6 +281,14 @@ class Client:
 
     def result(self, key: str) -> ParseResult:
         return ParseResult.from_zip(self.download(key))
+
+    def metadata(self, key: str, *, nodes: tuple[str, ...] | None = None, ocr: bool = True, markdown: bool = False) -> dict | str:
+        """Request descriptive metadata for a completed extraction task."""
+        import json
+
+        payload = self._request("POST", self._path(key) + "/metadata", nodes=",".join(nodes) if nodes is not None else None,
+                                ocr=str(ocr).lower(), format="md" if markdown else "json")
+        return payload.decode("utf-8") if markdown else json.loads(payload)
 
     def remove(self, key: str) -> None:
         self._request("DELETE", self._path(key))

@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from html import escape
 from pathlib import Path
@@ -137,6 +138,84 @@ def _preview(doc: ParseResult, number: str) -> tuple[str, str]:
 def _matches(doc: ParseResult, query: str) -> list[str]:
     key = normalize_for_search(query)
     return [str(p.page_idx + 1) for p in doc.pages if not query or (key and key in normalize_for_search(p.text))]
+
+
+@dataclass(frozen=True)
+class _ReviewItem:
+    label: str
+    locator: str
+    reasons: tuple[str, ...]
+    cell: tuple[int, int] | None = None
+    value: str = ""
+    has_cell_box: bool = False
+
+
+def _review_items(doc: ParseResult) -> list[_ReviewItem]:
+    evidence = doc.pre_ingest(
+        extract_sentences=False, extract_table_facts=False, build_index=False, build_graph=False,
+    )
+    tables = {
+        table["id"]: (table, ui("ui.review_table", page=table.get("source_page", table["page"]), table=index))
+        for index, table in enumerate(evidence.tables, 1)
+    }
+    cells: dict[tuple[str, int, int], list[str]] = {}
+    arithmetic_tables = set()
+    for item in evidence.quality_report["statistical_review"]["cells"]:
+        table_id = item["table_id"]
+        arithmetic_tables.add(table_id)
+        cells[table_id, item["row"], item["column"]] = [check["rule"] for check in item["checks"]]
+    for table_id, (table, _) in tables.items():
+        for row, column in table.get("ocrUnverifiedCells", []):
+            if 0 <= row < len(table["cells"]) and 0 <= column < len(table["cells"][row]):
+                cells.setdefault((table_id, row, column), []).append("unverified_ocr_cell")
+    items = []
+    for (table_id, row, column), reasons in cells.items():
+        table, label = tables[table_id]
+        items.append(_ReviewItem(
+            f"{label} · {ui('ui.review_cell', row=row + 1, column=column + 1)}",
+            table["locator"],
+            tuple(dict.fromkeys(reasons)),
+            (row, column),
+            table["cells"][row][column],
+            f"{row}:{column}" in table.get("valueBoxes", {}),
+        ))
+    for table_id, (table, label) in tables.items():
+        if not table["requires_review"]:
+            continue
+        reasons = tuple(
+            reason for reason in table["review_reasons"]
+            if reason != "arithmetic_mismatch" or table_id not in arithmetic_tables
+        )
+        if reasons or table_id not in arithmetic_tables:
+            items.append(_ReviewItem(label, table["locator"], reasons))
+    return items
+
+
+def _review_preview(doc: ParseResult, source: str | None, item: _ReviewItem) -> str:
+    labels = catalog(UI_LANGUAGE)
+    reasons = " · ".join(
+        escape(labels.get(f"review.{code}", code.replace("_", " "))) for code in item.reasons
+    )
+    details = []
+    if reasons:
+        details.append(f'<p class="notice" dir="auto">{reasons}</p>')
+    if item.cell is not None:
+        details.append(f'<p>{ui("ui.extracted_text")} <bdi>{escape(item.value)}</bdi></p>')
+    cell = item.cell if item.has_cell_box else None
+    try:
+        image = doc.crop(source, item.locator, cell=cell) if source else b""
+    except (OSError, RuntimeError, ValueError):
+        image = b""
+    if image:
+        caption = ui("ui.review_source_cell" if cell else "ui.review_source_table")
+        data = base64.b64encode(image).decode("ascii")
+        source_html = f'<figure><figcaption>{caption}</figcaption><img alt="{caption}" src="data:image/png;base64,{data}"></figure>'
+    else:
+        source_html = f'<p>{ui("ui.review_source_unavailable")}</p>'
+    return (
+        f'<div class="paper"><h3>{escape(item.label)}</h3>'
+        f'<div class="review-comparison"><div>{"".join(details)}</div>{source_html}</div></div>'
+    )
 
 
 def _export(
@@ -279,6 +358,7 @@ def create_ui(
         if not books or not source.is_file():
             return None
         with source.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
             identity = hashlib.file_digest(stream, "sha256").hexdigest()
         for index in range(len(books)):
             doc = cached(index)
@@ -292,7 +372,7 @@ def create_ui(
             if any(item.get("requires_review") for kind in ("tables", "figures")
                    for item in evidence["visual_evidence_audit"][kind]):
                 continue
-            return doc
+            return replace(doc, file_name=source.name, file_size_bytes=size)
         return None
 
     def show(doc: ParseResult, name: str) -> tuple:
@@ -316,15 +396,24 @@ def create_ui(
         changes = {c: gr.update(interactive=not busy) for c in [upload, run, pages, auto]}
         if managed:
             changes.update({c: gr.update(interactive=not busy) for c in (provider_field, model_field)})
-        changes.update({c: gr.update(interactive=ready) for c in [find, query, prev, nxt, save]})
+        changes.update({c: gr.update(interactive=ready) for c in [find, query, prev, nxt, save, review_button]})
         changes[cancel] = gr.update(visible=busy)
         if demo is not None:
             changes[demo] = gr.update(interactive=not busy)
         return changes
 
+    def reset_review(source: Path | None = None) -> dict:
+        return {
+            review_source: str(source) if source is not None else None,
+            review_items: [],
+            review_choice: gr.update(choices=[], value=None, interactive=False),
+            review_panel: "",
+        }
+
     def empty(message: str = "", busy: bool = False) -> dict:
         return {
             **controls(busy, False),
+            **reset_review(),
             title: "",
             state: None,
             choices: [],
@@ -338,10 +427,11 @@ def create_ui(
             active: None,
         }
 
-    def ready(doc: ParseResult, name: str) -> dict:
+    def ready(doc: ParseResult, name: str, source: Path | None = None) -> dict:
         values = dict(zip(targets, show(doc, name), strict=True))
         return {
             **controls(False, True),
+            **reset_review(source),
             title: name,
             **values,
             query: gr.update(value="", interactive=True),
@@ -447,7 +537,7 @@ def create_ui(
             doc = task.result()
             if stop.is_set():
                 raise CancelledError()
-            result = ready(doc, source.name)
+            result = ready(doc, source.name, source)
             unread = [p for p in doc.pages if not p.text.strip() and p.processing.get("nuqta_primary", {}).get("status") == "needs_review"]
             if unread:
                 detail = ui("ui.nuqta_incomplete_pages", count=len(unread), total=len(doc.pages))
@@ -513,6 +603,17 @@ def create_ui(
         current = choices[max(0, min(len(choices) - 1, choices.index(number) + delta))]
         return current, *_preview(doc, current)
 
+    def inspect(doc: ParseResult | None, source: str | None) -> tuple:
+        if doc is None or not (items := _review_items(doc)):
+            return [], gr.update(choices=[], value=None, interactive=False), f'<p>{ui("ui.review_empty")}</p>'
+        options = [(item.label, str(i)) for i, item in enumerate(items)]
+        return items, gr.update(choices=options, value="0", interactive=True), _review_preview(doc, source, items[0])
+
+    def select_review(doc: ParseResult | None, source: str | None, items: list[_ReviewItem], index: int | None) -> str:
+        if doc is None or index is None or not 0 <= index < len(items):
+            return ""
+        return _review_preview(doc, source, items[index])
+
     def download(
         doc: ParseResult | None, fmt: str, separator: str = SEPARATOR, detailed: bool = False, title: str = ""
     ) -> str:
@@ -531,6 +632,8 @@ def create_ui(
         delete_cache=(defaults.UI_CACHE_CLEANUP_SECONDS, defaults.UI_CACHE_RETENTION_SECONDS),
     ) as app:
         state = gr.State(None, time_to_live=_SESSION_LIFETIME_SECONDS)
+        review_source = gr.State(None, time_to_live=_SESSION_LIFETIME_SECONDS)
+        review_items = gr.State([], time_to_live=_SESSION_LIFETIME_SECONDS)
         choices = gr.State([])
         active = gr.State(None)
         gr.HTML(
@@ -667,6 +770,12 @@ def create_ui(
                         raw = gr.Textbox(
                             lines=_SOURCE_LINES, max_lines=_MAX_SOURCE_LINES, interactive=False, show_label=False, buttons=["copy"], elem_id="raw"
                         )
+                    with gr.Tab(ui("ui.review_tab")):
+                        review_button = gr.Button(ui("ui.review_load"), interactive=False, elem_id="review-load")
+                        review_choice = gr.Dropdown(
+                            label=ui("ui.review_tab"), choices=[], type="index", interactive=False, show_label=False,
+                        )
+                        review_panel = gr.HTML("", elem_id="review-panel")
         targets = [state, summary, number, preview, raw, query, choices, output]
         outputs = [
             *targets,
@@ -687,6 +796,7 @@ def create_ui(
             outputs.append(demo)
         if managed:
             outputs.extend([provider_field, model_field])
+        outputs.extend([review_source, review_items, review_choice, review_panel, review_button])
         gr.on(
             triggers=[upload.upload, run.click],
             fn=hosted_extract if managed else extract,
@@ -726,6 +836,8 @@ def create_ui(
             [number, preview, raw],
             show_progress="hidden",
         )
+        review_button.click(inspect, [state, review_source], [review_items, review_choice, review_panel], api_name=False)
+        review_choice.input(select_review, [state, review_source, review_items, review_choice], review_panel, api_name=False)
         save.click(download, [state, fmt, separator, detailed, title], output, api_name="export_file")
         fmt.input(
             lambda value: (gr.update(visible=value == "rag_md"), None),

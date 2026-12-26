@@ -138,3 +138,18 @@ python -m s3dyeh.examples.quickstart
 ```
 
 To evaluate a document collection, freeze the inputs and page ranges, record the package version and pinned model manifest, and compare `Table.cells`, `column_header_paths`, `cell_spans`, `value_boxes` and `requires_review` across runs. For independent numeric accuracy, build a separate source-verified reference of expected row and column positions. Record held values and unresolved pages in addition to released facts. Hardware, PDF complexity, OCR policy, and enabled optional providers affect out-of-sample quality and processing time.
+
+### Repeatable table and retrieval check
+
+Run the reference check from a source checkout. The supplied inventory reference was annotated from the sample's printed grid and can run offline through native PDF extraction.
+
+```sh
+python -m s3dyeh.examples.sample inventory.pdf
+python -m tools.verify_nuqta_book inventory.pdf inventory-check --benchmark --tier basic --ocr-mode txt --reference s3dyeh/examples/inventory-reference.json
+```
+
+The benchmark writes `report.json` alongside the extracted document and full audit. Add `--config models.json` to evaluate a configured OCR backend on scans, or use `--auto-models` to provision the default bundle. Keep the reference limited to the physical pages selected for a run.
+
+Each reference page lists its tables. A table records its PDF-point bounds, a cell matrix, and the printed positions of annotated numeric cells keyed by zero-based `row:column`. Use `"value_box_kind": "cell"` for full cell bounds. The optional `facts` map holds independently verified fields such as `year`, `month`, and `unit_kind` at the same positions.
+
+Physical position scores require matching source boxes. If a table has the expected grid dimensions but omits some source boxes, the benchmark counts those comparisons as `index_only_positions`. The retrieval report counts correct and incorrect released facts, correct and incorrect cell readings with no released numeric fact, and unmatched values. Its field scores cover annotated fields on released facts. An unmatched page or table remains in the reference denominator.

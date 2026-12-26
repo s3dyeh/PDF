@@ -507,6 +507,10 @@ class ParseResult:
     vision_reviews: tuple[dict[str, Any], ...] = ()
     source_title: str = ""
     usage: dict[str, Any] = field(default_factory=dict, compare=False, kw_only=True)
+    file_name: str | None = field(default=None, kw_only=True)
+    file_size_bytes: int | None = field(default=None, kw_only=True)
+    source_properties: dict[str, str] = field(default_factory=dict, kw_only=True)
+    document_profile: dict[str, Any] = field(default_factory=dict, compare=False, kw_only=True)
 
     @property
     def exported_usage(self) -> dict[str, Any]:
@@ -654,7 +658,23 @@ class ParseResult:
             tuple(ext.get("vision_reviews", [])),
             ext.get("source_title", ""),
             usage=usage.restore_report(ext.get("usage", {})),
+            file_name=data["metadata"].get("file_name"),
+            file_size_bytes=data["metadata"].get("file_size_bytes"),
+            source_properties=data["metadata"].get("source_properties", {}),
+            document_profile={key: data["metadata"][key] for key in ("publication", "contents") if key in data["metadata"]},
         )
+
+    def metadata(self) -> dict[str, Any]:
+        """Describe the original file, the parsed selection and its source locators."""
+        from .metadata import document_metadata
+
+        return document_metadata(self)
+
+    def metadata_markdown(self) -> str:
+        """Render the document's metadata and links to its standard export files."""
+        from .metadata import metadata_markdown
+
+        return metadata_markdown(self.metadata())
 
     @property
     def qr_codes(self) -> list[QRCode]:
@@ -748,10 +768,14 @@ class ParseResult:
             if self.document_id and hashlib.file_digest(stream, "sha256").hexdigest() != self.document_id:
                 raise ValueError(message("error.source_differs_from_the_parsed_file"))
 
-    def crop(self, source: str | Path, locator: str, *, dpi: int = defaults.CROP_DPI) -> bytes:
+    def crop(
+        self, source: str | Path, locator: str, *, dpi: int = defaults.CROP_DPI,
+        cell: tuple[int, int] | None = None,
+    ) -> bytes:
+        """Render source geometry, optionally for a zero-based numeric table cell."""
         from .access import crop
 
-        return crop(self, Path(source), locator, dpi)
+        return crop(self, Path(source), locator, dpi, cell=cell)
 
     def content_list(self) -> list[list[dict[str, Any]]]:
         """Group source blocks by page without collapsing caption or footnote positions."""
@@ -864,8 +888,7 @@ class ParseResult:
             content += "\n\n" + "\n".join(f"[{ref}]: {url}" for ref, url in assets.items())
         return content
 
-    def _serialize(self, structured: bool, asset_base_url: str = "") -> dict[str, Any]:
-        from . import __version__
+    def _serialize(self, structured: bool, asset_base_url: str = "", *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
 
         sizes = []
         pages = []
@@ -880,7 +903,7 @@ class ParseResult:
             blocks = _serialize_page(page, structured, asset_base_url)
             pages.append({"page_idx": page.page_idx, "blocks": blocks})
         data = {
-            "metadata": {"file_suffix": self.file_suffix, "producer": {"name": "s3dyeh", "version": __version__}},
+            "metadata": self.metadata() if metadata is None else metadata,
             "extensions": {
                 "s3dyeh": {
                     **(
@@ -948,6 +971,8 @@ class ParseResult:
 
     def save(self, directory: str | Path | DataWriter, *, join_tables: bool = False) -> Path | None:
         """Write to an empty directory or a writer accepting relative paths and bytes."""
+        from .metadata import metadata_markdown
+
         root = None
         if isinstance(directory, (str, Path)):
             root = Path(directory)
@@ -978,8 +1003,10 @@ class ParseResult:
                 "charts/index.json",
                 json.dumps([c.to_dict() for c in self.charts], ensure_ascii=False, indent=2).encode(),
             )
-        write("middle_json.json", self.to_json().encode())
-        write("structured_content.json", json.dumps(self.structured_content(), ensure_ascii=False, indent=2).encode())
+        metadata = self.metadata()
+        write("metadata.md", metadata_markdown(metadata).encode())
+        write("middle_json.json", json.dumps(self._serialize(False, metadata=metadata), ensure_ascii=False, indent=2).encode())
+        write("structured_content.json", json.dumps(self._serialize(True, metadata=metadata), ensure_ascii=False, indent=2).encode())
         return root
 
     def _write_assets(self, write: Callable[[str, bytes], None]) -> None:

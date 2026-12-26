@@ -26,6 +26,10 @@ def test_two_failed_breakdowns_share_one_inspection_without_releasing_cells(tmp_
     (cell,) = plan["cells"]
     assert (cell["page"], cell["locator"], cell["row"], cell["column"]) == (1, "t", 1, 1)
     assert [c["rule"] for c in cell["checks"]] == ["gender_total", "nationality_total"]
+    from s3dyeh.gradio_ui import _review_items
+
+    (item,) = _review_items(doc)
+    assert (item.locator, item.cell, item.value, item.reasons) == ("t", (1, 1), "١٣", ("gender_total", "nationality_total"))
     assert evidence.tables[0]["cells"][1][1] == "١٣"
     assert evidence.tables[0]["row_quality"][0]["excluded_columns"] == [1, 2, 3, 4, 7]
     assert {f["column"] for f in evidence.table_facts} == {0, 5, 6, 8, 9}
